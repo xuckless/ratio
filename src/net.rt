@@ -37,8 +37,16 @@ impl TcpListener {
     }
 
     pub async fn accept(&self) -> io::Result<TcpStream> {
-        let (result, _) = Op::new(sys::Op::of(sys::ACCEPT, self.fd.0, 0, 0), Hold::Nothing).await;
-        Ok(TcpStream { fd: Fd(sys::check(result)? as i32) })
+        loop {
+            let (result, _) = Op::new(sys::Op::of(sys::ACCEPT, self.fd.0, 0, 0), Hold::Nothing).await;
+            if result != -sys::EAGAIN {
+                return Ok(TcpStream { fd: Fd(sys::check(result)? as i32) });
+            }
+            // ACCEPT never waits: its kernel wait can lose a wakeup to a cancelled accept
+            // (ISSUES.md, kernel 1). READABLE's can't, and another accept may win the race.
+            let (ready, _) = Op::new(sys::Op::of(sys::READABLE, self.fd.0, 0, 0), Hold::Nothing).await;
+            sys::check(ready)?;
+        }
     }
 }
 

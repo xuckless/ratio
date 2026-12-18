@@ -29,7 +29,7 @@ Why stackless: Rattle's `asm fn` must restore `rsp` and can't call out, and its 
 
 ## Building
 
-You need Linux with io_uring (tested on 7.3), a C compiler, [Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel`, and the Rattle compiler built from source:
+You need Linux 6.10 or later (for `IORING_ACCEPT_DONTWAIT`; tested on 7.3), a C compiler, [Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel`, and the Rattle compiler built from source:
 
 ```sh
 git clone https://github.com/anthropics/rattle ~/src/rattle

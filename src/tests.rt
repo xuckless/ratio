@@ -117,9 +117,6 @@ fn timeout_cancels_an_op_in_flight() {
             let listener = TcpListener::bind(LOCALHOST, 0).expect("bind");
             let port = listener.port().expect("port");
             let timed_out = timeout(ms(20), listener.accept()).await.is_none();
-            // A connection that lands while the cancel is still in the kernel can wake only the
-            // cancelled accept and leave the next one waiting (ISSUES.md, kernel 1).
-            sleep(ms(5)).await;
             let client = spawn(async move { TcpStream::connect(LOCALHOST, port).await.is_ok() });
             let served = listener.accept().await.is_ok();
             timed_out && served && client.await

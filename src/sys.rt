@@ -13,12 +13,16 @@ pub const SEND: u32 = 6;
 pub const CLOSE: u32 = 7;
 pub const TIMEOUT: u32 = 8;
 pub const CANCEL: u32 = 9;
+pub const READABLE: u32 = 10;
 
 /// `offset` for reads and writes at the file's current position.
 pub const AT_CURSOR: u64 = u64::MAX;
 
 /// The `user` of ops whose completion nobody waits for, such as cancels.
 pub const UNWATCHED: u64 = 0;
+
+/// The kernel's EAGAIN: ACCEPT found no connection waiting.
+pub const EAGAIN: i32 = 11;
 
 /// The kernel's EBUSY: the submission queue is full.
 const EBUSY: i32 = 16;

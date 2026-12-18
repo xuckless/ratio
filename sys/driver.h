@@ -22,14 +22,15 @@ enum ratio_opcode {
     RATIO_NOP = 0,     // -
     RATIO_READ = 1,    // fd, addr (buffer), len, offset (-1 = current position)
     RATIO_WRITE = 2,   // fd, addr (buffer), len, offset (-1 = current position)
-    RATIO_ACCEPT = 3,  // fd (listener); result is the new fd
+    RATIO_ACCEPT = 3,  // fd (listener); result is the new fd, or -EAGAIN at once if none waits
     RATIO_CONNECT = 4, // fd, addr (sockaddr), offset (sockaddr length)
     RATIO_RECV = 5,    // fd, addr (buffer), len
     RATIO_SEND = 6,    // fd, addr (buffer), len
     RATIO_CLOSE = 7,   // fd
     RATIO_TIMEOUT = 8, // addr (struct ratio_timespec), len = 1; result is -ETIME when it fires
     RATIO_CANCEL = 9,  // addr (user value of the op to cancel)
-    RATIO_OPCODES = 10,
+    RATIO_READABLE = 10, // fd; completes when the fd has data or a connection waiting
+    RATIO_OPCODES = 11,
 };
 
 // One request. `user` comes back unchanged in its completion.

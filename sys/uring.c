@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <linux/io_uring.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -18,22 +19,26 @@
 // The user value of the driver's own read on its eventfd. reap never returns it.
 #define NOTIFY_USER UINT64_MAX
 
-// ratio opcode -> io_uring opcode and its per-op flags. Every other field
-// passes through, so a new opcode is one row here and one in driver.h.
+// ratio opcode -> io_uring opcode, its per-op flags, and its ioprio flags. Every
+// other field passes through, so a new opcode is one row here and one in driver.h.
 static const struct {
     uint8_t op;
     uint32_t op_flags;
+    uint16_t ioprio;
 } OP_TABLE[RATIO_OPCODES] = {
-    [RATIO_NOP] = {IORING_OP_NOP, 0},
-    [RATIO_READ] = {IORING_OP_READ, 0},
-    [RATIO_WRITE] = {IORING_OP_WRITE, 0},
-    [RATIO_ACCEPT] = {IORING_OP_ACCEPT, SOCK_CLOEXEC},
-    [RATIO_CONNECT] = {IORING_OP_CONNECT, 0},
-    [RATIO_RECV] = {IORING_OP_RECV, 0},
-    [RATIO_SEND] = {IORING_OP_SEND, MSG_NOSIGNAL},
-    [RATIO_CLOSE] = {IORING_OP_CLOSE, 0},
-    [RATIO_TIMEOUT] = {IORING_OP_TIMEOUT, 0},
-    [RATIO_CANCEL] = {IORING_OP_ASYNC_CANCEL, 0},
+    [RATIO_NOP] = {IORING_OP_NOP, 0, 0},
+    [RATIO_READ] = {IORING_OP_READ, 0, 0},
+    [RATIO_WRITE] = {IORING_OP_WRITE, 0, 0},
+    [RATIO_ACCEPT] = {IORING_OP_ACCEPT, SOCK_CLOEXEC, IORING_ACCEPT_DONTWAIT},
+    [RATIO_CONNECT] = {IORING_OP_CONNECT, 0, 0},
+    [RATIO_RECV] = {IORING_OP_RECV, 0, 0},
+    [RATIO_SEND] = {IORING_OP_SEND, MSG_NOSIGNAL, 0},
+    [RATIO_CLOSE] = {IORING_OP_CLOSE, 0, 0},
+    [RATIO_TIMEOUT] = {IORING_OP_TIMEOUT, 0, 0},
+    [RATIO_CANCEL] = {IORING_OP_ASYNC_CANCEL, 0, 0},
+    // ACCEPT never waits; READABLE waits instead. ACCEPT's own wait is exclusive, and a
+    // connection that lands while one is being cancelled wakes only that one (ISSUES.md, kernel 1).
+    [RATIO_READABLE] = {IORING_OP_POLL_ADD, POLLIN, 0},
 };
 
 // Setup flags to try, best first. The first that the kernel takes wins;
@@ -148,6 +153,7 @@ int ratio_driver_push(struct ratio_driver *d, const struct ratio_op *op) {
     memset(sqe, 0, sizeof *sqe);
     sqe->opcode = OP_TABLE[op->opcode].op;
     sqe->rw_flags = (__kernel_rwf_t)OP_TABLE[op->opcode].op_flags;
+    sqe->ioprio = OP_TABLE[op->opcode].ioprio;
     sqe->fd = op->fd;
     sqe->addr = op->addr;
     sqe->len = (uint32_t)op->len;

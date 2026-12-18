@@ -103,15 +103,40 @@ static void tcp_round_trip(struct ratio_driver *d) {
     uint8_t addr[16];
     uint32_t addr_len = ratio_sockaddr_v4(addr, 0x7f000001, (uint16_t)ratio_local_port(listener));
 
-    struct ratio_op ops[2] = {
-        {.user = 0, .opcode = RATIO_ACCEPT, .fd = listener},
-        {.user = 1, .opcode = RATIO_CONNECT, .fd = client, .addr = ADDR(addr), .offset = addr_len},
+    struct ratio_op accept = {.user = 0, .opcode = RATIO_ACCEPT, .fd = listener};
+    int32_t results[3];
+    run(d, &accept, 1, results);
+    CHECK("accept with no connection", results[0], -EAGAIN);
+
+    // The kernel race this layout avoids (ISSUES.md, kernel 1): one waiter is cancelled while
+    // another waits, and the connection lands in the same submit. The other must still wake.
+    struct ratio_op ops[3] = {
+        {.user = 0, .opcode = RATIO_READABLE, .fd = listener},
+        {.user = 1, .opcode = RATIO_READABLE, .fd = listener},
+        {.user = 2, .opcode = RATIO_CANCEL, .addr = 0},
     };
-    int32_t results[2];
-    run(d, ops, 2, results);
+    CHECK("push waiter", ratio_driver_push(d, &ops[0]), 0);
+    ratio_driver_wait(d, 0);
+    struct ratio_op connect = {.user = 0, .opcode = RATIO_CONNECT, .fd = client, .addr = ADDR(addr), .offset = addr_len};
+    struct ratio_op rest[3] = {ops[2], ops[1], connect};
+    rest[2].user = 3;
+    int32_t raced[4];
+    for (int i = 0; i < 3; i++) CHECK("push", ratio_driver_push(d, &rest[i]), 0);
+    for (int left = 4; left > 0;) {
+        ratio_driver_wait(d, 1);
+        struct ratio_done done[8];
+        uint32_t got = ratio_driver_reap(d, done, 8);
+        for (uint32_t i = 0; i < got; i++) raced[done[i].user] = done[i].result;
+        left -= (int)got;
+    }
+    CHECK("cancelled waiter", raced[0], -ECANCELED);
+    CHECK("other waiter wakes", raced[1] > 0, 1);
+    CHECK("cancel finds the waiter", raced[2], 0);
+    CHECK("connect", raced[3], 0);
+
+    run(d, &accept, 1, results);
     int server = results[0];
     CHECK("accept gives fd", server >= 0, 1);
-    CHECK("connect", results[1], 0);
 
     char got[8] = {0};
     struct ratio_op io[2] = {
