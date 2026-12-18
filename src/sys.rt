@@ -31,8 +31,11 @@ pub const EAGAIN: i32 = 11;
 /// The kernel's EIO, for a failure with no errno of its own.
 pub const EIO: i32 = 5;
 
-/// The kernel's EBUSY: the submission queue is full.
-const EBUSY: i32 = 16;
+/// The kernel's EBUSY: the submission queue is full, or a worker's ring is already in use.
+pub const EBUSY: i32 = 16;
+
+/// The kernel's EPERM: an op submitted off a runtime worker.
+pub const EPERM: i32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Drop)]

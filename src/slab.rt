@@ -54,6 +54,7 @@ impl<T: Drop> Slab<T> {
     /// the key to the kernel first, and insert only once the kernel has accepted it.
     pub fn vacancy(&self) -> Option<u64>
         ensures { elim result [ Some it ↦ it / 4294967296 ≤ 2147483647 | None ↦ ⊤ ] }
+        panics_only_if { ⊥ }
     {
         if let Some(&index) = self.free.last() {
             return match self.slots.get(index as usize) {
@@ -71,7 +72,9 @@ impl<T: Drop> Slab<T> {
 
     /// Stores `value` under the key `vacancy` named and gives that key, or gives `value` back
     /// if there was none.
-    pub fn insert(&mut self, value: T) -> Result<u64, T> {
+    pub fn insert(&mut self, value: T) -> Result<u64, T>
+        panics_only_if { ⊥ }
+    {
         let Some(key) = self.vacancy() else { return Err(value) };
         let generation = (key / SLOTS_PER_GENERATION) as u32;
         let Some(index) = self.free.pop() else {
@@ -79,11 +82,11 @@ impl<T: Drop> Slab<T> {
             return Ok(key);
         };
         match self.slots.get_mut(index as usize) {
-            Some(slot) => {
+            Some(slot @ Slot::Vacant(_)) => {
                 *slot = Slot::Occupied(generation, value);
                 Ok(key)
             }
-            None => Err(value),
+            _ => Err(value),
         }
     }
 

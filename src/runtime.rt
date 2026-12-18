@@ -1,7 +1,7 @@
 //! Workers: each has a ring and a run queue that others steal from. Idle workers park in
 //! their ring's wait, and anything that queues work wakes one through its eventfd.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::future::Future;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
@@ -59,21 +59,17 @@ std::thread_local! {
     // A leaked reference, not an Rc: a thread local's drop at thread exit must be proved not
     // to panic, and a worker's state reaches wakers, whose drops nothing promises about yet
     // (VERIFICATION.md, stage 5). So each worker leaks its state, once per `run`.
-    static CURRENT: RefCell<Option<&'static Local>> = const { RefCell::new(None) };
+    static CURRENT: Cell<Option<&'static Local>> = const { Cell::new(None) };
 }
 
 /// This thread's worker, if it is one: `work` sets it for the worker's whole life.
 fn try_current() -> Option<&'static Local> {
-    CURRENT.with(|current| *current.borrow())
+    CURRENT.try_with(|current| panics_only_if { ⊥ } { current.get() }).ok().flatten()
 }
 
-/// Makes `worker` this thread's worker, dropping the one before.
+/// Makes `worker` this thread's worker.
 fn set_current(worker: Option<&'static Local>) {
-    CURRENT.with(|current| *current.borrow_mut() = worker);
-}
-
-fn current() -> &'static Local {
-    try_current().expect("ratio: not on a runtime worker")
+    CURRENT.with(|current| current.set(worker));
 }
 
 impl Shared {
@@ -172,9 +168,8 @@ impl Local {
 }
 
 /// One worker's thread, until the runtime stops. Returns its driver so `run` can close it.
-fn work(index: usize, shared: Arc<Shared>) {
+fn work(index: usize, own: Arc<Remote>, shared: Arc<Shared>) {
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
-    let own = shared.workers.get(index).expect("ratio: no such worker").clone();
     own.notifier.set(driver.notifier()).ok();
     let local: &'static Local = Box::leak(Box::new(Local { index, own, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) }));
     set_current(Some(local));
@@ -204,7 +199,6 @@ where
     F: Future<Output = T> + Send + Drop + 'static,
     T: Send + Drop + 'static,
 {
-    assert!(workers > 0, "ratio: a runtime needs a worker");
     let shared = Arc::new(Shared {
         phase: AtomicU8::new(RUNNING),
         injector: Mutex::new(VecDeque::new()),
@@ -213,6 +207,8 @@ where
             .collect(),
         parked: Mutex::new(Vec::new()),
     });
+    // Worker 0 is this thread. With no workers nothing could run the future: a caller's error.
+    let Some(first) = shared.workers.first().cloned() else { panic!("ratio: a runtime needs a worker") };
 
     let stopper = shared.clone();
     let (root, mut handle) = task::joined(async move {
@@ -227,13 +223,17 @@ where
     });
     shared.injector.lock().push_back(Queued::new(shared.clone(), root));
 
-    let threads: Vec<_> = (1..workers)
-        .map(|index| {
-            let shared = shared.clone();
-            std::thread::spawn(move || work(index, shared))
+    let threads: Vec<_> = shared
+        .workers
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(index, own)| {
+            let (own, shared) = (own.clone(), shared.clone());
+            std::thread::spawn(move || work(index, own, shared))
         })
         .collect();
-    work(0, shared.clone());
+    work(0, first, shared.clone());
     for thread in threads {
         thread.join();
     }
@@ -259,7 +259,7 @@ where
     T: Send + Drop + 'static,
 {
     let (future, handle) = task::joined(future);
-    let shared = current().shared.clone();
+    let shared = try_current().expect("ratio: spawn off a runtime worker").shared.clone();
     shared.schedule(Queued::new(shared.clone(), future));
     handle
 }
@@ -270,16 +270,20 @@ where
 pub fn submit(mut op: sys::Op, data: &[u8], entry: op::Submitted) -> Result<(usize, u64), (i32, op::Submitted)>
     ensures { elim result [ Ok _ ↦ ⊤ | Err it ↦ it.1 ≡ entry ] }
 {
-    let local = current();
-    let mut ops = local.ops.borrow_mut();
+    let Some(local) = try_current() else { return Err((-sys::EPERM, entry)) };
+    let Ok(mut ops) = local.ops.try_borrow_mut() else { return Err((-sys::EBUSY, entry)) };
+    let Ok(mut driver) = local.driver.try_borrow_mut() else { return Err((-sys::EBUSY, entry)) };
     let Some(key) = ops.vacancy() else { return Err((-sys::EAGAIN, entry)) };
     op.user = key;
-    let refusal = local.driver.borrow_mut().push(&op, data);
+    let refusal = driver.push(&op, data);
     if refusal < 0 {
         return Err((refusal, entry));
     }
-    // `vacancy` named `key`, so this insert gives it; were it to fail, the op would only wait.
-    let _ = ops.insert(entry);
+    // `vacancy` named `key`, so this insert gives it. Were it to fail, the op would only
+    // wait, and its entry leaks rather than drop a waker while the worker's cells are borrowed.
+    if let Err(lost) = ops.insert(entry) {
+        core::mem::forget(lost);
+    }
     Ok((local.index, key))
 }
 
@@ -287,9 +291,13 @@ pub fn submit(mut op: sys::Op, data: &[u8], entry: op::Submitted) -> Result<(usi
 /// a runtime is being torn down, it does nothing: the ring's close cancels everything.
 pub fn cancel(worker: usize, op: sys::Op) {
     let Some(local) = try_current() else { return };
+    // Its own ring, unless the driver is borrowed (a completion being handled): then the
+    // cancel waits in its own submissions, as a remote one does.
     if local.index == worker {
-        local.driver.borrow_mut().push(&op, &[]);
-        return;
+        if let Ok(mut driver) = local.driver.try_borrow_mut() {
+            driver.push(&op, &[]);
+            return;
+        }
     }
     let Some(remote) = local.shared.workers.get(worker) else { return };
     remote.submissions.lock().push(op);
