@@ -1,0 +1,139 @@
+//! The C driver ABI (sys/driver.h), as Rattle sees it. Keep the two in step.
+
+use core::ffi::{c_int, c_void};
+use std::io;
+
+pub const NOP: u32 = 0;
+pub const READ: u32 = 1;
+pub const WRITE: u32 = 2;
+pub const ACCEPT: u32 = 3;
+pub const CONNECT: u32 = 4;
+pub const RECV: u32 = 5;
+pub const SEND: u32 = 6;
+pub const CLOSE: u32 = 7;
+pub const TIMEOUT: u32 = 8;
+pub const CANCEL: u32 = 9;
+
+/// `offset` for reads and writes at the file's current position.
+pub const AT_CURSOR: u64 = u64::MAX;
+
+/// The `user` of ops whose completion nobody waits for, such as cancels.
+pub const UNWATCHED: u64 = 0;
+
+/// The kernel's EBUSY: the submission queue is full.
+const EBUSY: i32 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Drop)]
+pub struct Op {
+    pub user: u64,
+    pub addr: u64,
+    pub len: u64,
+    pub offset: u64,
+    pub fd: i32,
+    pub opcode: u32,
+}
+
+impl Op {
+    /// An op whose `user` and `addr` are filled in when it is submitted.
+    pub fn of(opcode: u32, fd: i32, len: u64, offset: u64) -> Op {
+        Op { user: UNWATCHED, addr: 0, len, offset, fd, opcode }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Drop)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Drop)]
+pub struct Done {
+    pub user: u64,
+    pub result: i32,
+    pub flags: u32,
+}
+
+unsafe extern "C" {
+    fn ratio_driver_open(out: *mut *mut c_void, entries: u32) -> c_int;
+    fn ratio_driver_close(driver: *mut c_void);
+    fn ratio_driver_push(driver: *mut c_void, op: *const Op) -> c_int;
+    fn ratio_driver_wait(driver: *mut c_void, min_complete: u32) -> c_int;
+    fn ratio_driver_reap(driver: *mut c_void, out: *mut Done, cap: u32) -> u32;
+    fn ratio_driver_notify(driver: *mut c_void) -> c_int;
+
+    pub fn ratio_tcp_listen(ip: u32, port: u16, backlog: i32) -> c_int;
+    pub fn ratio_tcp_socket() -> c_int;
+    pub fn ratio_sockaddr_v4(out: *mut u8, ip: u32, port: u16) -> u32;
+    pub fn ratio_local_port(fd: i32) -> c_int;
+    pub fn close(fd: c_int) -> c_int;
+}
+
+/// A syscall's result: a count or fd, or `-errno`.
+pub fn check(result: i32) -> io::Result<u32> {
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(result.wrapping_neg()));
+    }
+    Ok(result as u32)
+}
+
+/// One worker's ring. Only the thread that opened it may submit, except through `Notifier`.
+/// Another thread may hold and close it, which is how the runtime retires it.
+pub struct Driver {
+    raw: *mut c_void,
+}
+
+unsafe impl Send for Driver {}
+
+impl Driver {
+    pub fn open(entries: u32) -> io::Result<Driver> {
+        let mut raw: *mut c_void = core::ptr::null_mut();
+        check(unsafe { ratio_driver_open(&mut raw, entries) })?;
+        Ok(Driver { raw })
+    }
+
+    /// Queues `op`, flushing the queue to the kernel when it is full.
+    pub fn push(&mut self, op: &Op) {
+        while unsafe { ratio_driver_push(self.raw, op) } == -EBUSY {
+            self.wait(0);
+        }
+    }
+
+    /// Submits what is queued and blocks for `min_complete` completions or a notify.
+    /// Errors such as EINTR only end the wait early; the caller reaps and goes on.
+    pub fn wait(&mut self, min_complete: u32) {
+        unsafe { ratio_driver_wait(self.raw, min_complete) };
+    }
+
+    pub fn reap(&mut self, out: &mut [Done]) -> usize {
+        unsafe { ratio_driver_reap(self.raw, out.as_mut_ptr(), out.len() as u32) as usize }
+    }
+
+    pub fn notifier(&self) -> Notifier {
+        Notifier { raw: self.raw }
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        unsafe { ratio_driver_close(self.raw) };
+    }
+}
+
+/// Wakes a driver's thread from any thread. Valid while its driver is open, which the
+/// runtime ensures by closing drivers only when its shared state is dropped.
+#[derive(Clone, Copy, Drop)]
+pub struct Notifier {
+    raw: *mut c_void,
+}
+
+unsafe impl Send for Notifier {}
+unsafe impl Sync for Notifier {}
+
+impl Notifier {
+    pub fn notify(&self) {
+        unsafe { ratio_driver_notify(self.raw) };
+    }
+}

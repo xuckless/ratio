@@ -1,0 +1,266 @@
+//! Workers: each has a ring and a run queue that others steal from. Idle workers park in
+//! their ring's wait, and anything that queues work wakes one through its eventfd.
+
+use core::cell::{Cell, RefCell};
+use core::future::Future;
+use core::sync::atomic::{AtomicU8, Ordering};
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
+
+use crate::op;
+use crate::sys::{self, Driver, Notifier};
+use crate::task::{self, JoinHandle, TaskRef};
+
+const RING_ENTRIES: u32 = 256;
+const REAP_BATCH: usize = 64;
+/// Every this many polls a worker reaps completions and takes from the injector first,
+/// so neither starves behind a busy local queue.
+const FAIRNESS_INTERVAL: u32 = 61;
+
+// Runtime phases, in order. Only `run` moves the phase on.
+const RUNNING: u8 = 0;
+const STOPPING: u8 = 1; // the root future finished: workers leave their loops
+const CLOSED: u8 = 2; // drivers are closed: nothing may notify
+
+/// What other threads may touch of one worker.
+struct Remote {
+    queue: Mutex<VecDeque<TaskRef>>,
+    /// Ops that must go on this worker's ring but were made elsewhere (cancels).
+    submissions: Mutex<Vec<sys::Op>>,
+    notifier: OnceLock<Notifier>,
+}
+
+pub struct Shared {
+    phase: AtomicU8,
+    injector: Mutex<VecDeque<TaskRef>>,
+    workers: Vec<Remote>,
+    /// Workers waiting in their ring. Notifies happen under this lock, and so does closing.
+    parked: Mutex<Vec<usize>>,
+}
+
+/// A worker's own state, reachable from its thread through `CURRENT`.
+struct Local {
+    index: usize,
+    shared: Arc<Shared>,
+    driver: RefCell<Driver>,
+}
+
+std::thread_local! {
+    static CURRENT: Cell<*const Local> = const { Cell::new(core::ptr::null()) };
+}
+
+fn try_current() -> Option<&'static Local> {
+    let local = CURRENT.with(|current| current.get());
+    // Valid while non-null: `work` clears it before `Local` goes away.
+    if local.is_null() { None } else { Some(unsafe { &*local }) }
+}
+
+fn current() -> &'static Local {
+    try_current().expect("ratio: not on a runtime worker")
+}
+
+impl Shared {
+    /// Queues a task: on this thread's worker if it is one of ours, or else on the injector.
+    pub fn schedule(&self, task: TaskRef) {
+        match try_current() {
+            Some(local) if core::ptr::eq(&*local.shared, self) => self.workers[local.index].queue.lock().push_back(task),
+            _ => self.injector.lock().push_back(task),
+        }
+        self.wake_one();
+    }
+
+    fn wake_one(&self) {
+        let mut parked = self.parked.lock();
+        if self.phase.load(Ordering::Acquire) == CLOSED {
+            return;
+        }
+        if let Some(index) = parked.pop() {
+            self.workers[index].notifier.get().expect("ratio: parked before its driver opened").notify();
+        }
+    }
+}
+
+impl Local {
+    /// Puts remote submissions on the ring, waits for `min_complete` completions, and handles them.
+    fn poll_io(&self, min_complete: u32) {
+        let mut done = [sys::Done { user: 0, result: 0, flags: 0 }; REAP_BATCH];
+        let reaped = {
+            let mut driver = self.driver.borrow_mut();
+            for op in self.shared.workers[self.index].submissions.lock().drain(..) {
+                driver.push(&op);
+            }
+            driver.wait(min_complete);
+            driver.reap(&mut done)
+        };
+        // Handled with the driver released: a completion may wake, drop and cancel ops.
+        for completion in &done[..reaped] {
+            if completion.user != sys::UNWATCHED {
+                op::complete(completion.user, completion.result);
+            }
+        }
+    }
+
+    fn next_task(&self, fair: bool) -> Option<TaskRef> {
+        let own = || self.shared.workers[self.index].queue.lock().pop_front();
+        let injected = || self.shared.injector.lock().pop_front();
+        if fair {
+            injected().or_else(own).or_else(|| self.steal())
+        } else {
+            own().or_else(injected).or_else(|| self.steal())
+        }
+    }
+
+    /// Takes the back half of the first non-empty queue after ours, and runs from it.
+    fn steal(&self) -> Option<TaskRef> {
+        let count = self.shared.workers.len();
+        for k in 1..count {
+            let victim = &self.shared.workers[(self.index + k) % count];
+            let stolen = {
+                let mut queue = victim.queue.lock();
+                let keep = queue.len() / 2;
+                queue.split_off(keep)
+            };
+            if !stolen.is_empty() {
+                let mut own = self.shared.workers[self.index].queue.lock();
+                own.extend(stolen);
+                return own.pop_front();
+            }
+        }
+        None
+    }
+
+    fn has_work(&self) -> bool {
+        let workers = &self.shared.workers;
+        !self.shared.injector.lock().is_empty()
+            || !workers[self.index].submissions.lock().is_empty()
+            || workers.iter().any(|worker| !worker.queue.lock().is_empty())
+    }
+
+    fn park(&self) {
+        self.shared.parked.lock().push(self.index);
+        // Looked at after registering, so work queued before then is seen here, and work
+        // queued after then notifies us; the eventfd keeps a notify that comes before the wait.
+        if !self.has_work() && self.shared.phase.load(Ordering::Acquire) == RUNNING {
+            self.poll_io(1);
+        }
+        self.shared.parked.lock().retain(|&index| index != self.index);
+    }
+}
+
+/// One worker's thread, until the runtime stops. Returns its driver so `run` can close it.
+fn work(index: usize, shared: Arc<Shared>) -> Driver {
+    let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
+    shared.workers[index].notifier.set(driver.notifier()).ok();
+    let local = Local { index, shared, driver: RefCell::new(driver) };
+    CURRENT.with(|current| current.set(&local));
+    let mut ticks: u32 = 0;
+    while local.shared.phase.load(Ordering::Acquire) == RUNNING {
+        ticks = ticks.wrapping_add(1);
+        let fair = ticks % FAIRNESS_INTERVAL == 0;
+        if fair {
+            local.poll_io(0);
+        }
+        match local.next_task(fair) {
+            Some(task) => task.run(),
+            None => local.park(),
+        }
+    }
+    CURRENT.with(|current| current.set(core::ptr::null()));
+    let Local { index: _, shared: _, driver } = local;
+    driver.into_inner()
+}
+
+/// Runs `future` on `workers` threads (the caller's among them) and returns its output once
+/// it is done. Tasks still running then are dropped. Ops still in flight then leak their
+/// buffers, which is safe: the kernel cancels them when the ring closes.
+pub fn run<T, F>(workers: usize, future: F) -> T
+where
+    F: Future<Output = T> + Send + Drop + 'static,
+    T: Send + Drop + 'static,
+{
+    assert!(workers > 0, "ratio: a runtime needs a worker");
+    let shared = Arc::new(Shared {
+        phase: AtomicU8::new(RUNNING),
+        injector: Mutex::new(VecDeque::new()),
+        workers: (0..workers)
+            .map(|_| Remote { queue: Mutex::new(VecDeque::new()), submissions: Mutex::new(Vec::new()), notifier: OnceLock::new() })
+            .collect(),
+        parked: Mutex::new(Vec::new()),
+    });
+
+    let stopper = shared.clone();
+    let (root, mut handle) = task::joined(async move {
+        let output = future.await;
+        stopper.phase.store(STOPPING, Ordering::Release);
+        for worker in &stopper.workers {
+            if let Some(notifier) = worker.notifier.get() {
+                notifier.notify();
+            }
+        }
+        output
+    });
+    shared.injector.lock().push_back(TaskRef::new(shared.clone(), root));
+
+    let threads: Vec<_> = (1..workers)
+        .map(|index| {
+            let shared = shared.clone();
+            std::thread::spawn(move || work(index, shared))
+        })
+        .collect();
+    let mut drivers = vec![work(0, shared.clone())];
+    drivers.extend(threads.into_iter().map(|thread| thread.join()));
+
+    // Tasks in queues hold the shared state, so clear them to break the cycle.
+    let leftover: Vec<TaskRef> = shared.injector.lock().drain(..).collect();
+    drop(leftover);
+    for worker in &shared.workers {
+        let leftover: Vec<TaskRef> = worker.queue.lock().drain(..).collect();
+        drop(leftover);
+    }
+    {
+        let _parked = shared.parked.lock();
+        shared.phase.store(CLOSED, Ordering::Release);
+        drop(drivers);
+    }
+
+    match Pin::new(&mut handle).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => unreachable!("ratio: the runtime stopped before its root future finished"),
+    }
+}
+
+/// Spawns `future` onto the current runtime. Panics off a worker thread.
+pub fn spawn<T, F>(future: F) -> JoinHandle<T>
+where
+    F: Future<Output = T> + Send + Drop + 'static,
+    T: Send + Drop + 'static,
+{
+    let (future, handle) = task::joined(future);
+    let shared = &current().shared;
+    shared.schedule(TaskRef::new(shared.clone(), future));
+    handle
+}
+
+/// Queues `op` on this worker's ring and returns the worker's index.
+pub fn submit(op: &sys::Op) -> usize {
+    let local = current();
+    local.driver.borrow_mut().push(op);
+    local.index
+}
+
+/// Queues a cancel on the ring of `worker`, which submitted the op. Off a worker, as when
+/// a runtime is being torn down, it does nothing: the ring's close cancels everything.
+pub fn cancel(worker: usize, op: sys::Op) {
+    let Some(local) = try_current() else { return };
+    if local.index == worker {
+        local.driver.borrow_mut().push(&op);
+        return;
+    }
+    let remote = &local.shared.workers[worker];
+    remote.submissions.lock().push(op);
+    if let Some(notifier) = remote.notifier.get() {
+        notifier.notify();
+    }
+}

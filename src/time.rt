@@ -1,0 +1,35 @@
+//! Timers on the driver's TIMEOUT op.
+
+use core::future::{Future, poll_fn};
+use std::task::Poll;
+use std::time::Duration;
+
+use crate::op::{Hold, Op};
+use crate::sys;
+
+/// Completes after `duration`.
+pub async fn sleep(duration: Duration) {
+    let time = sys::Timespec { sec: duration.as_secs() as i64, nsec: duration.subsec_nanos() as i64 };
+    // The kernel reports a timer that ran out as -ETIME; there is no other outcome to report.
+    let _ = Op::new(sys::Op::of(sys::TIMEOUT, -1, 1, 0), Hold::Time(time)).await;
+}
+
+/// `future`'s output, or None if `duration` passes first. The loser is dropped, which
+/// cancels any op it has in flight.
+pub async fn timeout<F>(duration: Duration, future: F) -> Option<F::Output>
+where
+    F: Future + Drop,
+{
+    let mut future = Box::pin(future);
+    let mut timer = Box::pin(sleep(duration));
+    poll_fn(move |context| {
+        if let Poll::Ready(output) = future.as_mut().poll(context) {
+            return Poll::Ready(Some(output));
+        }
+        if timer.as_mut().poll(context).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}

@@ -1,0 +1,21 @@
+//! ratio: an async I/O runtime on io_uring, with work-stealing workers.
+//!
+//! `run` starts workers and drives a root future; `spawn` adds tasks from inside it.
+//! I/O ops own their buffers until the kernel is done with them, so cancelling a
+//! future (dropping it) never frees memory that the kernel may still write.
+
+#![targets("x86_64-linux")]
+
+mod op;
+mod runtime;
+mod sys;
+mod task;
+
+pub mod net;
+pub mod time;
+
+#[cfg(test)]
+mod tests;
+
+pub use runtime::{run, spawn};
+pub use task::JoinHandle;

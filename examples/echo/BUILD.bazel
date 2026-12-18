@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "echo",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//:ratio",
+        "@rattle//library/std",
+    ],
+)

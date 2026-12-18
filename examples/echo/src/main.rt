@@ -1,0 +1,39 @@
+//! A TCP echo server: `echo [port]`, default 7007. Try `nc 127.0.0.1 7007`.
+
+use ratio::net::{TcpListener, TcpStream};
+
+async fn echo(stream: TcpStream) {
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        let (read, filled) = stream.read(buffer).await;
+        let Ok(count) = read else { return };
+        if count == 0 {
+            return;
+        }
+        let mut reply = filled;
+        reply.truncate(count);
+        let (written, mut sent) = stream.write_all(reply).await;
+        if written.is_err() {
+            return;
+        }
+        // Ownership came back with the result, so the same allocation serves the next read.
+        sent.resize(4096, 0);
+        buffer = sent;
+    }
+}
+
+#[unconfined]
+fn main() {
+    let port = std::env::args().nth(1).and_then(|arg| arg.parse().ok()).unwrap_or(7007);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    ratio::run(workers, async move {
+        let listener = TcpListener::bind([127, 0, 0, 1], port).expect("echo: can't listen");
+        println!("echo: listening on 127.0.0.1:{} with {} workers", port, workers);
+        loop {
+            match listener.accept().await {
+                Ok(stream) => drop(ratio::spawn(echo(stream))),
+                Err(error) => println!("echo: accept failed: {}", error),
+            }
+        }
+    });
+}

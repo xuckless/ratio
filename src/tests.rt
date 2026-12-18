@@ -1,0 +1,149 @@
+//! Runtime behavior, each at every worker count in WORKER_COUNTS. Each test starts and stops
+//! several runtimes in one process, so teardown and restart are tested by all of them.
+
+use core::future::Future;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::net::{TcpListener, TcpStream};
+use crate::time::{sleep, timeout};
+use crate::{run, spawn};
+
+/// One worker runs everything without stealing; more steal and wake across threads.
+const WORKER_COUNTS: [usize; 3] = [1, 2, 8];
+
+const LOCALHOST: [u8; 4] = [127, 0, 0, 1];
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+#[test]
+fn run_returns_the_root_output() {
+    for workers in WORKER_COUNTS {
+        assert_eq!(run(workers, async { 42u32 }), 42, "workers {}", workers);
+    }
+}
+
+#[test]
+fn every_spawned_task_finishes_and_hands_back_its_output() {
+    for workers in WORKER_COUNTS {
+        let sum = run(workers, async {
+            let handles: Vec<_> = (0..1000u64).map(|i| spawn(async move { i })).collect();
+            let mut sum = 0;
+            for handle in handles {
+                sum += handle.await;
+            }
+            sum
+        });
+        assert_eq!(sum, 499_500, "workers {}", workers);
+    }
+}
+
+fn leaves(depth: u32) -> Pin<Box<dyn Future<Output = u64> + Send + Drop>> {
+    Box::pin(async move {
+        if depth == 0 {
+            return 1;
+        }
+        let left = spawn(leaves(depth - 1));
+        let right = spawn(leaves(depth - 1));
+        left.await + right.await
+    })
+}
+
+#[test]
+fn tasks_spawn_tasks_from_any_worker() {
+    for workers in WORKER_COUNTS {
+        assert_eq!(run(workers, leaves(10)), 1024, "workers {}", workers);
+    }
+}
+
+#[test]
+fn a_detached_task_keeps_running() {
+    for workers in WORKER_COUNTS {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let seen = ran.clone();
+        run(workers, async move {
+            drop(spawn(async move {
+                sleep(ms(5)).await;
+                seen.fetch_add(1, Ordering::SeqCst);
+            }));
+            sleep(ms(50)).await;
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "workers {}", workers);
+    }
+}
+
+#[test]
+fn sleep_lasts_at_least_its_duration() {
+    for workers in WORKER_COUNTS {
+        let start = Instant::now();
+        run(workers, sleep(ms(30)));
+        assert!(start.elapsed() >= ms(30), "workers {}", workers);
+    }
+}
+
+#[test]
+fn sleeps_overlap() {
+    // 200 sleeps of 20 ms finish in far less than their 4 s sum.
+    for workers in WORKER_COUNTS {
+        let start = Instant::now();
+        run(workers, async {
+            let handles: Vec<_> = (0..200).map(|_| spawn(sleep(ms(20)))).collect();
+            for handle in handles {
+                handle.await;
+            }
+        });
+        let elapsed = start.elapsed();
+        assert!(elapsed >= ms(20) && elapsed < ms(1000), "workers {}: {:?}", workers, elapsed);
+    }
+}
+
+#[test]
+fn timeout_gives_the_output_of_a_fast_future() {
+    for workers in WORKER_COUNTS {
+        assert_eq!(run(workers, timeout(ms(1000), async { 7u8 })), Some(7), "workers {}", workers);
+    }
+}
+
+#[test]
+fn timeout_cancels_an_op_in_flight() {
+    // The first accept times out with no client and is cancelled. The listener still works
+    // afterwards, so the cancelled accept took no connection with it.
+    for workers in WORKER_COUNTS {
+        let accepted = run(workers, async {
+            let listener = TcpListener::bind(LOCALHOST, 0).expect("bind");
+            let port = listener.port().expect("port");
+            let timed_out = timeout(ms(20), listener.accept()).await.is_none();
+            let client = spawn(async move { TcpStream::connect(LOCALHOST, port).await.is_ok() });
+            let served = listener.accept().await.is_ok();
+            timed_out && served && client.await
+        });
+        assert!(accepted, "workers {}", workers);
+    }
+}
+
+#[test]
+fn tcp_bytes_make_a_round_trip() {
+    for workers in WORKER_COUNTS {
+        let reply = run(workers, async {
+            let listener = TcpListener::bind(LOCALHOST, 0).expect("bind");
+            let port = listener.port().expect("port");
+            let server = spawn(async move {
+                let stream = listener.accept().await.expect("accept");
+                let (read, mut buffer) = stream.read(vec![0u8; 64]).await;
+                buffer.truncate(read.expect("server read"));
+                stream.write_all(buffer).await.0.expect("server write");
+            });
+            let client = TcpStream::connect(LOCALHOST, port).await.expect("connect");
+            client.write_all(b"ping".to_vec()).await.0.expect("client write");
+            let (read, mut buffer) = client.read(vec![0u8; 64]).await;
+            buffer.truncate(read.expect("client read"));
+            server.await;
+            buffer
+        });
+        assert_eq!(reply, b"ping".to_vec(), "workers {}", workers);
+    }
+}

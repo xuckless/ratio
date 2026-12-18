@@ -1,0 +1,44 @@
+# ratio
+
+An async I/O runtime for [Rattle](https://github.com/anthropics/rattle): io_uring underneath, stackless tasks on work-stealing workers above. In the spirit of tokio and zio, sized to be proved later.
+
+```rattle
+ratio::run(workers, async {
+    let listener = TcpListener::bind([127, 0, 0, 1], 7007)?;
+    loop {
+        let stream = listener.accept().await?;
+        drop(ratio::spawn(echo(stream)));
+    }
+});
+```
+
+## Design
+
+| Layer | File | What it does |
+|---|---|---|
+| Driver ABI | `sys/driver.h` | Completion-based: `push` an op, `wait`, `reap` completions, `notify` from any thread. The only seam a new OS backend touches. |
+| io_uring | `sys/uring.c` | The ABI on raw syscalls (no liburing). Opcodes map by table. An eventfd read in the ring lets other threads wake a parked worker. |
+| Ops | `src/op.rt` | An op is a future that **owns** what the kernel reads or writes (`Hold`). Its `Arc` is the kernel's `user_data`, so dropping the future mid-flight marks it `Abandoned` and the memory lives until the completion arrives. A cancel goes to the ring that submitted it. |
+| Tasks | `src/task.rt` | A task's lifecycle is one `AtomicU8` driven by a `state × event → next` table (`IDLE`, `SCHEDULED`, `RUNNING`, `NOTIFIED`, `DONE`). Entering `SCHEDULED` is the only way into a queue, so a task is polled by one thread at a time. |
+| Workers | `src/runtime.rt` | One ring and one run queue per worker, plus a global injector. An idle worker steals the back half of another's queue, then parks in its ring's wait. Every 61 polls a worker reaps I/O and checks the injector first, for fairness. |
+| API | `src/net.rt`, `src/time.rt` | `TcpListener`, `TcpStream` with owned buffers (`read`, `write`, `write_all`), `sleep`, `timeout`. |
+
+Why stackless: Rattle's `asm fn` must restore `rsp` and can't call out, and its FFI forbids foreign code jumping past Rattle frames. So zio-style stack switching isn't sound in Rattle today. Rattle's own `async` and `Waker` are the light coroutines.
+
+## Building
+
+Needs the Rattle compiler built from source (`bootstrap.sh`, a few hours) at the path in `MODULE.bazel`, and Bazelisk as `bazel`.
+
+```sh
+bazel test //:driver_test             # the C driver, alone
+bazel test //:ratio_test              # the runtime
+bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007
+```
+
+## Status
+
+- Unproved (`proved = False`). The next phase is verifying it the Rattle way, starting with the pure parts: the task transition table, the op lifecycle, the queue arithmetic.
+- io_uring only. kqueue and IOCP would implement `sys/driver.h`, and are deferred.
+- When `run` returns, ops still in flight leak their memory rather than free it under the kernel. The ring's close cancels them.
+
+Rattle problems met along the way are in [ISSUES.md](ISSUES.md).

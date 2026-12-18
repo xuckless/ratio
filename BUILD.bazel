@@ -1,0 +1,36 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+# The OS driver: the only C, and the only code that makes syscalls.
+cc_library(
+    name = "sys",
+    srcs = ["sys/uring.c"],
+    hdrs = ["sys/driver.h"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+)
+
+cc_test(
+    name = "driver_test",
+    size = "small",
+    srcs = ["sys/driver_test.c"],
+    linkopts = ["-pthread"],
+    deps = [":sys"],
+)
+
+# Unproved for now: the next phase adds contracts and proofs, starting with the pure parts.
+rattle_library(
+    name = "ratio",
+    cc_deps = [":sys"],
+    const_eval = True,
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "ratio_test",
+    size = "small",
+    crate = ":ratio",
+    proved = False,
+)

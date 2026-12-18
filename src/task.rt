@@ -1,0 +1,158 @@
+//! A spawned future, its lifecycle, and the handle that awaits its output.
+
+use core::future::Future;
+use core::sync::atomic::{AtomicU8, Ordering};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use crate::runtime::Shared;
+
+pub type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send + Drop>>;
+
+// Task states.
+const IDLE: u8 = 0; // waiting on a waker
+const SCHEDULED: u8 = 1; // in a run queue
+const RUNNING: u8 = 2; // being polled
+const NOTIFIED: u8 = 3; // woken while being polled, so it runs again after this poll
+const DONE: u8 = 4; // finished: wakes do nothing
+
+// Events.
+const WAKE: usize = 0;
+const START: usize = 1;
+const PENDING: usize = 2;
+const READY: usize = 3;
+
+/// The event can't happen in this state; reaching it is a runtime bug.
+const NEVER: u8 = u8::MAX;
+
+/// state × event → next state. Every lifecycle change is a row here: add a state or a row,
+/// never a branch in `step`. Entering SCHEDULED from another state queues the task, and
+/// that is the only side effect, so a task is in at most one queue and polled by one thread.
+const NEXT: [[u8; 4]; 5] = [
+    //             WAKE       START    PENDING    READY
+    /* IDLE */      [SCHEDULED, NEVER, NEVER, NEVER],
+    /* SCHEDULED */ [SCHEDULED, RUNNING, NEVER, NEVER],
+    /* RUNNING */   [NOTIFIED, NEVER, IDLE, DONE],
+    /* NOTIFIED */  [NOTIFIED, NEVER, SCHEDULED, DONE],
+    /* DONE */      [DONE, NEVER, NEVER, NEVER],
+];
+
+pub struct Task {
+    state: AtomicU8,
+    future: Mutex<Option<BoxFuture>>,
+    shared: Arc<Shared>,
+}
+
+/// The pointer-sized handle that run queues and wakers hold.
+#[derive(Clone, Drop)]
+pub struct TaskRef(Arc<Task>);
+
+impl TaskRef {
+    /// A task that starts out scheduled; the caller queues it.
+    pub fn new(shared: Arc<Shared>, future: BoxFuture) -> TaskRef {
+        TaskRef(Arc::new(Task { state: AtomicU8::new(SCHEDULED), future: Mutex::new(Some(future)), shared }))
+    }
+
+    /// Applies `event` and returns whether the task must now be queued.
+    fn step(&self, event: usize) -> bool {
+        let mut from = self.0.state.load(Ordering::Acquire);
+        loop {
+            let to = NEXT[from as usize][event];
+            assert!(to != NEVER, "ratio: task event {} in state {}", event, from);
+            match self.0.state.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return to == SCHEDULED && from != SCHEDULED,
+                Err(now) => from = now,
+            }
+        }
+    }
+
+    /// Polls the future once. Only a worker that took the task from a queue calls this.
+    pub fn run(self) {
+        self.step(START);
+        let waker = Waker::new(self.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut slot = self.0.future.lock();
+        let ready = match &mut *slot {
+            Some(future) => future.as_mut().poll(&mut context).is_ready(),
+            None => true,
+        };
+        if ready {
+            // Dropped under the lock: a wake from its destructor only moves RUNNING to NOTIFIED.
+            *slot = None;
+        }
+        drop(slot);
+        drop(waker);
+        if self.step(if ready { READY } else { PENDING }) {
+            let shared = self.0.shared.clone();
+            shared.schedule(self);
+        }
+    }
+}
+
+impl std::task::Task for TaskRef {
+    fn wake_by_ref(&self) {
+        if self.step(WAKE) {
+            self.0.shared.schedule(self.clone());
+        }
+    }
+
+    fn waker(&self) -> Waker {
+        Waker::new(self.clone())
+    }
+
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
+
+/// Where a task leaves its output for its handle.
+#[derive(Drop)]
+enum Outcome<T> {
+    Running(Option<Waker>),
+    Finished(T),
+    Taken,
+}
+
+/// Awaits a spawned task's output. Dropping it detaches the task, which keeps running.
+#[derive(Drop)]
+pub struct JoinHandle<T> {
+    outcome: Arc<Mutex<Outcome<T>>>,
+}
+
+/// Wraps `future` so that its output reaches the returned handle.
+pub fn joined<T, F>(future: F) -> (BoxFuture, JoinHandle<T>)
+where
+    F: Future<Output = T> + Send + Drop + 'static,
+    T: Send + Drop + 'static,
+{
+    let outcome = Arc::new(Mutex::new(Outcome::Running(None)));
+    let sender = outcome.clone();
+    let task: BoxFuture = Box::pin(async move {
+        let output = future.await;
+        let waiting = std::mem::replace(&mut *sender.lock(), Outcome::Finished(output));
+        // Wake after unlocking, since the handle's poll takes the lock.
+        if let Outcome::Running(Some(waker)) = waiting {
+            waker.wake();
+        }
+    });
+    (task, JoinHandle { outcome })
+}
+
+impl<T: Drop> Future for JoinHandle<T> {
+    type Output = T;
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<T> {
+        let mut outcome = self.outcome.lock();
+        match std::mem::replace(&mut *outcome, Outcome::Taken) {
+            Outcome::Finished(output) => Poll::Ready(output),
+            Outcome::Running(_) => {
+                *outcome = Outcome::Running(Some(context.waker().clone()));
+                Poll::Pending
+            }
+            Outcome::Taken => panic!("ratio: JoinHandle polled after it was ready"),
+        }
+    }
+
+    fn finish(pin self) {}
+}
