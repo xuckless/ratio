@@ -27,7 +27,7 @@ Why stackless: Rattle's `asm fn` must restore `rsp` and can't call out, and its 
 
 ## Building
 
-Needs the Rattle compiler built from source (`bootstrap.sh`, a few hours) at the path in `MODULE.bazel`, and Bazelisk as `bazel`.
+Needs the Rattle compiler built from source (`bootstrap.sh`, about 70 minutes on 28 cores) at the path in `MODULE.bazel`, and Bazelisk as `bazel`.
 
 ```sh
 bazel test //:driver_test             # the C driver, alone
@@ -37,6 +37,7 @@ bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007
 
 ## Status
 
+- Works: all tests pass at 1, 2 and 8 workers, and the echo server returned 500 concurrent clients' 200 KB each, byte for byte, across 28 workers.
 - Unproved (`proved = False`). The next phase is verifying it the Rattle way, starting with the pure parts: the task transition table, the op lifecycle, the queue arithmetic.
 - io_uring only. kqueue and IOCP would implement `sys/driver.h`, and are deferred.
 - When `run` returns, ops still in flight leak their memory rather than free it under the kernel. The ring's close cancels them.

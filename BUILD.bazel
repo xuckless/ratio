@@ -32,5 +32,6 @@ rattle_test(
     name = "ratio_test",
     size = "small",
     crate = ":ratio",
+    cc_deps = [],
     proved = False,
 )

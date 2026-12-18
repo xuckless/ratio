@@ -38,6 +38,7 @@ const NEXT: [[u8; 4]; 5] = [
     /* DONE */      [DONE, NEVER, NEVER, NEVER],
 ];
 
+#[derive(Drop)]
 pub struct Task {
     state: AtomicU8,
     future: Mutex<Option<BoxFuture>>,

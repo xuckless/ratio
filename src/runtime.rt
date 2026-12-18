@@ -25,6 +25,7 @@ const STOPPING: u8 = 1; // the root future finished: workers leave their loops
 const CLOSED: u8 = 2; // drivers are closed: nothing may notify
 
 /// What other threads may touch of one worker.
+#[derive(Drop)]
 struct Remote {
     queue: Mutex<VecDeque<TaskRef>>,
     /// Ops that must go on this worker's ring but were made elsewhere (cancels).
@@ -32,6 +33,7 @@ struct Remote {
     notifier: OnceLock<Notifier>,
 }
 
+#[derive(Drop)]
 pub struct Shared {
     phase: AtomicU8,
     injector: Mutex<VecDeque<TaskRef>>,
@@ -41,6 +43,7 @@ pub struct Shared {
 }
 
 /// A worker's own state, reachable from its thread through `CURRENT`.
+#[derive(Drop)]
 struct Local {
     index: usize,
     shared: Arc<Shared>,

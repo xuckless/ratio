@@ -22,7 +22,7 @@ where
 {
     let mut future = Box::pin(future);
     let mut timer = Box::pin(sleep(duration));
-    poll_fn(move |context| {
+    let output = poll_fn(|context| {
         if let Poll::Ready(output) = future.as_mut().poll(context) {
             return Poll::Ready(Some(output));
         }
@@ -31,5 +31,9 @@ where
         }
         Poll::Pending
     })
-    .await
+    .await;
+    // Drop the loser now, so its op is cancelled before the caller's next op is submitted.
+    drop(future);
+    drop(timer);
+    output
 }

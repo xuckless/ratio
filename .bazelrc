@@ -1,5 +1,3 @@
-# As Rattle's own .bazelrc: its rules need the nightly Rust channel.
-build --@rules_rust//rust/toolchain/channel=nightly
 build --incompatible_strict_action_env
 test --test_output=errors
 try-import %workspace%/user.bazelrc

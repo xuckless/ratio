@@ -7,7 +7,6 @@ use crate::op::{Hold, Op};
 use crate::sys;
 
 /// An open file descriptor, closed on drop.
-#[derive(Drop)]
 struct Fd(i32);
 
 impl Drop for Fd {
@@ -16,10 +15,12 @@ impl Drop for Fd {
     }
 }
 
+#[derive(Drop)]
 pub struct TcpListener {
     fd: Fd,
 }
 
+#[derive(Drop)]
 pub struct TcpStream {
     fd: Fd,
 }
