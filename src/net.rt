@@ -1,17 +1,20 @@
 //! TCP over the driver. Reads and writes take an owned buffer and give it back with the
-//! result, since the kernel uses it while the op is in flight.
+//! result, so one allocation serves a whole connection.
 
 use std::io;
 
-use crate::op::{Hold, Op};
+use crate::op::Op;
 use crate::sys;
+
+/// AF_INET, as a sockaddr's first two bytes hold it on this (little-endian) target.
+const AF_INET: [u8; 2] = [2, 0];
 
 /// An open file descriptor, closed on drop.
 struct Fd(i32);
 
 impl Drop for Fd {
     fn drop(&mut self) {
-        unsafe { sys::close(self.0) };
+        sys::close(self.0);
     }
 }
 
@@ -28,23 +31,23 @@ pub struct TcpStream {
 impl TcpListener {
     /// Listens on `ip:port`; port 0 picks a free one (see `port`).
     pub fn bind(ip: [u8; 4], port: u16) -> io::Result<TcpListener> {
-        let fd = sys::check(unsafe { sys::ratio_tcp_listen(u32::from_be_bytes(ip), port, 1024) })?;
+        let fd = sys::check(sys::ratio_tcp_listen(u32::from_be_bytes(ip), port, 1024))?;
         Ok(TcpListener { fd: Fd(fd as i32) })
     }
 
     pub fn port(&self) -> io::Result<u16> {
-        Ok(sys::check(unsafe { sys::ratio_local_port(self.fd.0) })? as u16)
+        Ok(sys::check(sys::ratio_local_port(self.fd.0))? as u16)
     }
 
     pub async fn accept(&self) -> io::Result<TcpStream> {
         loop {
-            let (result, _) = Op::new(sys::Op::of(sys::ACCEPT, self.fd.0, 0, 0), Hold::Nothing).await;
+            let (result, _) = Op::new(sys::Op::of(sys::ACCEPT, self.fd.0, 0, 0), Vec::new()).await;
             if result != -sys::EAGAIN {
                 return Ok(TcpStream { fd: Fd(sys::check(result)? as i32) });
             }
             // ACCEPT never waits: its kernel wait can lose a wakeup to a cancelled accept
             // (ISSUES.md, kernel 1). READABLE's can't, and another accept may win the race.
-            let (ready, _) = Op::new(sys::Op::of(sys::READABLE, self.fd.0, 0, 0), Hold::Nothing).await;
+            let (ready, _) = Op::new(sys::Op::of(sys::READABLE, self.fd.0, 0, 0), Vec::new()).await;
             sys::check(ready)?;
         }
     }
@@ -52,10 +55,11 @@ impl TcpListener {
 
 impl TcpStream {
     pub async fn connect(ip: [u8; 4], port: u16) -> io::Result<TcpStream> {
-        let stream = TcpStream { fd: Fd(sys::check(unsafe { sys::ratio_tcp_socket() })? as i32) };
-        let mut addr = [0u8; 16];
-        let len = unsafe { sys::ratio_sockaddr_v4(addr.as_mut_ptr(), u32::from_be_bytes(ip), port) };
-        let (result, _) = Op::new(sys::Op::of(sys::CONNECT, stream.fd.0, 0, len as u64), Hold::Addr(addr)).await;
+        let stream = TcpStream { fd: Fd(sys::check(sys::ratio_tcp_socket())? as i32) };
+        // struct sockaddr_in: family, port and address in network order, then 8 zero bytes.
+        let port = port.to_be_bytes();
+        let addr = vec![AF_INET[0], AF_INET[1], port[0], port[1], ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0];
+        let (result, _) = Op::new(sys::Op::of(sys::CONNECT, stream.fd.0, 0, 0), addr).await;
         sys::check(result)?;
         Ok(stream)
     }
@@ -85,9 +89,12 @@ impl TcpStream {
     }
 }
 
+/// Sends or receives `buffer`. The count is clamped to the buffer, whatever the kernel says.
 async fn transfer(opcode: u32, fd: i32, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
-    let len = buffer.len() as u64;
-    let (result, hold) = Op::new(sys::Op::of(opcode, fd, len, 0), Hold::Bytes(buffer)).await;
-    let Hold::Bytes(buffer) = hold else { unreachable!("ratio: a transfer gives back its buffer") };
-    (sys::check(result).map(|count| count as usize), buffer)
+    let len = buffer.len();
+    let (result, buffer) = Op::new(sys::Op::of(opcode, fd, len as u64, 0), buffer).await;
+    match sys::check(result) {
+        Ok(_) => (Ok(sys::count(result, len)), buffer),
+        Err(error) => (Err(error), buffer),
+    }
 }

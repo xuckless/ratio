@@ -1,5 +1,5 @@
-//! One driver op as a future. The op owns what the kernel reads or writes until the
-//! kernel is done with it, so dropping the future early can't free memory under the kernel.
+//! One driver op as a future. The driver owns the memory the kernel uses, so the op keeps
+//! only its own bytes: input to copy in at submit, or room for output to copy out after.
 
 use core::future::Future;
 use std::sync::{Arc, Mutex};
@@ -8,26 +8,6 @@ use std::task::{Context, Poll, Waker};
 use crate::lifecycle::{self, OpEvent, OpPhase};
 use crate::runtime;
 use crate::sys;
-
-/// What an op lends the kernel. Its address goes in the op's `addr` when it is submitted.
-#[derive(Drop)]
-pub enum Hold {
-    Nothing,
-    Bytes(Vec<u8>),
-    Addr([u8; 16]),
-    Time(sys::Timespec),
-}
-
-impl Hold {
-    fn addr(&mut self) -> Option<u64> {
-        match self {
-            Hold::Nothing => None,
-            Hold::Bytes(bytes) => Some(bytes.as_mut_ptr() as u64),
-            Hold::Addr(addr) => Some(addr.as_mut_ptr() as u64),
-            Hold::Time(time) => Some(time as *mut sys::Timespec as u64),
-        }
-    }
-}
 
 /// One op. `phase` is its whole lifecycle and moves only through `lifecycle::op_next`;
 /// the other fields are that phase's data.
@@ -41,9 +21,10 @@ struct Inner {
     waker: Option<Waker>,
     worker: usize,
     key: u64,
-    /// The kernel's result, set on entering Completed.
+    /// The kernel's result, or the driver's refusal, set on entering Completed or Finished.
     result: i32,
-    hold: Hold,
+    /// Input bytes (writes, sends, addresses, times), or room for output (reads, receives).
+    bytes: Vec<u8>,
 }
 
 impl Inner {
@@ -52,6 +33,11 @@ impl Inner {
         self.phase = lifecycle::op_next(self.phase, event).expect("ratio: op event can't happen in this phase");
         self.phase
     }
+
+    /// The result and the bytes, for the future's output.
+    fn output(&mut self) -> (i32, Vec<u8>) {
+        (self.result, std::mem::replace(&mut self.bytes, Vec::new()))
+    }
 }
 
 #[derive(Drop)]
@@ -59,21 +45,25 @@ pub struct Cell {
     inner: Mutex<Inner>,
 }
 
-/// A pending op: awaiting it gives the syscall's result (or -errno) and what it held.
+/// A pending op: awaiting it gives the syscall's result (or -errno) and its bytes. After a
+/// read or receive, the first `result` bytes are what arrived.
 pub struct Op {
     cell: Arc<Cell>,
 }
 
 impl Op {
-    pub fn new(op: sys::Op, hold: Hold) -> Op {
-        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, key: 0, result: 0, hold };
+    pub fn new(op: sys::Op, bytes: Vec<u8>) -> Op {
+        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, key: 0, result: 0, bytes };
         Op { cell: Arc::new(Cell { inner: Mutex::new(inner) }) }
     }
 }
 
-/// Called by a worker for each completion it reaps, with the cell it took from its slab.
-pub fn complete(cell: Arc<Cell>, result: i32) {
+/// Called by a worker for each completion it reaps, with the cell it took from its slab
+/// and the worker's driver, which copies out the op's output and frees its data.
+pub fn complete(cell: Arc<Cell>, result: i32, driver: &mut sys::Driver) {
     let mut inner = cell.inner.lock();
+    let arrived = sys::count(result, inner.bytes.len());
+    driver.take(inner.key, &mut inner.bytes[..arrived]);
     inner.result = result;
     inner.step(OpEvent::Reap);
     let waker = inner.waker.take();
@@ -85,22 +75,27 @@ pub fn complete(cell: Arc<Cell>, result: i32) {
 }
 
 impl Future for Op {
-    type Output = (i32, Hold);
+    type Output = (i32, Vec<u8>);
 
-    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<(i32, Hold)> {
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<(i32, Vec<u8>)> {
         let mut inner = self.cell.inner.lock();
-        let from = inner.phase;
-        match inner.step(OpEvent::Poll) {
-            OpPhase::Finished => return Poll::Ready((inner.result, std::mem::replace(&mut inner.hold, Hold::Nothing))),
-            _ => inner.waker = Some(context.waker().clone()),
+        if let OpPhase::Unsubmitted = inner.phase {
+            match runtime::submit(inner.op, &inner.bytes, self.cell.clone()) {
+                Ok((worker, key)) => {
+                    inner.worker = worker;
+                    inner.key = key;
+                }
+                Err(refusal) => {
+                    inner.result = refusal;
+                    inner.step(OpEvent::Refuse);
+                    return Poll::Ready(inner.output());
+                }
+            }
         }
-        if let OpPhase::Unsubmitted = from {
-            let mut op = inner.op;
-            op.addr = inner.hold.addr().unwrap_or(op.addr);
-            let (worker, key) = runtime::submit(op, self.cell.clone());
-            inner.worker = worker;
-            inner.key = key;
+        if let OpPhase::Finished = inner.step(OpEvent::Poll) {
+            return Poll::Ready(inner.output());
         }
+        inner.waker = Some(context.waker().clone());
         Poll::Pending
     }
 

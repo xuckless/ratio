@@ -129,6 +129,8 @@ pub enum OpEvent {
     Reap,
     /// Its future is dropped.
     Discard,
+    /// The driver wouldn't take it, so it ends at once with that error.
+    Refuse,
 }
 
 /// Whether the kernel holds a reference to the op and may still use its memory.
@@ -159,6 +161,10 @@ pub fn op_next(phase: OpPhase, event: OpEvent) -> Option<OpPhase>
     ensures discard_waits { phase ≡ types.InFlight → event ≡ types.Discard → result ≡ Some types.Abandoned }
     // A dropped future's op is never polled again.
     ensures abandoned_is_not_polled { phase ≡ types.Abandoned → event ≡ types.Poll → result ≡ None }
+    // Only an op the kernel never had can be refused, and that ends it.
+    ensures refused_was_unsubmitted {
+        event ≡ types.Refuse → result ≢ None → (phase ≡ types.Unsubmitted × result ≡ Some types.Finished)
+    }
 {
     match (phase, event) {
         (OpPhase::Unsubmitted, OpEvent::Poll) => Some(OpPhase::InFlight),
@@ -170,6 +176,7 @@ pub fn op_next(phase: OpPhase, event: OpEvent) -> Option<OpPhase>
         (OpPhase::InFlight, OpEvent::Discard) => Some(OpPhase::Abandoned),
         (OpPhase::Completed, OpEvent::Discard) => Some(OpPhase::Finished),
         (OpPhase::Finished, OpEvent::Discard) => Some(OpPhase::Finished),
+        (OpPhase::Unsubmitted, OpEvent::Refuse) => Some(OpPhase::Finished),
         _ => None,
     }
 }

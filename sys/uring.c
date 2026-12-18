@@ -1,4 +1,7 @@
 // io_uring backend of the ratio driver ABI (driver.h), on raw syscalls.
+//
+// driver.h's promises are axioms of Rattle's proofs. The checks that keep
+// them true at any arguments are marked "axiom:".
 
 #define _GNU_SOURCE
 #include "driver.h"
@@ -8,6 +11,7 @@
 #include <linux/io_uring.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -19,26 +23,41 @@
 // The user value of the driver's own read on its eventfd. reap never returns it.
 #define NOTIFY_USER UINT64_MAX
 
-// ratio opcode -> io_uring opcode, its per-op flags, and its ioprio flags. Every
-// other field passes through, so a new opcode is one row here and one in driver.h.
+// Where an op's bytes go, by opcode.
+enum data {
+    NO_DATA,   // addr and len are 0
+    IN_LEN,    // input bytes; addr = copy, len = their count
+    IN_OFF,    // input bytes; addr = copy, off = their count (CONNECT's sockaddr length)
+    IN_TIME,   // 16 input bytes; addr = copy, len = 1 (TIMEOUT's count of timespecs)
+    OUT_LEN,   // output; addr = buffer of op->len bytes, len = op->len
+    KEY,       // addr = op->addr, a user value (CANCEL's target)
+};
+
+// ratio opcode -> io_uring opcode, its per-op flags, its ioprio flags, where its
+// bytes go, and whether op->offset is a file position. Every other SQE field is
+// 0 or the driver's own: axiom: no integer from the caller becomes an address,
+// so `off` (ACCEPT's and SEND's addr2) passes only for READ and WRITE.
+// A new opcode is one row here and one in driver.h.
 static const struct {
     uint8_t op;
     uint32_t op_flags;
     uint16_t ioprio;
-} OP_TABLE[RATIO_OPCODES] = {
-    [RATIO_NOP] = {IORING_OP_NOP, 0, 0},
-    [RATIO_READ] = {IORING_OP_READ, 0, 0},
-    [RATIO_WRITE] = {IORING_OP_WRITE, 0, 0},
-    [RATIO_ACCEPT] = {IORING_OP_ACCEPT, SOCK_CLOEXEC, IORING_ACCEPT_DONTWAIT},
-    [RATIO_CONNECT] = {IORING_OP_CONNECT, 0, 0},
-    [RATIO_RECV] = {IORING_OP_RECV, 0, 0},
-    [RATIO_SEND] = {IORING_OP_SEND, MSG_NOSIGNAL, 0},
-    [RATIO_CLOSE] = {IORING_OP_CLOSE, 0, 0},
-    [RATIO_TIMEOUT] = {IORING_OP_TIMEOUT, 0, 0},
-    [RATIO_CANCEL] = {IORING_OP_ASYNC_CANCEL, 0, 0},
+    enum data data;
+    int position;
+} OPS[RATIO_OPCODES] = {
+    [RATIO_NOP] = {IORING_OP_NOP, 0, 0, NO_DATA, 0},
+    [RATIO_READ] = {IORING_OP_READ, 0, 0, OUT_LEN, 1},
+    [RATIO_WRITE] = {IORING_OP_WRITE, 0, 0, IN_LEN, 1},
+    [RATIO_ACCEPT] = {IORING_OP_ACCEPT, SOCK_CLOEXEC, IORING_ACCEPT_DONTWAIT, NO_DATA, 0},
+    [RATIO_CONNECT] = {IORING_OP_CONNECT, 0, 0, IN_OFF, 0},
+    [RATIO_RECV] = {IORING_OP_RECV, 0, 0, OUT_LEN, 0},
+    [RATIO_SEND] = {IORING_OP_SEND, MSG_NOSIGNAL, 0, IN_LEN, 0},
+    [RATIO_CLOSE] = {IORING_OP_CLOSE, 0, 0, NO_DATA, 0},
+    [RATIO_TIMEOUT] = {IORING_OP_TIMEOUT, 0, 0, IN_TIME, 0},
+    [RATIO_CANCEL] = {IORING_OP_ASYNC_CANCEL, 0, 0, KEY, 0},
     // ACCEPT never waits; READABLE waits instead. ACCEPT's own wait is exclusive, and a
     // connection that lands while one is being cancelled wakes only that one (ISSUES.md, kernel 1).
-    [RATIO_READABLE] = {IORING_OP_POLL_ADD, POLLIN, 0},
+    [RATIO_READABLE] = {IORING_OP_POLL_ADD, POLLIN, 0, NO_DATA, 0},
 };
 
 // Setup flags to try, best first. The first that the kernel takes wins;
@@ -47,6 +66,16 @@ static const uint32_t SETUP_FLAGS[] = {
     IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN,
     IORING_SETUP_SUBMIT_ALL,
     0,
+};
+
+// The bytes of one op with data, until take frees them. Indexed by the low
+// 32 bits of the op's user value.
+struct held {
+    uint64_t user;
+    uint8_t *bytes; // NULL: the slot is free
+    size_t len;
+    int output;     // take copies bytes out
+    int reaped;     // axiom: take frees only after the kernel is done
 };
 
 struct ratio_driver {
@@ -72,7 +101,34 @@ struct ratio_driver {
     uint32_t *cq_head;
     uint32_t *cq_tail;
     struct io_uring_cqe *cqes;
+
+    struct held *held;
+    size_t held_cap;
 };
+
+// Handles: generation << 32 | slot. A slot's fields change only under `table_lock`,
+// and `owner` is written last on open and first on close, so a thread that reads its
+// own tag there may use the driver without the lock: only it can close it.
+#define DRIVERS 1024
+static struct {
+    struct ratio_driver *driver;
+    uint32_t generation;
+    const void *owner;
+} table[DRIVERS];
+static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// A tag unique among live threads: the address of a thread-local.
+static _Thread_local char thread_tag;
+
+// axiom: a driver for this handle owned by the calling thread, or NULL.
+static struct ratio_driver *owned(int64_t handle) {
+    if (handle < 0) return NULL;
+    uint32_t slot = (uint32_t)handle, generation = (uint32_t)((uint64_t)handle >> 32);
+    if (slot >= DRIVERS) return NULL;
+    if (__atomic_load_n(&table[slot].owner, __ATOMIC_ACQUIRE) != &thread_tag) return NULL;
+    if (table[slot].generation != generation) return NULL;
+    return table[slot].driver;
+}
 
 static int sys_setup(uint32_t entries, struct io_uring_params *params) {
     long fd = syscall(__NR_io_uring_setup, entries, params);
@@ -84,7 +140,18 @@ static int sys_enter(int fd, uint32_t submit, uint32_t min_complete, uint32_t fl
     return n < 0 ? -errno : (int)n;
 }
 
-int ratio_driver_open(struct ratio_driver **out, uint32_t entries) {
+// Unmaps and closes what open made. Held buffers leak, though their list doesn't:
+// the kernel may still use them after the ring is closed.
+static void destroy(struct ratio_driver *d) {
+    free(d->held);
+    if (d->sqes && d->sqes != MAP_FAILED) munmap(d->sqes, d->sqes_size);
+    if (d->ring && d->ring != MAP_FAILED) munmap(d->ring, d->ring_size);
+    if (d->event_fd >= 0) close(d->event_fd);
+    close(d->ring_fd);
+    free(d);
+}
+
+static struct ratio_driver *create(uint32_t entries, int *err) {
     struct io_uring_params params;
     int fd = -EINVAL;
     for (size_t i = 0; i < sizeof SETUP_FLAGS / sizeof *SETUP_FLAGS && fd == -EINVAL; i++) {
@@ -92,16 +159,20 @@ int ratio_driver_open(struct ratio_driver **out, uint32_t entries) {
         params.flags = SETUP_FLAGS[i];
         fd = sys_setup(entries, &params);
     }
-    if (fd < 0) return fd;
+    if (fd < 0) {
+        *err = fd;
+        return NULL;
+    }
     if (!(params.features & IORING_FEAT_SINGLE_MMAP)) {
         close(fd);
-        return -ENOSYS;
+        *err = -ENOSYS;
+        return NULL;
     }
-
     struct ratio_driver *d = calloc(1, sizeof *d);
     if (!d) {
         close(fd);
-        return -ENOMEM;
+        *err = -ENOMEM;
+        return NULL;
     }
     d->ring_fd = fd;
     size_t sq_size = params.sq_off.array + params.sq_entries * sizeof(uint32_t);
@@ -112,9 +183,9 @@ int ratio_driver_open(struct ratio_driver **out, uint32_t entries) {
     d->sqes = mmap(NULL, d->sqes_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
     d->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (d->ring == MAP_FAILED || d->sqes == MAP_FAILED || d->event_fd < 0) {
-        int err = -errno;
-        ratio_driver_close(d);
-        return err;
+        *err = -errno;
+        destroy(d);
+        return NULL;
     }
 
     char *ring = d->ring;
@@ -131,50 +202,141 @@ int ratio_driver_open(struct ratio_driver **out, uint32_t entries) {
     d->cq_head = (uint32_t *)(ring + params.cq_off.head);
     d->cq_tail = (uint32_t *)(ring + params.cq_off.tail);
     d->cqes = (struct io_uring_cqe *)(ring + params.cq_off.cqes);
-    *out = d;
+    return d;
+}
+
+int64_t ratio_driver_open(uint32_t entries) {
+    int err = 0;
+    struct ratio_driver *d = create(entries, &err);
+    if (!d) return err;
+    pthread_mutex_lock(&table_lock);
+    int64_t handle = -EMFILE;
+    for (uint32_t slot = 0; slot < DRIVERS; slot++) {
+        if (table[slot].driver) continue;
+        table[slot].driver = d;
+        table[slot].generation++;
+        __atomic_store_n(&table[slot].owner, &thread_tag, __ATOMIC_RELEASE);
+        handle = (int64_t)((uint64_t)table[slot].generation << 32 | slot);
+        break;
+    }
+    pthread_mutex_unlock(&table_lock);
+    if (handle < 0) destroy(d);
+    return handle;
+}
+
+int ratio_driver_close(int64_t handle) {
+    struct ratio_driver *d = owned(handle);
+    if (!d) return -EBADF;
+    pthread_mutex_lock(&table_lock);
+    uint32_t slot = (uint32_t)handle;
+    __atomic_store_n(&table[slot].owner, NULL, __ATOMIC_RELEASE);
+    table[slot].driver = NULL;
+    pthread_mutex_unlock(&table_lock);
+    // No notify can be using it now: notify holds the lock while it does.
+    destroy(d);
     return 0;
 }
 
-void ratio_driver_close(struct ratio_driver *d) {
-    // Closing the ring fd cancels everything in flight.
-    if (d->sqes && d->sqes != MAP_FAILED) munmap(d->sqes, d->sqes_size);
-    if (d->ring && d->ring != MAP_FAILED) munmap(d->ring, d->ring_size);
-    if (d->event_fd >= 0) close(d->event_fd);
-    close(d->ring_fd);
-    free(d);
+int ratio_driver_notify(int64_t handle) {
+    if (handle < 0) return -EBADF;
+    uint32_t slot = (uint32_t)handle, generation = (uint32_t)((uint64_t)handle >> 32);
+    if (slot >= DRIVERS) return -EBADF;
+    pthread_mutex_lock(&table_lock);
+    int result = -EBADF;
+    struct ratio_driver *d = table[slot].driver;
+    if (d && table[slot].generation == generation) {
+        uint64_t one = 1;
+        // EAGAIN means the counter is already non-zero: a wake is pending anyway.
+        result = write(d->event_fd, &one, sizeof one) < 0 && errno != EAGAIN ? -errno : 0;
+    }
+    pthread_mutex_unlock(&table_lock);
+    return result;
 }
 
-int ratio_driver_push(struct ratio_driver *d, const struct ratio_op *op) {
-    if (op->opcode >= RATIO_OPCODES) return -EINVAL;
+// Takes the next SQE, or NULL if the queue is full.
+static struct io_uring_sqe *next_sqe(struct ratio_driver *d) {
     uint32_t head = __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE);
-    if (d->sq_local_tail - head >= d->sq_entries) return -EBUSY;
-
+    if (d->sq_local_tail - head >= d->sq_entries) return NULL;
     struct io_uring_sqe *sqe = &d->sqes[d->sq_local_tail & d->sq_mask];
     memset(sqe, 0, sizeof *sqe);
-    sqe->opcode = OP_TABLE[op->opcode].op;
-    sqe->rw_flags = (__kernel_rwf_t)OP_TABLE[op->opcode].op_flags;
-    sqe->ioprio = OP_TABLE[op->opcode].ioprio;
+    return sqe;
+}
+
+// The held slot for `user`, grown to fit, or NULL if `user` is out of range or memory is out.
+static struct held *held_slot(struct ratio_driver *d, uint64_t user) {
+    uint32_t index = (uint32_t)user;
+    if (index >= RATIO_MAX_HELD) return NULL;
+    if (index >= d->held_cap) {
+        size_t cap = d->held_cap ? d->held_cap : 64;
+        while (cap <= index) cap *= 2;
+        struct held *grown = realloc(d->held, cap * sizeof *grown);
+        if (!grown) return NULL;
+        memset(grown + d->held_cap, 0, (cap - d->held_cap) * sizeof *grown);
+        d->held = grown;
+        d->held_cap = cap;
+    }
+    return &d->held[index];
+}
+
+int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *data, size_t data_len) {
+    struct ratio_driver *d = owned(handle);
+    if (!d) return -EBADF;
+    if (op->opcode >= RATIO_OPCODES) return -EINVAL;
+    enum data kind = OPS[op->opcode].data;
+    int input = kind == IN_LEN || kind == IN_OFF || kind == IN_TIME;
+    size_t len = input ? data_len : kind == OUT_LEN ? op->len : 0;
+    if (len > RATIO_MAX_DATA || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -EINVAL;
+    if (input && len && !data) return -EINVAL;
+
+    struct held *held = NULL;
+    if (input || kind == OUT_LEN) {
+        held = held_slot(d, op->user);
+        if (!held) return (uint32_t)op->user >= RATIO_MAX_HELD ? -EINVAL : -ENOMEM;
+        if (held->bytes) return -EEXIST;
+    }
+    struct io_uring_sqe *sqe = next_sqe(d);
+    if (!sqe) return -EBUSY;
+    if (held) {
+        // malloc(0) may return NULL; one byte keeps "bytes != NULL" meaning "in use".
+        uint8_t *bytes = malloc(len ? len : 1);
+        if (!bytes) return -ENOMEM;
+        if (input && len) memcpy(bytes, data, len);
+        *held = (struct held){.user = op->user, .bytes = bytes, .len = len, .output = kind == OUT_LEN};
+        sqe->addr = (uint64_t)(uintptr_t)bytes;
+    }
+    sqe->opcode = OPS[op->opcode].op;
+    sqe->rw_flags = (__kernel_rwf_t)OPS[op->opcode].op_flags;
+    sqe->ioprio = OPS[op->opcode].ioprio;
     sqe->fd = op->fd;
-    sqe->addr = op->addr;
-    sqe->len = (uint32_t)op->len;
-    sqe->off = op->offset;
+    sqe->off = OPS[op->opcode].position ? op->offset : 0;
     sqe->user_data = op->user;
+    switch (kind) {
+    case NO_DATA: break;
+    case IN_LEN: case OUT_LEN: sqe->len = (uint32_t)len; break;
+    case IN_OFF: sqe->off = len; break;
+    case IN_TIME: sqe->len = 1; sqe->off = 0; break;
+    case KEY: sqe->addr = op->addr; break;
+    }
     d->sq_local_tail++;
     return 0;
 }
 
-int ratio_driver_wait(struct ratio_driver *d, uint32_t min_complete) {
+int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
+    struct ratio_driver *d = owned(handle);
+    if (!d) return -EBADF;
     if (!d->notify_armed) {
-        struct ratio_op arm = {
-            .user = NOTIFY_USER,
-            .addr = (uint64_t)(uintptr_t)&d->notify_count,
-            .len = sizeof d->notify_count,
-            .offset = (uint64_t)-1,
-            .fd = d->event_fd,
-            .opcode = RATIO_READ,
-        };
+        struct io_uring_sqe *sqe = next_sqe(d);
         // A full queue just leaves it unarmed until the next wait.
-        d->notify_armed = ratio_driver_push(d, &arm) == 0;
+        if (sqe) {
+            sqe->opcode = IORING_OP_READ;
+            sqe->fd = d->event_fd;
+            sqe->addr = (uint64_t)(uintptr_t)&d->notify_count;
+            sqe->len = sizeof d->notify_count;
+            sqe->off = (uint64_t)-1;
+            sqe->user_data = NOTIFY_USER;
+            d->sq_local_tail++;
+            d->notify_armed = 1;
+        }
     }
     uint32_t pending = d->sq_local_tail - *d->sq_tail;
     __atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELEASE);
@@ -182,32 +344,40 @@ int ratio_driver_wait(struct ratio_driver *d, uint32_t min_complete) {
     return sys_enter(d->ring_fd, pending, min_complete, IORING_ENTER_GETEVENTS);
 }
 
-uint32_t ratio_driver_reap(struct ratio_driver *d, struct ratio_done *out, uint32_t cap) {
+int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
+    struct ratio_driver *d = owned(handle);
+    if (!d) return -EBADF;
     uint32_t head = *d->cq_head;
     uint32_t tail = __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE);
-    uint32_t n = 0;
-    for (; head != tail && n < cap; head++) {
+    size_t n = 0;
+    for (; head != tail && n < cap && n < INT32_MAX; head++) {
         struct io_uring_cqe *cqe = &d->cqes[head & d->cq_mask];
         if (cqe->user_data == NOTIFY_USER) {
             d->notify_armed = 0;
             continue;
         }
+        uint32_t index = (uint32_t)cqe->user_data;
+        if (index < d->held_cap && d->held[index].bytes && d->held[index].user == cqe->user_data) {
+            d->held[index].reaped = 1;
+        }
         out[n++] = (struct ratio_done){.user = cqe->user_data, .result = cqe->res, .flags = cqe->flags};
     }
     __atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE);
-    return n;
+    return (int)n;
 }
 
-int ratio_driver_notify(struct ratio_driver *d) {
-    uint64_t one = 1;
-    // EAGAIN means the counter is already non-zero: a wake is pending anyway.
-    return write(d->event_fd, &one, sizeof one) < 0 && errno != EAGAIN ? -errno : 0;
-}
-
-uint32_t ratio_sockaddr_v4(uint8_t *out, uint32_t ip, uint16_t port) {
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(ip)};
-    memcpy(out, &addr, sizeof addr);
-    return sizeof addr;
+int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_len) {
+    struct ratio_driver *d = owned(handle);
+    if (!d) return -EBADF;
+    uint32_t index = (uint32_t)user;
+    if (index >= d->held_cap || !d->held[index].bytes || d->held[index].user != user) return -ENOENT;
+    struct held *held = &d->held[index];
+    if (!held->reaped) return -EBUSY;
+    size_t n = held->output ? (out_len < held->len ? out_len : held->len) : 0;
+    if (n && out) memcpy(out, held->bytes, n);
+    free(held->bytes);
+    *held = (struct held){0};
+    return out ? (int)n : 0;
 }
 
 int ratio_tcp_socket(void) {
@@ -219,8 +389,7 @@ int ratio_tcp_listen(uint32_t ip, uint16_t port, int32_t backlog) {
     int fd = ratio_tcp_socket();
     if (fd < 0) return fd;
     int on = 1;
-    struct sockaddr_in addr;
-    ratio_sockaddr_v4((uint8_t *)&addr, ip, port);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(ip)};
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) < 0 ||
         bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(fd, backlog) < 0) {
         int err = -errno;

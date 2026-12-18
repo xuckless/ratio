@@ -186,26 +186,31 @@ fn every_task_transition_matches_its_row() {
 #[test]
 fn every_op_transition_matches_its_row() {
     use crate::lifecycle::{OpEvent, OpPhase, kernel_holds, op_next};
-    use OpEvent::{Discard, Poll, Reap};
+    use OpEvent::{Discard, Poll, Reap, Refuse};
     use OpPhase::{Abandoned, Completed, Finished, InFlight, Unsubmitted};
     let id = |phase: OpPhase| phase as u8;
     // (from, event, to): None is an event that can't happen there.
-    let rows: [(OpPhase, OpEvent, Option<OpPhase>); 15] = [
+    let rows: [(OpPhase, OpEvent, Option<OpPhase>); 20] = [
         (Unsubmitted, Poll, Some(InFlight)),
         (Unsubmitted, Reap, None),
         (Unsubmitted, Discard, Some(Finished)),
+        (Unsubmitted, Refuse, Some(Finished)),
         (InFlight, Poll, Some(InFlight)),
         (InFlight, Reap, Some(Completed)),
         (InFlight, Discard, Some(Abandoned)),
+        (InFlight, Refuse, None),
         (Completed, Poll, Some(Finished)),
         (Completed, Reap, None),
         (Completed, Discard, Some(Finished)),
+        (Completed, Refuse, None),
         (Abandoned, Poll, None),
         (Abandoned, Reap, Some(Finished)),
         (Abandoned, Discard, None),
+        (Abandoned, Refuse, None),
         (Finished, Poll, None),
         (Finished, Reap, None),
         (Finished, Discard, Some(Finished)),
+        (Finished, Refuse, None),
     ];
     for (i, (from, event, to)) in rows.into_iter().enumerate() {
         assert_eq!(op_next(from, event).map(id), to.map(id), "row {}", i);

@@ -5,14 +5,17 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::op::{Hold, Op};
+use crate::op::Op;
 use crate::sys;
 
 /// An op that completes after `duration`. The kernel reports it with -ETIME, and that is
-/// its only outcome, so callers ignore the result.
+/// its only outcome, so callers ignore the result. Its bytes are a kernel timespec:
+/// seconds then nanoseconds, each an i64 in native (little-endian) order.
 fn timer(duration: Duration) -> Op {
-    let time = sys::Timespec { sec: duration.as_secs() as i64, nsec: duration.subsec_nanos() as i64 };
-    Op::new(sys::Op::of(sys::TIMEOUT, -1, 1, 0), Hold::Time(time))
+    let mut time = Vec::new();
+    time.extend_from_slice(&duration.as_secs().to_le_bytes());
+    time.extend_from_slice(&(duration.subsec_nanos() as u64).to_le_bytes());
+    Op::new(sys::Op::of(sys::TIMEOUT, -1, 0, 0), time)
 }
 
 /// Completes after `duration`.

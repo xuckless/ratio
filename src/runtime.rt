@@ -25,7 +25,6 @@ const FAIRNESS_INTERVAL: u32 = 61;
 // Runtime phases, in order. Only `run` moves the phase on.
 const RUNNING: u8 = 0;
 const STOPPING: u8 = 1; // the root future finished: workers leave their loops
-const CLOSED: u8 = 2; // drivers are closed: nothing may notify
 
 /// What other threads may touch of one worker.
 #[derive(Drop)]
@@ -80,9 +79,6 @@ impl Shared {
 
     fn wake_one(&self) {
         let mut parked = self.parked.lock();
-        if self.phase.load(Ordering::Acquire) == CLOSED {
-            return;
-        }
         if let Some(index) = parked.pop() {
             self.workers[index].notifier.get().expect("ratio: parked before its driver opened").notify();
         }
@@ -96,17 +92,18 @@ impl Local {
         let reaped = {
             let mut driver = self.driver.borrow_mut();
             for op in self.shared.workers[self.index].submissions.lock().drain(..) {
-                driver.push(&op);
+                driver.push(&op, &[]);
             }
             driver.wait(min_complete);
             driver.reap(&mut done)
         };
-        // Handled with the driver released: a completion may wake, drop and cancel ops.
-        // A key that finds nothing (UNWATCHED, or stale) has no op waiting on it.
         for completion in &done[..reaped] {
             let cell = self.ops.borrow_mut().take(completion.user);
-            if let Some(cell) = cell {
-                op::complete(cell, completion.result);
+            let mut driver = self.driver.borrow_mut();
+            match cell {
+                Some(cell) => op::complete(cell, completion.result, &mut *driver),
+                // A key that finds nothing (UNWATCHED, or stale) has no op waiting; free its data.
+                None => driver.take(completion.user, &mut []),
             }
         }
     }
@@ -159,7 +156,7 @@ impl Local {
 }
 
 /// One worker's thread, until the runtime stops. Returns its driver so `run` can close it.
-fn work(index: usize, shared: Arc<Shared>) -> Driver {
+fn work(index: usize, shared: Arc<Shared>) {
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
     shared.workers[index].notifier.set(driver.notifier()).ok();
     let local = Rc::new(Local { index, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) });
@@ -179,9 +176,10 @@ fn work(index: usize, shared: Arc<Shared>) -> Driver {
     CURRENT.with(|current| *current.borrow_mut() = None);
     let Local { index: _, shared: _, driver, ops } =
         Rc::try_unwrap(local).ok().expect("ratio: a worker's state outlived its thread");
-    // Ops still in flight leak: closing a ring doesn't wait for the kernel to let go of them.
+    // Ops still in flight leak their cells, as the driver leaks their data: closing a
+    // ring doesn't wait for the kernel to let go of them. Only this thread can close it.
     core::mem::forget(ops);
-    driver.into_inner()
+    driver.into_inner().close();
 }
 
 /// Runs `future` on `workers` threads (the caller's among them) and returns its output once
@@ -221,8 +219,10 @@ where
             std::thread::spawn(move || work(index, shared))
         })
         .collect();
-    let mut drivers = vec![work(0, shared.clone())];
-    drivers.extend(threads.into_iter().map(|thread| thread.join()));
+    work(0, shared.clone());
+    for thread in threads {
+        thread.join();
+    }
 
     // Tasks in queues hold the shared state, so clear them to break the cycle.
     let leftover: Vec<TaskRef> = shared.injector.lock().drain(..).collect();
@@ -230,11 +230,6 @@ where
     for worker in &shared.workers {
         let leftover: Vec<TaskRef> = worker.queue.lock().drain(..).collect();
         drop(leftover);
-    }
-    {
-        let _parked = shared.parked.lock();
-        shared.phase.store(CLOSED, Ordering::Release);
-        drop(drivers);
     }
 
     match Pin::new(&mut handle).poll(&mut Context::from_waker(Waker::noop())) {
@@ -255,13 +250,18 @@ where
     handle
 }
 
-/// Queues `op` on this worker's ring, keyed to `cell`, and returns the worker's index and the key.
-pub fn submit(mut op: sys::Op, cell: Arc<op::Cell>) -> (usize, u64) {
+/// Queues `op` with its input `data` on this worker's ring, keyed to `cell`. Gives the
+/// worker's index and the key, or the driver's -errno if it refused the op.
+pub fn submit(mut op: sys::Op, data: &[u8], cell: Arc<op::Cell>) -> Result<(usize, u64), i32> {
     let local = current();
     let key = local.ops.borrow_mut().insert(cell).ok().expect("ratio: too many ops in flight on one worker");
     op.user = key;
-    local.driver.borrow_mut().push(&op);
-    (local.index, key)
+    let refusal = local.driver.borrow_mut().push(&op, data);
+    if refusal < 0 {
+        local.ops.borrow_mut().take(key);
+        return Err(refusal);
+    }
+    Ok((local.index, key))
 }
 
 /// Queues a cancel on the ring of `worker`, which submitted the op. Off a worker, as when
@@ -269,7 +269,7 @@ pub fn submit(mut op: sys::Op, cell: Arc<op::Cell>) -> (usize, u64) {
 pub fn cancel(worker: usize, op: sys::Op) {
     let Some(local) = try_current() else { return };
     if local.index == worker {
-        local.driver.borrow_mut().push(&op);
+        local.driver.borrow_mut().push(&op, &[]);
         return;
     }
     let remote = &local.shared.workers[worker];
