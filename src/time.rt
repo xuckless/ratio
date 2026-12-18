@@ -1,39 +1,50 @@
 //! Timers on the driver's TIMEOUT op.
 
-use core::future::{Future, poll_fn};
-use std::task::Poll;
+use core::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::op::{Hold, Op};
 use crate::sys;
 
-/// Completes after `duration`.
-pub async fn sleep(duration: Duration) {
+/// An op that completes after `duration`. The kernel reports it with -ETIME, and that is
+/// its only outcome, so callers ignore the result.
+fn timer(duration: Duration) -> Op {
     let time = sys::Timespec { sec: duration.as_secs() as i64, nsec: duration.subsec_nanos() as i64 };
-    // The kernel reports a timer that ran out as -ETIME; there is no other outcome to report.
-    let _ = Op::new(sys::Op::of(sys::TIMEOUT, -1, 1, 0), Hold::Time(time)).await;
+    Op::new(sys::Op::of(sys::TIMEOUT, -1, 1, 0), Hold::Time(time))
 }
 
-/// `future`'s output, or None if `duration` passes first. The loser is dropped, which
-/// cancels any op it has in flight.
-pub async fn timeout<F>(duration: Duration, future: F) -> Option<F::Output>
-where
-    F: Future + Drop,
-{
-    let mut future = Box::pin(future);
-    let mut timer = Box::pin(sleep(duration));
-    let output = poll_fn(|context| {
-        if let Poll::Ready(output) = future.as_mut().poll(context) {
+/// Completes after `duration`.
+pub async fn sleep(duration: Duration) {
+    let _ = timer(duration).await;
+}
+
+/// `future`'s output, or None if `duration` passes first. Dropping a `Timeout` drops both,
+/// which cancels whichever op is still in flight.
+#[derive(Drop)]
+pub struct Timeout<F: Drop> {
+    future: Pin<Box<F>>,
+    timer: Pin<Box<Op>>,
+}
+
+pub fn timeout<F: Future + Drop>(duration: Duration, future: F) -> Timeout<F> {
+    Timeout { future: Box::pin(future), timer: Box::pin(timer(duration)) }
+}
+
+impl<F: Future + Drop> Future for Timeout<F> {
+    type Output = Option<F::Output>;
+
+    /// The future first, so one that is ready when the timer fires still wins.
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Option<F::Output>> {
+        if let Poll::Ready(output) = self.future.as_mut().poll(context) {
             return Poll::Ready(Some(output));
         }
-        if timer.as_mut().poll(context).is_ready() {
+        if self.timer.as_mut().poll(context).is_ready() {
             return Poll::Ready(None);
         }
         Poll::Pending
-    })
-    .await;
-    // Drop the loser now, so its op is cancelled before the caller's next op is submitted.
-    drop(future);
-    drop(timer);
-    output
+    }
+
+    fn finish(pin self) {}
 }
