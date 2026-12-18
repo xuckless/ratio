@@ -17,12 +17,16 @@ ratio builds unproved today. Here is the order for proving it, cheapest first. `
    - `src/lifecycle.rt`, ops. `op` keeps an `OpPhase` and moves it only through `op_next`. Only a completion ends the kernel's hold on an op's memory, a completion comes only for an op the kernel holds, a future dropped in flight leaves the op Abandoned for the kernel, and an Abandoned op is never polled.
    - `src/steal.rt`. The victim index is in range, never the thief, and can't overflow; the thief takes the back half, at least one task of a non-empty queue.
    - What this doesn't cover yet: that the atomic and the mutex really hold what the functions return (stage 4), and that `complete`'s raw pointer names a live op (stage 2).
-2. **Safe restructuring (about a week, no proofs by hand).**
-   - Keyed `Outcome` for `JoinHandle`, as in oneshot.
-   - A ghost invariant tying an op's `state` to its `hold`.
-   - *Done:* a slab instead of `into_raw` and `from_raw`, where a stale completion gives `None` instead of being undefined behaviour. `src/slab.rt` is proved by the default tactic: keys are never 0 (UNWATCHED) or u64::MAX (the driver's eventfd read), a key's index and generation round-trip, generations wrap within range, and `insert` and `take` can't overflow or index out of bounds. `op` and `runtime` hold no raw pointers to ops any more.
-   - `Timeout<F>` as a struct, not a `poll_fn` closure.
-   - The current worker passed explicitly or held as `Arc`, with no raw thread-local pointer.
+2. **Safe restructuring. Done.** No raw pointers are left outside the FFI calls in `sys` and `net`.
+   - A slab instead of `into_raw` and `from_raw`. A stale or duplicate completion now finds nothing instead of being undefined behaviour. `src/slab.rt` is proved by the default tactic:
+     - keys are never 0 (UNWATCHED) or u64::MAX (the driver's eventfd read);
+     - a key's index and generation round-trip, and generations wrap within range;
+     - `insert` and `take` can't overflow or index out of bounds.
+   - `Timeout<F>` is a struct future, not a `poll_fn` closure.
+   - The current worker is an `Rc<Local>` in the thread-local, not a raw pointer.
+   - Moved to the stages that use them, since they only pay off once `task` and `op` are proved:
+     - the ghost invariant tying an op's phase to its fields goes to stage 3;
+     - the keyed `Outcome` for `JoinHandle` (as in `R/tests/programs/keyed/oneshot`) goes to stage 5, where a spawned future's `ensures` would reach its handle.
 3. **Driver axioms that are true.**
    - The driver owns the I/O buffers: `push` copies in, `take` copies out, and `reap` fills a `&mut [Done]`.
    - Then write the contracts and prove `op`, `net` and `time`, which gives a verdict for I/O programs under `sys` axioms.
