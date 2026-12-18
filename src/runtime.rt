@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use crate::op;
+use crate::slab::Slab;
 use crate::steal;
 use crate::sys::{self, Driver, Notifier};
 use crate::task::{self, JoinHandle, TaskRef};
@@ -49,6 +50,8 @@ struct Local {
     index: usize,
     shared: Arc<Shared>,
     driver: RefCell<Driver>,
+    /// The ops this worker's ring holds, by the key in their `user_data`.
+    ops: RefCell<Slab<Arc<op::Cell>>>,
 }
 
 std::thread_local! {
@@ -99,9 +102,11 @@ impl Local {
             driver.reap(&mut done)
         };
         // Handled with the driver released: a completion may wake, drop and cancel ops.
+        // A key that finds nothing (UNWATCHED, or stale) has no op waiting on it.
         for completion in &done[..reaped] {
-            if completion.user != sys::UNWATCHED {
-                op::complete(completion.user, completion.result);
+            let cell = self.ops.borrow_mut().take(completion.user);
+            if let Some(cell) = cell {
+                op::complete(cell, completion.result);
             }
         }
     }
@@ -157,7 +162,7 @@ impl Local {
 fn work(index: usize, shared: Arc<Shared>) -> Driver {
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
     shared.workers[index].notifier.set(driver.notifier()).ok();
-    let local = Local { index, shared, driver: RefCell::new(driver) };
+    let local = Local { index, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) };
     CURRENT.with(|current| current.set(&local));
     let mut ticks: u32 = 0;
     while local.shared.phase.load(Ordering::Acquire) == RUNNING {
@@ -172,7 +177,9 @@ fn work(index: usize, shared: Arc<Shared>) -> Driver {
         }
     }
     CURRENT.with(|current| current.set(core::ptr::null()));
-    let Local { index: _, shared: _, driver } = local;
+    let Local { index: _, shared: _, driver, ops } = local;
+    // Ops still in flight leak: closing a ring doesn't wait for the kernel to let go of them.
+    core::mem::forget(ops);
     driver.into_inner()
 }
 
@@ -247,11 +254,13 @@ where
     handle
 }
 
-/// Queues `op` on this worker's ring and returns the worker's index.
-pub fn submit(op: &sys::Op) -> usize {
+/// Queues `op` on this worker's ring, keyed to `cell`, and returns the worker's index and the key.
+pub fn submit(mut op: sys::Op, cell: Arc<op::Cell>) -> (usize, u64) {
     let local = current();
-    local.driver.borrow_mut().push(op);
-    local.index
+    let key = local.ops.borrow_mut().insert(cell).ok().expect("ratio: too many ops in flight on one worker");
+    op.user = key;
+    local.driver.borrow_mut().push(&op);
+    (local.index, key)
 }
 
 /// Queues a cancel on the ring of `worker`, which submitted the op. Off a worker, as when

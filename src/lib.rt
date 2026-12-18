@@ -9,6 +9,7 @@
 mod lifecycle;
 mod op;
 mod runtime;
+mod slab;
 mod steal;
 mod sys;
 mod task;

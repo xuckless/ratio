@@ -36,9 +36,11 @@ struct Inner {
     phase: OpPhase,
     /// What to submit, read while Unsubmitted.
     op: sys::Op,
-    /// The task to wake on completion, and the worker whose ring has the op, while InFlight.
+    /// The task to wake on completion, the worker whose ring has the op, and its key in that
+    /// worker's slab, while InFlight or Abandoned.
     waker: Option<Waker>,
     worker: usize,
+    key: u64,
     /// The kernel's result, set on entering Completed.
     result: i32,
     hold: Hold,
@@ -53,7 +55,7 @@ impl Inner {
 }
 
 #[derive(Drop)]
-struct Cell {
+pub struct Cell {
     inner: Mutex<Inner>,
 }
 
@@ -64,14 +66,13 @@ pub struct Op {
 
 impl Op {
     pub fn new(op: sys::Op, hold: Hold) -> Op {
-        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, result: 0, hold };
+        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, key: 0, result: 0, hold };
         Op { cell: Arc::new(Cell { inner: Mutex::new(inner) }) }
     }
 }
 
-/// Called by a worker for each completion it reaps. `user` is the reference that `poll` gave the kernel.
-pub fn complete(user: u64, result: i32) {
-    let cell = unsafe { Arc::from_raw(user as *const Cell) };
+/// Called by a worker for each completion it reaps, with the cell it took from its slab.
+pub fn complete(cell: Arc<Cell>, result: i32) {
     let mut inner = cell.inner.lock();
     inner.result = result;
     inner.step(OpEvent::Reap);
@@ -96,8 +97,9 @@ impl Future for Op {
         if let OpPhase::Unsubmitted = from {
             let mut op = inner.op;
             op.addr = inner.hold.addr().unwrap_or(op.addr);
-            op.user = Arc::into_raw(self.cell.clone()) as u64;
-            inner.worker = runtime::submit(&op);
+            let (worker, key) = runtime::submit(op, self.cell.clone());
+            inner.worker = worker;
+            inner.key = key;
         }
         Poll::Pending
     }
@@ -114,9 +116,9 @@ impl Drop for Op {
         // Abandoned: the kernel still has it. Its completion, ECANCELED or not, frees the cell.
         inner.waker = None;
         let worker = inner.worker;
-        drop(inner);
         let mut cancel = sys::Op::of(sys::CANCEL, -1, 0, 0);
-        cancel.addr = Arc::as_ptr(&self.cell) as u64;
+        cancel.addr = inner.key;
+        drop(inner);
         runtime::cancel(worker, cancel);
     }
 }

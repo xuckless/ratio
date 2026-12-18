@@ -20,7 +20,7 @@ ratio builds unproved today. Here is the order for proving it, cheapest first. `
 2. **Safe restructuring (about a week, no proofs by hand).**
    - Keyed `Outcome` for `JoinHandle`, as in oneshot.
    - A ghost invariant tying an op's `state` to its `hold`.
-   - A slab instead of `into_raw` and `from_raw`, where a stale completion gives `None` instead of panicking.
+   - *Done:* a slab instead of `into_raw` and `from_raw`, where a stale completion gives `None` instead of being undefined behaviour. `src/slab.rt` is proved by the default tactic: keys are never 0 (UNWATCHED) or u64::MAX (the driver's eventfd read), a key's index and generation round-trip, generations wrap within range, and `insert` and `take` can't overflow or index out of bounds. `op` and `runtime` hold no raw pointers to ops any more.
    - `Timeout<F>` as a struct, not a `poll_fn` closure.
    - The current worker passed explicitly or held as `Arc`, with no raw thread-local pointer.
 3. **Driver axioms that are true.**

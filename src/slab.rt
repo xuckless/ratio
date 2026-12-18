@@ -1,0 +1,94 @@
+//! Slots for what the kernel holds, keyed for `user_data`. A key names a slot and the slot's
+//! generation, so a key from before the slot was reused finds nothing, not another op.
+
+/// Generations run 1 ..= LAST_GENERATION, then wrap to 1. So a key is never 0 (the driver's
+/// UNWATCHED) and its top bit is 0, so it is never u64::MAX (the driver's own eventfd read).
+const LAST_GENERATION: u32 = 0x7fff_ffff;
+const SLOTS_PER_GENERATION: u64 = 0x1_0000_0000;
+
+/// The generation after `generation`. Total: any input gives a generation in range.
+#[total]
+pub fn next_generation(generation: u32) -> u32
+    ensures positive { 0 < result }
+    ensures bounded { result ≤ 2147483647 }
+    ensures changes { result ≢ generation }
+{
+    if 0 < generation && generation < LAST_GENERATION { generation + 1 } else { 1 }
+}
+
+/// The key of slot `index` in `generation`.
+#[total]
+pub fn key(generation: u32, index: u32) -> u64
+    requires { 0 < generation }
+    requires { generation ≤ 2147483647 }
+    ensures not_unwatched { 0 < result }
+    ensures not_max { result < 2 ^ 64 - 1 }
+    ensures index_of { result % 4294967296 ≡ index }
+    ensures generation_of { result / 4294967296 ≡ generation }
+{
+    generation as u64 * SLOTS_PER_GENERATION + index as u64
+}
+
+#[derive(Drop)]
+enum Slot<T> {
+    /// Free since a value of this generation left; the next value gets the one after.
+    Vacant(u32),
+    /// Holds a value under this generation.
+    Occupied(u32, T),
+}
+
+/// Values by key. Insert and take are O(1); freed slots are reused.
+#[derive(Drop)]
+pub struct Slab<T> {
+    slots: Vec<Slot<T>>,
+    /// Indices of Vacant slots.
+    free: Vec<u32>,
+}
+
+impl<T: Drop> Slab<T> {
+    pub fn new() -> Slab<T> {
+        Slab { slots: Vec::new(), free: Vec::new() }
+    }
+
+    /// Stores `value` and gives its key, or gives `value` back if every index is in use.
+    pub fn insert(&mut self, value: T) -> Result<u64, T> {
+        if let Some(index) = self.free.pop() {
+            if let Some(slot) = self.slots.get_mut(index as usize) {
+                if let Slot::Vacant(previous) = *slot {
+                    let generation = next_generation(previous);
+                    *slot = Slot::Occupied(generation, value);
+                    return Ok(key(generation, index));
+                }
+            }
+            // A free index always names a Vacant slot, so this is unreachable; give it back.
+            return Err(value);
+        }
+        let index = self.slots.len();
+        if index >= SLOTS_PER_GENERATION as usize {
+            return Err(value);
+        }
+        self.slots.push(Slot::Occupied(1, value));
+        Ok(key(1, index as u32))
+    }
+
+    /// The value stored under `key`, removed, or None if the key is stale or never was.
+    pub fn take(&mut self, key: u64) -> Option<T> {
+        let index = key % SLOTS_PER_GENERATION;
+        let generation = key / SLOTS_PER_GENERATION;
+        let slot = self.slots.get_mut(index as usize)?;
+        let live = match slot {
+            Slot::Occupied(current, _) => *current as u64 == generation,
+            Slot::Vacant(_) => false,
+        };
+        if !live {
+            return None;
+        }
+        match core::mem::replace(slot, Slot::Vacant(generation as u32)) {
+            Slot::Occupied(_, value) => {
+                self.free.push(index as u32);
+                Some(value)
+            }
+            Slot::Vacant(_) => None,
+        }
+    }
+}
