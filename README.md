@@ -49,7 +49,7 @@ bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007
 ## Status
 
 - Works: all tests pass at 1, 2 and 8 workers, and the echo server returned 500 concurrent clients' 200 KB each, byte for byte, across 28 workers.
-- Partly proved. `bazel build //:ratio` proves the task lifecycle (no lost wakeups, Done is final, one poller per queue entry), the op lifecycle (only the kernel's completion releases an op's memory; a dropped op waits for it), the steal arithmetic (in range, never self, no overflow), and slab keys. The I/O layer (`sys`, `op`, `net`, `time`) is proved over the C driver's contracts, which `driver_test.c` checks. `runtime` and `task` are listed as `unproved` in `BUILD.bazel` until their stage of [the plan](docs/VERIFICATION.md).
+- Proved, except for panics. `bazel build //:ratio` proves the task lifecycle (no lost wakeups, Done is final, one poller per queue entry), the op lifecycle (only the kernel's completion releases an op's memory; a dropped op waits for it), the steal arithmetic (in range, never self, no overflow), and slab keys. Every module is now proved, `runtime` and `task` included, over the C driver's contracts, which `driver_test.c` checks: memory safety, no undefined behaviour, and every stated clause. Not yet proved: that it never panics (stage 4 of [the plan](docs/VERIFICATION.md)).
 - io_uring only. kqueue and IOCP would implement `sys/driver.h`, and are deferred.
 - When `run` returns, ops still in flight leak their memory rather than free it under the kernel. The ring's close cancels them.
 

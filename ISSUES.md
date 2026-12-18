@@ -18,6 +18,7 @@ None of these are compiler bugs: the first compile of ratio needed only the fixe
 9. **An outside Bazel module must not set `--@rules_rust//rust/toolchain/channel`.** Rattle's own `.bazelrc` does, but in another module `@rules_rust` isn't visible and Bazel refuses the flag. `tests/outside/.bazelrc` shows the right shape: no rules_rust flag at all.
 
 10. **`ManuallyDrop<T>`'s `drop` contract still depends on `T`'s.** Its `drop` does nothing and `drops_nothing` is true, but a thread local of type `ManuallyDrop<RefCell<Option<Rc<Local>>>>` gets a `drop_at_exit` goal that `grind_qf` refutes with a value of `T`. The `RefCell` clauses it would need to unfold aren't `unfoldable` outside core. So a thread local can't park a value whose `drop` might panic in a `ManuallyDrop`; ratio leaks a `&'static` instead (`src/runtime.rt`).
+11. **A ghost field can't project through `Arc` of a concrete struct.** In `struct Local { index: usize, shared: Arc<Shared>, ... }`, `ghost in_range: { index < length shared.workers }` is refused with "`.workers` projects from a record, but this has type `Rattle.std.contracts.sync-arc-Arc-Value types.runtime-Shared`" (`.field-0` the same), though `Arc`'s `Value` is `T` and `tests/programs/keyed/channel` projects `shared.state` through an `Arc<Shared<T, K>>`. ratio looks its worker up once instead (`Local::own`).
 
 ## Kernel issues (not Rattle)
 

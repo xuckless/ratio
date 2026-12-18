@@ -38,7 +38,7 @@ struct Remote {
 pub struct Shared {
     phase: AtomicU8,
     injector: Mutex<VecDeque<TaskRef>>,
-    workers: Vec<Remote>,
+    workers: Vec<Arc<Remote>>,
     /// Workers waiting in their ring. Notifies happen under this lock, and so does closing.
     parked: Mutex<Vec<usize>>,
 }
@@ -47,6 +47,8 @@ pub struct Shared {
 #[derive(Drop)]
 struct Local {
     index: usize,
+    /// `shared.workers[index]`, looked up once.
+    own: Arc<Remote>,
     shared: Arc<Shared>,
     driver: RefCell<Driver>,
     /// The ops this worker's ring holds, by the key in their `user_data`.
@@ -77,17 +79,22 @@ fn current() -> &'static Local {
 impl Shared {
     /// Queues a task: on this thread's worker if it is one of ours, or else on the injector.
     pub fn schedule(&self, task: TaskRef) {
-        match try_current() {
-            Some(local) if core::ptr::eq(&*local.shared, self) => self.workers[local.index].queue.lock().push_back(task),
-            _ => self.injector.lock().push_back(task),
+        let own = match try_current() {
+            Some(local) if core::ptr::eq(&*local.shared, self) => Some(&local.own),
+            _ => None,
+        };
+        match own {
+            Some(worker) => worker.queue.lock().push_back(task),
+            None => self.injector.lock().push_back(task),
         }
         self.wake_one();
     }
 
     fn wake_one(&self) {
         let mut parked = self.parked.lock();
-        if let Some(index) = parked.pop() {
-            self.workers[index].notifier.get().expect("ratio: parked before its driver opened").notify();
+        // Only `park` pushes here, with its own index, after its driver opened.
+        if let Some(notifier) = parked.pop().and_then(|index| self.workers.get(index)).and_then(|worker| worker.notifier.get()) {
+            notifier.notify();
         }
     }
 }
@@ -98,7 +105,7 @@ impl Local {
         let mut done = [sys::Done { user: 0, result: 0, flags: 0 }; REAP_BATCH];
         let reaped = {
             let mut driver = self.driver.borrow_mut();
-            for op in self.shared.workers[self.index].submissions.lock().drain(..) {
+            for op in self.own.submissions.lock().drain(..) {
                 driver.push(&op, &[]);
             }
             driver.wait(min_complete);
@@ -116,7 +123,7 @@ impl Local {
     }
 
     fn next_task(&self, fair: bool) -> Option<TaskRef> {
-        let own = || self.shared.workers[self.index].queue.lock().pop_front();
+        let own = || self.own.queue.lock().pop_front();
         let injected = || self.shared.injector.lock().pop_front();
         if fair {
             injected().or_else(own).or_else(|| self.steal())
@@ -128,15 +135,18 @@ impl Local {
     /// Takes the back half of the first non-empty queue after ours, and runs from it.
     fn steal(&self) -> Option<TaskRef> {
         let count = self.shared.workers.len();
+        if self.index >= count {
+            return None;
+        }
         for k in 1..count {
-            let victim = &self.shared.workers[steal::victim(self.index, k, count)];
+            let Some(victim) = self.shared.workers.get(steal::victim(self.index, k, count)) else { continue };
             let stolen = {
                 let mut queue = victim.queue.lock();
                 let keep = steal::kept(queue.len());
                 queue.split_off(keep)
             };
             if !stolen.is_empty() {
-                let mut own = self.shared.workers[self.index].queue.lock();
+                let mut own = self.own.queue.lock();
                 own.extend(stolen);
                 return own.pop_front();
             }
@@ -145,10 +155,9 @@ impl Local {
     }
 
     fn has_work(&self) -> bool {
-        let workers = &self.shared.workers;
         !self.shared.injector.lock().is_empty()
-            || !workers[self.index].submissions.lock().is_empty()
-            || workers.iter().any(|worker| !worker.queue.lock().is_empty())
+            || !self.own.submissions.lock().is_empty()
+            || self.shared.workers.iter().any(|worker| !worker.queue.lock().is_empty())
     }
 
     fn park(&self) {
@@ -165,8 +174,9 @@ impl Local {
 /// One worker's thread, until the runtime stops. Returns its driver so `run` can close it.
 fn work(index: usize, shared: Arc<Shared>) {
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
-    shared.workers[index].notifier.set(driver.notifier()).ok();
-    let local: &'static Local = Box::leak(Box::new(Local { index, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) }));
+    let own = shared.workers.get(index).expect("ratio: no such worker").clone();
+    own.notifier.set(driver.notifier()).ok();
+    let local: &'static Local = Box::leak(Box::new(Local { index, own, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) }));
     set_current(Some(local));
     let mut ticks: u32 = 0;
     while local.shared.phase.load(Ordering::Acquire) == RUNNING {
@@ -199,7 +209,7 @@ where
         phase: AtomicU8::new(RUNNING),
         injector: Mutex::new(VecDeque::new()),
         workers: (0..workers)
-            .map(|_| Remote { queue: Mutex::new(VecDeque::new()), submissions: Mutex::new(Vec::new()), notifier: OnceLock::new() })
+            .map(|_| Arc::new(Remote { queue: Mutex::new(VecDeque::new()), submissions: Mutex::new(Vec::new()), notifier: OnceLock::new() }))
             .collect(),
         parked: Mutex::new(Vec::new()),
     });

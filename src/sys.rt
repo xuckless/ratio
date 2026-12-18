@@ -135,7 +135,9 @@ impl Driver {
     }
 
     /// Fills the front of `out` with completions and says how many.
-    pub fn reap(&mut self, out: &mut [Done]) -> usize {
+    pub fn reap(&mut self, out: &mut [Done]) -> usize
+        ensures { result ≤ length out.new }
+    {
         let limit = out.len();
         count(ratio_driver_reap(self.handle, out), limit)
     }

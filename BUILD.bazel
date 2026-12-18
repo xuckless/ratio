@@ -23,7 +23,6 @@ rattle_library(
     name = "ratio",
     cc_deps = [":sys"],
     const_eval = True,
-    unproved = ["runtime", "task"],
     unproved_tests = ["tests"],
     visibility = ["//visibility:public"],
     deps = ["@rattle//library/std"],

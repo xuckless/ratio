@@ -37,6 +37,7 @@ ratio builds unproved today. Here is the order for proving it, cheapest first. `
    - The cost of the copies doesn't show on the echo stress test (500 clients × 200 KB in 0.33 s, as before).
    - A thread-local's value must be proved not to panic when its thread ends. A worker's state reaches wakers, whose `drop` has no contract yet, and `ManuallyDrop` doesn't help: its contract still asks about its element's `drop` (ISSUES.md, 10). So the thread-local holds a leaked `&'static Local`, and each worker leaks its state once per `run`. Stage 5's waker contracts should let it go back to an `Rc`.
    - Struct layouts stay unchecked; `driver_test.c` guards them.
+   - **Then the whole crate.** Proving `task` and `runtime` needed only bounds: each worker holds its own `Arc<Remote>` (looked up once, in `work`), `steal` checks its own index before asking `victim`, and `Driver::reap` promises `result ≤ length out`. `BUILD.bazel` has no `unproved` modules left. So under the driver's axioms ratio is memory safe and free of undefined behaviour, and its stated clauses hold. What isn't claimed yet: that it never panics. The `expect`s in `task::step` and `op::Inner::step` rest on the atomic and the mutex holding only states that `next` produced, which is stage 4.
 4. **One queue, one poller (weeks, by hand).**
    - A linear `Scheduled` token that queues hold and `run` consumes, which needs no proof.
    - Then the CAS race: an `AtomicInvariant` that hands out a per-task "turn" the way `claim` hands out its prize.
