@@ -121,6 +121,7 @@ pub fn kernel_holds(phase: OpPhase) -> bool
 /// Every op change is an arm here: add a phase or an arm, never a branch in `op`.
 #[total]
 pub fn op_next(phase: OpPhase, event: OpEvent) -> Option<OpPhase>
+    ensures table { result ≡ specs.op_table phase event }
     // The kernel's memory is released only by its own completion, never by a drop or a poll.
     ensures only_reap_releases {
         specs.kernel_holds phase ≡ true → result ≢ None → specs.holds result ≡ false →
@@ -142,6 +143,8 @@ pub fn op_next(phase: OpPhase, event: OpEvent) -> Option<OpPhase>
         (OpPhase::Unsubmitted, OpEvent::Poll) => Some(OpPhase::InFlight),
         (OpPhase::InFlight, OpEvent::Poll) => Some(OpPhase::InFlight),
         (OpPhase::Completed, OpEvent::Poll) => Some(OpPhase::Finished),
+        // A poll after Ready, which a caller shouldn't make, gives the result again and no bytes.
+        (OpPhase::Finished, OpEvent::Poll) => Some(OpPhase::Finished),
         (OpPhase::InFlight, OpEvent::Reap) => Some(OpPhase::Completed),
         (OpPhase::Abandoned, OpEvent::Reap) => Some(OpPhase::Finished),
         (OpPhase::Unsubmitted, OpEvent::Discard) => Some(OpPhase::Finished),

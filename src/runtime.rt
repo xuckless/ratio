@@ -52,7 +52,7 @@ struct Local {
     shared: Arc<Shared>,
     driver: RefCell<Driver>,
     /// The ops this worker's ring holds, by the key in their `user_data`.
-    ops: RefCell<Slab<Arc<op::Cell>>>,
+    ops: RefCell<Slab<op::Submitted>>,
 }
 
 std::thread_local! {
@@ -112,10 +112,10 @@ impl Local {
             driver.reap(&mut done)
         };
         for completion in &done[..reaped] {
-            let cell = self.ops.borrow_mut().take(completion.user);
+            let entry = self.ops.borrow_mut().take(completion.user);
             let mut driver = self.driver.borrow_mut();
-            match cell {
-                Some(cell) => op::complete(cell, completion.result, &mut *driver),
+            match entry {
+                Some(entry) => op::complete(entry, completion.result, &mut *driver),
                 // A key that finds nothing (UNWATCHED, or stale) has no op waiting; free its data.
                 None => driver.take(completion.user, &mut []),
             }
@@ -264,17 +264,22 @@ where
     handle
 }
 
-/// Queues `op` with its input `data` on this worker's ring, keyed to `cell`. Gives the
-/// worker's index and the key, or the driver's -errno if it refused the op.
-pub fn submit(mut op: sys::Op, data: &[u8], cell: Arc<op::Cell>) -> Result<(usize, u64), i32> {
+/// Queues `op` with its input `data` on this worker's ring, and keeps `entry` in the slab
+/// until its completion. Gives the worker's index and the key, or the -errno that refused
+/// it (EAGAIN for a full slab) with `entry` back.
+pub fn submit(mut op: sys::Op, data: &[u8], entry: op::Submitted) -> Result<(usize, u64), (i32, op::Submitted)>
+    ensures { elim result [ Ok _ ↦ ⊤ | Err it ↦ it.1 ≡ entry ] }
+{
     let local = current();
-    let key = local.ops.borrow_mut().insert(cell).ok().expect("ratio: too many ops in flight on one worker");
+    let mut ops = local.ops.borrow_mut();
+    let Some(key) = ops.vacancy() else { return Err((-sys::EAGAIN, entry)) };
     op.user = key;
     let refusal = local.driver.borrow_mut().push(&op, data);
     if refusal < 0 {
-        local.ops.borrow_mut().take(key);
-        return Err(refusal);
+        return Err((refusal, entry));
     }
+    // `vacancy` named `key`, so this insert gives it; were it to fail, the op would only wait.
+    let _ = ops.insert(entry);
     Ok((local.index, key))
 }
 

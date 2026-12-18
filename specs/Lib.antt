@@ -3,6 +3,7 @@ from Rattle.ratio.types use lifecycle-State, Idle, Scheduled, Running, Notified,
 from Rattle.ratio.types use lifecycle-Event, Wake, Start, Pending, Ready
 pub from Rattle.core.specs.Threads.Algebra.Halves use count
 from Rattle.ratio.types use lifecycle-OpPhase, Unsubmitted, InFlight, Completed, Abandoned, Finished
+from Rattle.ratio.types use lifecycle-OpEvent, Poll, Reap, Discard, Refuse
 from Prim.Native.Nat use suc, zero
 -- A task's transitions, as `lifecycle::next` makes them.
 abbrev pub task_next : lifecycle-State → lifecycle-Event → Option lifecycle-State
@@ -25,6 +26,21 @@ holder Scheduled = 1
 holder Running = 2
 holder Notified = 2
 holder Done = 0
+
+-- An op's transitions, as `lifecycle::op_next` makes them.
+abbrev pub op_table : lifecycle-OpPhase → lifecycle-OpEvent → Option lifecycle-OpPhase
+op_table Unsubmitted Poll = Some InFlight
+op_table InFlight Poll = Some InFlight
+op_table Completed Poll = Some Finished
+op_table Finished Poll = Some Finished
+op_table InFlight Reap = Some Completed
+op_table Abandoned Reap = Some Finished
+op_table Unsubmitted Discard = Some Finished
+op_table InFlight Discard = Some Abandoned
+op_table Completed Discard = Some Finished
+op_table Finished Discard = Some Finished
+op_table Unsubmitted Refuse = Some Finished
+op_table _ _ = None
 
 -- Whether the kernel holds a reference to an op in this phase.
 abbrev pub kernel_holds : lifecycle-OpPhase → Bool

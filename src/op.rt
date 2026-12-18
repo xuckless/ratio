@@ -2,7 +2,9 @@
 //! only its own bytes: input to copy in at submit, or room for output to copy out after.
 
 use core::future::Future;
-use std::sync::{Arc, Mutex};
+use std::algebra::Half;
+use std::cell::HasKey;
+use std::sync::{Arc, KeyedMutex};
 use std::task::{Context, Poll, Waker};
 
 use crate::lifecycle::{self, OpEvent, OpPhase};
@@ -10,9 +12,12 @@ use crate::runtime;
 use crate::sys;
 
 /// One op. `phase` is its whole lifecycle and moves only through `lifecycle::op_next`;
-/// the other fields are that phase's data.
+/// the other fields are that phase's data, and two ghost counts say who may act on it.
+/// `user`'s other half is with the `Op`, which only Discard makes odd, so while the `Op`
+/// lives the op isn't Abandoned. `kernel`'s other half is in `spare` until submit, then in
+/// the worker's slab while the kernel holds the op, so a reaped op is one the kernel held.
 #[derive(Drop)]
-struct Inner {
+pub struct Inner {
     phase: OpPhase,
     /// What to submit, read while Unsubmitted.
     op: sys::Op,
@@ -25,49 +30,145 @@ struct Inner {
     result: i32,
     /// Input bytes (writes, sends, addresses, times), or room for output (reads, receives).
     bytes: Vec<u8>,
+    user: Half,
+    kernel: Half,
+    spare: Option<Half>,
+    ghost owned: { phase ≡ types.Abandoned → specs.count user % 2 ≡ 1 },
+    ghost held: { (specs.count kernel ≡ 1) ↔ (specs.kernel_holds phase ≡ true) },
+    ghost unsubmitted: {
+        phase ≡ types.Unsubmitted →
+            elim spare [ Some it ↦ (it.name ≡ kernel.name) × (specs.count it ≡ 0) | None ↦ ⊥ ]
+    },
 }
 
-impl Inner {
-    /// Moves to the next phase, which `event` must allow.
-    fn step(&mut self, event: OpEvent) -> OpPhase {
-        self.phase = lifecycle::op_next(self.phase, event).expect("ratio: op event can't happen in this phase");
-        self.phase
-    }
+impl HasKey for Inner {
+    ghost Key = { ℕ × ℕ };
+    ghost key = { λ it. (it.user.name, it.kernel.name) };
+}
 
+pub type Cell = KeyedMutex<Inner>;
+
+/// An op the kernel holds, as its worker's slab keeps it until the completion.
+#[derive(Drop)]
+pub struct Submitted {
+    cell: Arc<Cell>,
+    turn: Half,
+    ghost held: { (turn.name ≡ cell.first.kernel.name) × (specs.count turn ≡ 1) },
+}
+
+/// Each transition is one `lifecycle::op_next`, made by whoever holds the turn it needs.
+impl Inner {
     /// The result and the bytes, for the future's output.
-    fn output(&mut self) -> (i32, Vec<u8>) {
+    fn output(&mut self) -> (i32, Vec<u8>)
+        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) }
+        panics_only_if { ⊥ }
+    {
         (self.result, std::mem::replace(&mut self.bytes, Vec::new()))
     }
-}
 
-#[derive(Drop)]
-pub struct Cell {
-    inner: Mutex<Inner>,
+    /// A poll, by the `Op`: submits the op the first time, and gives the output once there is one.
+    fn poll(&mut self, user: &mut Half, cell: Arc<Cell>, waker: &Waker) -> Option<(i32, Vec<u8>)>
+        requires {
+            (user.old.name ≡ self.old.user.name) × (specs.count user.old % 2 ≡ 0)
+            × (cell.first.kernel.name ≡ self.old.kernel.name)
+        }
+        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) }
+        ensures user { (user.new.name ≡ user.old.name) × (specs.count user.new % 2 ≡ 0) }
+    {
+        // Twice, so the parity stays even: only Discard makes it odd.
+        user.advance(&mut self.user);
+        user.advance(&mut self.user);
+        // `submit` may panic, so this can't promise not to; it proves its own steps instead.
+        prove! { specs.op_table self.old.phase types.Poll ≢ None };
+        if let OpPhase::Unsubmitted = self.phase {
+            prove! { (self.old.spare ≢ None) × (specs.op_table self.old.phase types.Refuse ≢ None) };
+            let mut turn = self.spare.take().expect("ratio: an unsubmitted op keeps its turn");
+            turn.advance(&mut self.kernel);
+            match runtime::submit(self.op, &self.bytes, Submitted { cell, turn }) {
+                Ok((worker, key)) => {
+                    self.worker = worker;
+                    self.key = key;
+                }
+                Err((refusal, entry)) => {
+                    let Submitted { cell: _, mut turn } = entry;
+                    turn.advance(&mut self.kernel);
+                    self.result = refusal;
+                    self.phase = lifecycle::op_next(self.phase, OpEvent::Refuse).expect("ratio: an unsubmitted op can be refused");
+                    return Some(self.output());
+                }
+            }
+        }
+        self.phase = lifecycle::op_next(self.phase, OpEvent::Poll).expect("ratio: an op is polled only while its future lives");
+        if let OpPhase::Finished = self.phase {
+            return Some(self.output());
+        }
+        self.waker = Some(waker.clone());
+        None
+    }
+
+    /// A completion, by the worker whose slab held the turn, once the output is copied out.
+    /// Gives the waker to wake once unlocked.
+    fn reap(&mut self, mut turn: Half, got: i32) -> Option<Waker>
+        requires { (turn.name ≡ self.old.kernel.name) × (specs.count turn ≡ 1) }
+        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) }
+        panics_only_if { ⊥ }
+    {
+        turn.advance(&mut self.kernel);
+        self.result = got;
+        self.phase = lifecycle::op_next(self.phase, OpEvent::Reap).expect("ratio: only a held op is reaped");
+        self.waker.take()
+    }
+
+    /// The `Op`'s drop, with its turn. Gives the waker, to drop once unlocked, and the worker
+    /// and key to cancel if the kernel still has the op: its completion, ECANCELED or not,
+    /// frees the cell.
+    fn discard(&mut self, mut user: Half) -> (Option<Waker>, Option<(usize, u64)>)
+        requires { (user.name ≡ self.old.user.name) × (specs.count user % 2 ≡ 0) }
+        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) }
+        panics_only_if { ⊥ }
+    {
+        user.advance(&mut self.user);
+        self.phase = lifecycle::op_next(self.phase, OpEvent::Discard).expect("ratio: an op is discarded once");
+        let waker = self.waker.take();
+        match self.phase {
+            OpPhase::Abandoned => (waker, Some((self.worker, self.key))),
+            _ => (waker, None),
+        }
+    }
 }
 
 /// A pending op: awaiting it gives the syscall's result (or -errno) and its bytes. After a
-/// read or receive, the first `result` bytes are what arrived.
+/// read or receive, the first `result` bytes are what arrived. Its turn is an `Option` only
+/// so that `drop` can take it.
 pub struct Op {
     cell: Arc<Cell>,
+    user: Option<Half>,
+    ghost owns: {
+        elim user [ Some it ↦ (it.name ≡ cell.first.user.name) × (specs.count it % 2 ≡ 0) | None ↦ ⊤ ]
+    },
 }
 
 impl Op {
     pub fn new(op: sys::Op, bytes: Vec<u8>) -> Op {
-        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, key: 0, result: 0, bytes };
-        Op { cell: Arc::new(Cell { inner: Mutex::new(inner) }) }
+        let (inside, user) = Half::pair();
+        let (kernel, spare) = Half::pair();
+        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, key: 0, result: 0, bytes, user: inside, kernel, spare: Some(spare) };
+        Op { cell: Arc::new(KeyedMutex::new(inner)), user: Some(user) }
     }
 }
 
-/// Called by a worker for each completion it reaps, with the cell it took from its slab
+/// Called by a worker for each completion it reaps, with the entry it took from its slab
 /// and the worker's driver, which copies out the op's output and frees its data.
-pub fn complete(cell: Arc<Cell>, result: i32, driver: &mut sys::Driver) {
-    let mut inner = cell.inner.lock();
-    let arrived = sys::count(result, inner.bytes.len());
-    driver.take(inner.key, &mut inner.bytes[..arrived]);
-    inner.result = result;
-    inner.step(OpEvent::Reap);
-    let waker = inner.waker.take();
-    drop(inner);
+pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
+    let Submitted { cell, turn } = entry;
+    let waker = cell.with(move |it|
+        requires { (turn.name ≡ it.old.kernel.name) × (specs.count turn ≡ 1) }
+        ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) }
+    {
+        let arrived = sys::count(got, it.bytes.len());
+        driver.take(it.key, &mut it.bytes[..arrived]);
+        it.reap(turn, got)
+    });
     // Wake after unlocking: the woken task may be polled on another thread at once.
     if let Some(waker) = waker {
         waker.wake();
@@ -78,25 +179,22 @@ impl Future for Op {
     type Output = (i32, Vec<u8>);
 
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<(i32, Vec<u8>)> {
-        let mut inner = self.cell.inner.lock();
-        if let OpPhase::Unsubmitted = inner.phase {
-            match runtime::submit(inner.op, &inner.bytes, self.cell.clone()) {
-                Ok((worker, key)) => {
-                    inner.worker = worker;
-                    inner.key = key;
-                }
-                Err(refusal) => {
-                    inner.result = refusal;
-                    inner.step(OpEvent::Refuse);
-                    return Poll::Ready(inner.output());
-                }
+        let cell = self.cell.clone();
+        // Only `drop` empties it, and nothing polls a dropped future.
+        let Some(user) = &mut self.user else { return Poll::Ready((-sys::EIO, Vec::new())) };
+        let waker = context.waker();
+        let output = self.cell.with(move |it|
+            requires {
+                (user.old.name ≡ it.old.user.name) × (specs.count user.old % 2 ≡ 0)
+                × (cell.first.kernel.name ≡ it.old.kernel.name)
             }
+            ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) }
+            ensures user { (user.new.name ≡ user.old.name) × (specs.count user.new % 2 ≡ 0) }
+        { it.poll(user, cell, waker) });
+        match output {
+            Some(output) => Poll::Ready(output),
+            None => Poll::Pending,
         }
-        if let OpPhase::Finished = inner.step(OpEvent::Poll) {
-            return Poll::Ready(inner.output());
-        }
-        inner.waker = Some(context.waker().clone());
-        Poll::Pending
     }
 
     fn finish(pin self) {}
@@ -104,16 +202,15 @@ impl Future for Op {
 
 impl Drop for Op {
     fn drop(&mut self) {
-        let mut inner = self.cell.inner.lock();
-        if let OpPhase::Finished = inner.step(OpEvent::Discard) {
-            return;
-        }
-        // Abandoned: the kernel still has it. Its completion, ECANCELED or not, frees the cell.
-        inner.waker = None;
-        let worker = inner.worker;
+        let Some(user) = self.user.take() else { return };
+        let (waker, held) = self.cell.with(move |it|
+            requires { (user.name ≡ it.old.user.name) × (specs.count user % 2 ≡ 0) }
+            ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) }
+        { it.discard(user) });
+        drop(waker);
+        let Some((worker, key)) = held else { return };
         let mut cancel = sys::Op::of(sys::CANCEL, -1, 0, 0);
-        cancel.addr = inner.key;
-        drop(inner);
+        cancel.addr = key;
         runtime::cancel(worker, cancel);
     }
 }

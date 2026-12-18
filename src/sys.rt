@@ -29,7 +29,7 @@ pub const UNWATCHED: u64 = 0;
 pub const EAGAIN: i32 = 11;
 
 /// The kernel's EIO, for a failure with no errno of its own.
-const EIO: i32 = 5;
+pub const EIO: i32 = 5;
 
 /// The kernel's EBUSY: the submission queue is full.
 const EBUSY: i32 = 16;

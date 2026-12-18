@@ -234,7 +234,7 @@ fn every_op_transition_matches_its_row() {
         (Abandoned, Reap, Some(Finished)),
         (Abandoned, Discard, None),
         (Abandoned, Refuse, None),
-        (Finished, Poll, None),
+        (Finished, Poll, Some(Finished)),
         (Finished, Reap, None),
         (Finished, Discard, Some(Finished)),
         (Finished, Refuse, None),
@@ -274,11 +274,15 @@ fn a_slab_key_finds_only_its_own_value() {
     use crate::slab::{Slab, key, next_generation};
     let mut slab: Slab<u32> = Slab::new();
     let a = slab.insert(10).ok().expect("insert a");
+    let fresh = slab.vacancy();
     let b = slab.insert(20).ok().expect("insert b");
+    assert_eq!(fresh, Some(b), "vacancy names a fresh slot's key");
     assert_eq!(slab.take(a), Some(10), "take a");
     // a's slot is reused for c under a new generation, so a's key is stale.
+    let named = slab.vacancy();
     let c = slab.insert(30).ok().expect("insert c");
     assert!(c != a, "a reused slot gets a new key");
+    assert_eq!(named, Some(c), "vacancy names the key insert gives");
     // (name, key, expected): each take runs in order on the same slab.
     let rows: [(&str, u64, Option<u32>); 7] = [
         ("unwatched key", 0, None),
