@@ -10,3 +10,8 @@ Each entry has what happened, a repro or a pointer, and whether it was filed ups
 4. **Verified FFI is an axiom.** A program whose C code calls back into Rattle needs `proved = False`. ratio's C never calls back, so a later proved build can take the driver's contracts as axioms.
 
 ## Bugs and surprises
+
+## Limits found while planning proofs (not filed: covered by upstream's "Proving FFI" open question)
+
+5. **Completion I/O can't lend memory under a verdict.** An FFI axiom covers only foreign code that touches its arguments' bytes during the call (`docs/THREAT_MODEL_DETAILS.md`, "With foreign code"). io_uring and IOCP write into buffers after the submitting call returns, so a proved build must copy through driver-owned memory. A logic-level notion of "memory lent to the OS until a completion" would remove the copy. This is worth raising upstream once ratio has numbers on what the copy costs.
+6. **Plain atomics carry no facts.** `library/core/src/sync/atomic/plain.rt:25`. Even a lookup-table state machine on an `AtomicU8` needs a wrapper invariant and a proof by hand.

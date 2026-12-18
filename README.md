@@ -41,4 +41,4 @@ bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007
 - io_uring only. kqueue and IOCP would implement `sys/driver.h`, and are deferred.
 - When `run` returns, ops still in flight leak their memory rather than free it under the kernel. The ring's close cancels them.
 
-Rattle problems met along the way are in [ISSUES.md](ISSUES.md).
+The verification plan is in [docs/VERIFICATION.md](docs/VERIFICATION.md), and Rattle problems met along the way are in [ISSUES.md](ISSUES.md).
