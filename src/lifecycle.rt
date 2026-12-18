@@ -1,5 +1,6 @@
-//! A task's lifecycle as pure functions, proved. `task` keeps the state in an `AtomicU8`
-//! and moves it only through `next`, so these contracts hold for every task.
+//! Task and op lifecycles as pure functions, proved. `task` keeps a task's state in an
+//! `AtomicU8` and moves it only through `next`; `op` moves an op's state only through
+//! `op_next`. So these contracts hold for every task and every op.
 
 /// Where a task is.
 #[derive(Clone, Copy, Drop)]
@@ -100,6 +101,75 @@ pub fn decode(byte: u8) -> Option<State>
         2 => Some(State::Running),
         3 => Some(State::Notified),
         4 => Some(State::Done),
+        _ => None,
+    }
+}
+
+/// Where an op is. `op::State` carries each phase's data.
+#[derive(Clone, Copy, Drop)]
+pub enum OpPhase {
+    /// Built, not yet given to the kernel.
+    Unsubmitted,
+    /// The kernel has it, and a future waits for it.
+    InFlight,
+    /// The kernel is done, and the result waits for the future.
+    Completed,
+    /// The future was dropped while the kernel had it. The kernel's reference keeps it alive.
+    Abandoned,
+    /// Nobody needs it any more.
+    Finished,
+}
+
+/// What happens to an op.
+#[derive(Clone, Copy, Drop)]
+pub enum OpEvent {
+    /// Its future is polled.
+    Poll,
+    /// A worker reaped its completion.
+    Reap,
+    /// Its future is dropped.
+    Discard,
+}
+
+/// Whether the kernel holds a reference to the op and may still use its memory.
+#[total]
+pub fn kernel_holds(phase: OpPhase) -> bool
+    ensures { result ≡ specs.kernel_holds phase }
+{
+    match phase {
+        OpPhase::InFlight => true,
+        OpPhase::Abandoned => true,
+        _ => false,
+    }
+}
+
+/// phase × event → next phase, or None where the event can't happen (a runtime bug).
+/// Every op change is an arm here: add a phase or an arm, never a branch in `op`.
+#[total]
+pub fn op_next(phase: OpPhase, event: OpEvent) -> Option<OpPhase>
+    // The kernel's memory is released only by its own completion, never by a drop or a poll.
+    ensures only_reap_releases {
+        specs.kernel_holds phase ≡ true → result ≢ None → specs.holds result ≡ false →
+            event ≡ types.Reap
+    }
+    // A completion comes only for an op the kernel holds, and it ends the kernel's hold.
+    ensures reap_needs_kernel { event ≡ types.Reap → result ≢ None → specs.kernel_holds phase ≡ true }
+    ensures reap_releases { event ≡ types.Reap → specs.holds result ≡ false }
+    // Dropping a future in flight leaves the op alive for the kernel, to be cancelled.
+    ensures discard_waits { phase ≡ types.InFlight → event ≡ types.Discard → result ≡ Some types.Abandoned }
+    // A dropped future's op is never polled again.
+    ensures abandoned_is_not_polled { phase ≡ types.Abandoned → event ≡ types.Poll → result ≡ None }
+{
+    match (phase, event) {
+        (OpPhase::Unsubmitted, OpEvent::Poll) => Some(OpPhase::InFlight),
+        (OpPhase::InFlight, OpEvent::Poll) => Some(OpPhase::InFlight),
+        (OpPhase::Completed, OpEvent::Poll) => Some(OpPhase::Finished),
+        (OpPhase::InFlight, OpEvent::Reap) => Some(OpPhase::Completed),
+        (OpPhase::Abandoned, OpEvent::Reap) => Some(OpPhase::Finished),
+        (OpPhase::Unsubmitted, OpEvent::Discard) => Some(OpPhase::Finished),
+        (OpPhase::InFlight, OpEvent::Discard) => Some(OpPhase::Abandoned),
+        (OpPhase::Completed, OpEvent::Discard) => Some(OpPhase::Finished),
+        (OpPhase::Finished, OpEvent::Discard) => Some(OpPhase::Finished),
         _ => None,
     }
 }

@@ -1,6 +1,7 @@
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use None, Option, Some, ℕ
+from RattleGenerated.Prelude use Bool, false, None, Option, Some, true, ℕ
 from Rattle.ratio.types use lifecycle-State, Idle, Scheduled, Running, Notified, Done
+from Rattle.ratio.types use lifecycle-OpPhase, Unsubmitted, InFlight, Completed, Abandoned, Finished
 
 -- The state each stored byte names. `encode` and `decode` both agree with it.
 abbrev pub decode_spec : ℕ → Option lifecycle-State
@@ -10,3 +11,16 @@ decode_spec (suc (suc zero)) = Some Running
 decode_spec (suc (suc (suc zero))) = Some Notified
 decode_spec (suc (suc (suc (suc zero)))) = Some Done
 decode_spec (suc (suc (suc (suc (suc _))))) = None
+
+-- Whether the kernel holds a reference to an op in this phase.
+abbrev pub kernel_holds : lifecycle-OpPhase → Bool
+kernel_holds Unsubmitted = false
+kernel_holds InFlight = true
+kernel_holds Completed = false
+kernel_holds Abandoned = true
+kernel_holds Finished = false
+
+-- The same for a phase that may not exist: no phase, no hold.
+abbrev pub holds : Option lifecycle-OpPhase → Bool
+holds None = false
+holds (Some phase) = kernel_holds phase

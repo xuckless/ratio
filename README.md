@@ -20,7 +20,7 @@ ratio::run(workers, async {
 |---|---|---|
 | Driver ABI | `sys/driver.h` | Completion-based: `push` an op, `wait`, `reap` completions, `notify` from any thread. The only seam a new OS backend touches. |
 | io_uring | `sys/uring.c` | The ABI on raw syscalls (no liburing). Opcodes map by table. An eventfd read in the ring lets other threads wake a parked worker. |
-| Ops | `src/op.rt` | An op is a future that **owns** what the kernel reads or writes (`Hold`). Its `Arc` is the kernel's `user_data`, so dropping the future mid-flight marks it `Abandoned` and the memory lives until the completion arrives. A cancel goes to the ring that submitted it. |
+| Ops | `src/op.rt`, `src/lifecycle.rt` | An op is a future that **owns** what the kernel reads or writes (`Hold`). Its `Arc` is the kernel's `user_data`, so dropping the future mid-flight marks it `Abandoned` and the memory lives until the completion arrives. A cancel goes to the ring that submitted it. |
 | Tasks | `src/task.rt`, `src/lifecycle.rt` | A task's lifecycle is one `AtomicU8` moved only by the proved `lifecycle::next` (`Idle`, `Scheduled`, `Running`, `Notified`, `Done`). Entering `SCHEDULED` is the only way into a queue, so a task is polled by one thread at a time. |
 | Workers | `src/runtime.rt` | One ring and one run queue per worker, plus a global injector. An idle worker steals the back half of another's queue, then parks in its ring's wait. Every 61 polls a worker reaps I/O and checks the injector first, for fairness. |
 | API | `src/net.rt`, `src/time.rt` | `TcpListener`, `TcpStream` with owned buffers (`read`, `write`, `write_all`), `sleep`, `timeout`. |
@@ -49,7 +49,7 @@ bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007
 ## Status
 
 - Works: all tests pass at 1, 2 and 8 workers, and the echo server returned 500 concurrent clients' 200 KB each, byte for byte, across 28 workers.
-- Partly proved. `bazel build //:ratio` proves `lifecycle` (the task state machine: no lost wakeups, Done is final, one poller per queue entry) and leaves the other modules out, as `unproved` in `BUILD.bazel` lists. The op lifecycle and the queue arithmetic are next.
+- Partly proved. `bazel build //:ratio` proves the task lifecycle (no lost wakeups, Done is final, one poller per queue entry), the op lifecycle (only the kernel's completion releases an op's memory; a dropped op waits for it), and the steal arithmetic (in range, never self, no overflow). The other modules are listed as `unproved` in `BUILD.bazel` until their stage of [the plan](docs/VERIFICATION.md).
 - io_uring only. kqueue and IOCP would implement `sys/driver.h`, and are deferred.
 - When `run` returns, ops still in flight leak their memory rather than free it under the kernel. The ring's close cancels them.
 

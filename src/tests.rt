@@ -182,3 +182,57 @@ fn every_task_transition_matches_its_row() {
         assert_eq!(got.map(|got| queues(from, got)).unwrap_or(false), queued, "row {} queues", i);
     }
 }
+
+#[test]
+fn every_op_transition_matches_its_row() {
+    use crate::lifecycle::{OpEvent, OpPhase, kernel_holds, op_next};
+    use OpEvent::{Discard, Poll, Reap};
+    use OpPhase::{Abandoned, Completed, Finished, InFlight, Unsubmitted};
+    let id = |phase: OpPhase| phase as u8;
+    // (from, event, to): None is an event that can't happen there.
+    let rows: [(OpPhase, OpEvent, Option<OpPhase>); 15] = [
+        (Unsubmitted, Poll, Some(InFlight)),
+        (Unsubmitted, Reap, None),
+        (Unsubmitted, Discard, Some(Finished)),
+        (InFlight, Poll, Some(InFlight)),
+        (InFlight, Reap, Some(Completed)),
+        (InFlight, Discard, Some(Abandoned)),
+        (Completed, Poll, Some(Finished)),
+        (Completed, Reap, None),
+        (Completed, Discard, Some(Finished)),
+        (Abandoned, Poll, None),
+        (Abandoned, Reap, Some(Finished)),
+        (Abandoned, Discard, None),
+        (Finished, Poll, None),
+        (Finished, Reap, None),
+        (Finished, Discard, Some(Finished)),
+    ];
+    for (i, (from, event, to)) in rows.into_iter().enumerate() {
+        assert_eq!(op_next(from, event).map(id), to.map(id), "row {}", i);
+    }
+    let held: [(OpPhase, bool); 5] =
+        [(Unsubmitted, false), (InFlight, true), (Completed, false), (Abandoned, true), (Finished, false)];
+    for (phase, holds) in held {
+        assert_eq!(kernel_holds(phase), holds, "phase {}", id(phase));
+    }
+}
+
+#[test]
+fn stealing_visits_every_other_worker_once() {
+    use crate::steal::{kept, victim};
+    for workers in [2usize, 3, 8] {
+        for thief in 0..workers {
+            let mut seen = vec![false; workers];
+            for k in 1..workers {
+                seen[victim(thief, k, workers)] = true;
+            }
+            for (w, &hit) in seen.iter().enumerate() {
+                assert_eq!(hit, w != thief, "workers {} thief {} worker {}", workers, thief, w);
+            }
+        }
+    }
+    // (len, kept): the thief takes the back half, rounded up.
+    for (len, want) in [(0usize, 0usize), (1, 0), (2, 1), (3, 1), (8, 4)] {
+        assert_eq!(kept(len), want, "len {}", len);
+    }
+}

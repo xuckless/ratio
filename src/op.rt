@@ -5,6 +5,7 @@ use core::future::Future;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+use crate::lifecycle::{self, OpEvent, OpPhase};
 use crate::runtime;
 use crate::sys;
 
@@ -28,22 +29,27 @@ impl Hold {
     }
 }
 
-/// An op's lifecycle. Every change is in `poll`, `complete` or `drop` below, one arm per state.
-#[derive(Drop)]
-enum State {
-    Unsubmitted(sys::Op),
-    InFlight { waker: Waker, worker: usize },
-    Completed(i32),
-    /// The future was dropped in flight. The kernel's reference keeps `hold` alive.
-    Abandoned,
-    /// The future took its result, or was dropped before the kernel had it.
-    Finished,
-}
-
+/// One op. `phase` is its whole lifecycle and moves only through `lifecycle::op_next`;
+/// the other fields are that phase's data.
 #[derive(Drop)]
 struct Inner {
-    state: State,
+    phase: OpPhase,
+    /// What to submit, read while Unsubmitted.
+    op: sys::Op,
+    /// The task to wake on completion, and the worker whose ring has the op, while InFlight.
+    waker: Option<Waker>,
+    worker: usize,
+    /// The kernel's result, set on entering Completed.
+    result: i32,
     hold: Hold,
+}
+
+impl Inner {
+    /// Moves to the next phase, which `event` must allow.
+    fn step(&mut self, event: OpEvent) -> OpPhase {
+        self.phase = lifecycle::op_next(self.phase, event).expect("ratio: op event can't happen in this phase");
+        self.phase
+    }
 }
 
 #[derive(Drop)]
@@ -58,7 +64,8 @@ pub struct Op {
 
 impl Op {
     pub fn new(op: sys::Op, hold: Hold) -> Op {
-        Op { cell: Arc::new(Cell { inner: Mutex::new(Inner { state: State::Unsubmitted(op), hold }) }) }
+        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, result: 0, hold };
+        Op { cell: Arc::new(Cell { inner: Mutex::new(inner) }) }
     }
 }
 
@@ -66,17 +73,12 @@ impl Op {
 pub fn complete(user: u64, result: i32) {
     let cell = unsafe { Arc::from_raw(user as *const Cell) };
     let mut inner = cell.inner.lock();
-    let waiting = match std::mem::replace(&mut inner.state, State::Completed(result)) {
-        State::InFlight { waker, worker: _ } => Some(waker),
-        State::Abandoned => {
-            inner.state = State::Finished;
-            None
-        }
-        _ => panic!("ratio: completion for an op that isn't in flight"),
-    };
+    inner.result = result;
+    inner.step(OpEvent::Reap);
+    let waker = inner.waker.take();
     drop(inner);
     // Wake after unlocking: the woken task may be polled on another thread at once.
-    if let Some(waker) = waiting {
+    if let Some(waker) = waker {
         waker.wake();
     }
 }
@@ -85,23 +87,19 @@ impl Future for Op {
     type Output = (i32, Hold);
 
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<(i32, Hold)> {
-        let mut guard = self.cell.inner.lock();
-        let inner = &mut *guard;
-        match std::mem::replace(&mut inner.state, State::Finished) {
-            State::Unsubmitted(mut op) => {
-                op.addr = inner.hold.addr().unwrap_or(op.addr);
-                op.user = Arc::into_raw(self.cell.clone()) as u64;
-                let worker = runtime::submit(&op);
-                inner.state = State::InFlight { waker: context.waker().clone(), worker };
-                Poll::Pending
-            }
-            State::InFlight { waker: _, worker } => {
-                inner.state = State::InFlight { waker: context.waker().clone(), worker };
-                Poll::Pending
-            }
-            State::Completed(result) => Poll::Ready((result, std::mem::replace(&mut inner.hold, Hold::Nothing))),
-            State::Abandoned | State::Finished => panic!("ratio: op polled after it was ready"),
+        let mut inner = self.cell.inner.lock();
+        let from = inner.phase;
+        match inner.step(OpEvent::Poll) {
+            OpPhase::Finished => return Poll::Ready((inner.result, std::mem::replace(&mut inner.hold, Hold::Nothing))),
+            _ => inner.waker = Some(context.waker().clone()),
         }
+        if let OpPhase::Unsubmitted = from {
+            let mut op = inner.op;
+            op.addr = inner.hold.addr().unwrap_or(op.addr);
+            op.user = Arc::into_raw(self.cell.clone()) as u64;
+            inner.worker = runtime::submit(&op);
+        }
+        Poll::Pending
     }
 
     fn finish(pin self) {}
@@ -110,13 +108,13 @@ impl Future for Op {
 impl Drop for Op {
     fn drop(&mut self) {
         let mut inner = self.cell.inner.lock();
-        let worker = match std::mem::replace(&mut inner.state, State::Finished) {
-            State::InFlight { waker: _, worker } => worker,
-            _ => return,
-        };
-        inner.state = State::Abandoned;
+        if let OpPhase::Finished = inner.step(OpEvent::Discard) {
+            return;
+        }
+        // Abandoned: the kernel still has it. Its completion, ECANCELED or not, frees the cell.
+        inner.waker = None;
+        let worker = inner.worker;
         drop(inner);
-        // The cancel completes on its own; this op's completion (ECANCELED or not) frees the cell.
         let mut cancel = sys::Op::of(sys::CANCEL, -1, 0, 0);
         cancel.addr = Arc::as_ptr(&self.cell) as u64;
         runtime::cancel(worker, cancel);

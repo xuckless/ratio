@@ -12,11 +12,11 @@ ratio builds unproved today. Here is the order for proving it, cheapest first. `
 
 ## Stages
 
-1. **Pure transitions (days, mostly the default tactic).** *Task half done:* `src/lifecycle.rt` is proved, all by the default tactic, and `task` moves its `AtomicU8` only through it. Proved for every state and event: a wake on a live task always leaves it Scheduled or Notified (no lost wakeup), Done is final, only a Scheduled task can start, a Notified task that returns Pending is queued again, `queues` is true exactly on entering Scheduled, and `encode` and `decode` agree. A mutation of each arm the clauses cover is refused by `bazel build`. The op lifecycle and the steal arithmetic are next.
-   - Turn task and op states into enums with a total `next(state, event) -> Option<state>`, which is still one arm per table row, plus `decode(u8)`.
-   - Prove that DONE and Finished absorb every event, that START comes only from SCHEDULED, and that only an edge into SCHEDULED queues.
-   - Add a ghost `0 < workers` so the steal arithmetic proves.
-   - Leave `runtime`, `op`, `net`, `time` and `sys` unproved for now.
+1. **Pure transitions. Done.** Everything here is proved by the default tactic, with no proof by hand, and `bazel build` refuses a mutation of each arm the clauses cover.
+   - `src/lifecycle.rt`, tasks. `task` moves its `AtomicU8` only through `next`. A wake on a live task always leaves it Scheduled or Notified (no lost wakeup), Done is final, only a Scheduled task can start, Notified + Pending requeues, `queues` is true exactly on entering Scheduled, and `encode` and `decode` agree.
+   - `src/lifecycle.rt`, ops. `op` keeps an `OpPhase` and moves it only through `op_next`. Only a completion ends the kernel's hold on an op's memory, a completion comes only for an op the kernel holds, a future dropped in flight leaves the op Abandoned for the kernel, and an Abandoned op is never polled.
+   - `src/steal.rt`. The victim index is in range, never the thief, and can't overflow; the thief takes the back half, at least one task of a non-empty queue.
+   - What this doesn't cover yet: that the atomic and the mutex really hold what the functions return (stage 4), and that `complete`'s raw pointer names a live op (stage 2).
 2. **Safe restructuring (about a week, no proofs by hand).**
    - Keyed `Outcome` for `JoinHandle`, as in oneshot.
    - A ghost invariant tying an op's `state` to its `hold`.

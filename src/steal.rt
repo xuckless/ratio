@@ -1,0 +1,28 @@
+//! The arithmetic of work stealing, proved. `runtime::steal` asks these which queue to rob
+//! and how much of it to leave.
+
+/// The `k`th queue after the thief's, wrapping around: k = 1, 2, .. workers - 1 visit every
+/// other worker once. Written without `%` on a sum, which could overflow.
+#[total]
+pub fn victim(thief: usize, k: usize, workers: usize) -> usize
+    requires { thief < workers }
+    requires { 0 < k }
+    requires { k < workers }
+    ensures in_range { result < workers }
+    ensures not_self { result ≢ thief }
+    ensures wraps { result ≡ cond (ltb (thief + k) workers) (thief + k) (thief + k - workers) }
+{
+    let gap = workers - thief;
+    if k < gap { thief + k } else { k - gap }
+}
+
+/// How many tasks the victim keeps of `len`: it keeps the front half, the thief takes the
+/// back half, rounded up, so a queue of one can be robbed.
+#[total]
+pub fn kept(len: usize) -> usize
+    ensures within { result ≤ len }
+    ensures thief_gets_half { result ≤ len - result }
+    ensures robbed_if_any { 0 < len → result < len }
+{
+    len / 2
+}

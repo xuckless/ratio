@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use crate::op;
+use crate::steal;
 use crate::sys::{self, Driver, Notifier};
 use crate::task::{self, JoinHandle, TaskRef};
 
@@ -119,10 +120,10 @@ impl Local {
     fn steal(&self) -> Option<TaskRef> {
         let count = self.shared.workers.len();
         for k in 1..count {
-            let victim = &self.shared.workers[(self.index + k) % count];
+            let victim = &self.shared.workers[steal::victim(self.index, k, count)];
             let stolen = {
                 let mut queue = victim.queue.lock();
-                let keep = queue.len() / 2;
+                let keep = steal::kept(queue.len());
                 queue.split_off(keep)
             };
             if !stolen.is_empty() {
