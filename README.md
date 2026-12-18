@@ -49,8 +49,12 @@ bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007
 ## Status
 
 - Works: all tests pass at 1, 2 and 8 workers, and the echo server returned 500 concurrent clients' 200 KB each, byte for byte, across 28 workers.
-- Proved, except for panics. `bazel build //:ratio` proves the task lifecycle (no lost wakeups, Done is final, one poller per queue entry), the op lifecycle (only the kernel's completion releases an op's memory; a dropped op waits for it), the steal arithmetic (in range, never self, no overflow), and slab keys. Every module is now proved, `runtime` and `task` included, over the C driver's contracts, which `driver_test.c` checks: memory safety, no undefined behaviour, and every stated clause. Task and op transitions are proved never to panic: whoever acts on a task or an op holds a ghost turn that shows its state. The runtime around them refuses an op off a worker or on a busy worker instead of panicking, and its slab is proved never to panic; the rest of it isn't proved yet (stage 4 of [the plan](docs/VERIFICATION.md)).
+- Proved, except for panics. `bazel build //:ratio` proves the task lifecycle (no lost wakeups, Done is final, one poller per queue entry), the op lifecycle (only the kernel's completion releases an op's memory; a dropped op waits for it), the steal arithmetic (in range, never self, no overflow), and slab keys. Every module is now proved, `runtime` and `task` included, over the C driver's contracts, which `driver_test.c` checks: memory safety, no undefined behaviour, and every stated clause. Task and op transitions are proved never to panic: whoever acts on a task or an op holds a ghost turn that shows its state. The runtime around them refuses an op off a worker or on a busy worker instead of panicking, and its slab and the driver's `push` and `wait` (on axioms that C can't panic) are proved never to panic; the rest of it isn't proved yet (stage 4 of [the plan](docs/VERIFICATION.md)).
 - io_uring only. kqueue and IOCP would implement `sys/driver.h`, and are deferred.
 - When `run` returns, ops still in flight leak their memory rather than free it under the kernel. The ring's close cancels them.
 
 The verification plan is in [docs/VERIFICATION.md](docs/VERIFICATION.md), and Rattle problems met along the way are in [ISSUES.md](ISSUES.md).
+
+## License
+
+Apache-2.0, copyright 2026 xuckless. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
