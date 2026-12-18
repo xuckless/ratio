@@ -1,0 +1,105 @@
+//! A task's lifecycle as pure functions, proved. `task` keeps the state in an `AtomicU8`
+//! and moves it only through `next`, so these contracts hold for every task.
+
+/// Where a task is.
+#[derive(Clone, Copy, Drop)]
+pub enum State {
+    /// Waiting on a waker.
+    Idle,
+    /// In a run queue.
+    Scheduled,
+    /// Being polled.
+    Running,
+    /// Woken while being polled, so it runs again after this poll.
+    Notified,
+    /// Finished: wakes do nothing.
+    Done,
+}
+
+/// What happens to a task.
+#[derive(Clone, Copy, Drop)]
+pub enum Event {
+    /// A waker fired.
+    Wake,
+    /// A worker took it from a queue and is about to poll it.
+    Start,
+    /// A poll returned Pending.
+    Pending,
+    /// A poll returned Ready.
+    Ready,
+}
+
+/// state × event → next state, or None where the event can't happen (a runtime bug).
+/// Every lifecycle change is an arm here: add a state or an arm, never a branch in `task`.
+#[total]
+pub fn next(state: State, event: Event) -> Option<State>
+    // No wake is lost: a live task woken anywhere ends up polled again.
+    ensures wake_is_kept {
+        event ≡ types.Wake → state ≢ types.Done →
+            result ≡ Some types.Scheduled ⊎ result ≡ Some types.Notified
+    }
+    // Done is final: every event leaves it Done or can't happen.
+    ensures done_is_final { state ≡ types.Done → result ≡ Some types.Done ⊎ result ≡ None }
+    // Only a queued task is polled, so one worker polls it at a time.
+    ensures start_needs_queue { event ≡ types.Start → result ≢ None → state ≡ types.Scheduled }
+    // A poll that returns Pending after a wake goes back into a queue.
+    ensures notified_reruns {
+        state ≡ types.Notified → event ≡ types.Pending → result ≡ Some types.Scheduled
+    }
+{
+    match (state, event) {
+        (State::Idle, Event::Wake) => Some(State::Scheduled),
+        (State::Scheduled, Event::Wake) => Some(State::Scheduled),
+        (State::Scheduled, Event::Start) => Some(State::Running),
+        (State::Running, Event::Wake) => Some(State::Notified),
+        (State::Running, Event::Pending) => Some(State::Idle),
+        (State::Running, Event::Ready) => Some(State::Done),
+        (State::Notified, Event::Wake) => Some(State::Notified),
+        (State::Notified, Event::Pending) => Some(State::Scheduled),
+        (State::Notified, Event::Ready) => Some(State::Done),
+        (State::Done, Event::Wake) => Some(State::Done),
+        _ => None,
+    }
+}
+
+/// Whether moving `from` to `to` must put the task in a queue: only entering Scheduled does,
+/// so a task is in at most one queue.
+#[total]
+pub fn queues(from: State, to: State) -> bool
+    ensures { result ≡ true ↔ (to ≡ types.Scheduled × from ≢ types.Scheduled) }
+{
+    match (from, to) {
+        (State::Scheduled, _) => false,
+        (_, State::Scheduled) => true,
+        _ => false,
+    }
+}
+
+/// The byte `task` stores for a state.
+#[total]
+pub fn encode(state: State) -> u8
+    ensures { specs.decode_spec result ≡ Some state }
+{
+    match state {
+        State::Idle => 0,
+        State::Scheduled => 1,
+        State::Running => 2,
+        State::Notified => 3,
+        State::Done => 4,
+    }
+}
+
+/// The state a stored byte names. Only `encode` writes the byte, so None never happens.
+#[total]
+pub fn decode(byte: u8) -> Option<State>
+    ensures { result ≡ specs.decode_spec byte }
+{
+    match byte {
+        0 => Some(State::Idle),
+        1 => Some(State::Scheduled),
+        2 => Some(State::Running),
+        3 => Some(State::Notified),
+        4 => Some(State::Done),
+        _ => None,
+    }
+}

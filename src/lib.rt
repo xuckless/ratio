@@ -6,6 +6,7 @@
 
 #![targets("x86_64-linux")]
 
+mod lifecycle;
 mod op;
 mod runtime;
 mod sys;

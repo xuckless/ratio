@@ -1,0 +1,12 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use None, Option, Some, ℕ
+from Rattle.ratio.types use lifecycle-State, Idle, Scheduled, Running, Notified, Done
+
+-- The state each stored byte names. `encode` and `decode` both agree with it.
+abbrev pub decode_spec : ℕ → Option lifecycle-State
+decode_spec zero = Some Idle
+decode_spec (suc zero) = Some Scheduled
+decode_spec (suc (suc zero)) = Some Running
+decode_spec (suc (suc (suc zero))) = Some Notified
+decode_spec (suc (suc (suc (suc zero)))) = Some Done
+decode_spec (suc (suc (suc (suc (suc _))))) = None

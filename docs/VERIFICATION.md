@@ -12,7 +12,7 @@ ratio builds unproved today. Here is the order for proving it, cheapest first. `
 
 ## Stages
 
-1. **Pure transitions (days, mostly the default tactic).**
+1. **Pure transitions (days, mostly the default tactic).** *Task half done:* `src/lifecycle.rt` is proved, all by the default tactic, and `task` moves its `AtomicU8` only through it. Proved for every state and event: a wake on a live task always leaves it Scheduled or Notified (no lost wakeup), Done is final, only a Scheduled task can start, a Notified task that returns Pending is queued again, `queues` is true exactly on entering Scheduled, and `encode` and `decode` agree. A mutation of each arm the clauses cover is refused by `bazel build`. The op lifecycle and the steal arithmetic are next.
    - Turn task and op states into enums with a total `next(state, event) -> Option<state>`, which is still one arm per table row, plus `decode(u8)`.
    - Prove that DONE and Finished absorb every event, that START comes only from SCHEDULED, and that only an edge into SCHEDULED queues.
    - Add a ghost `0 < workers` so the steal arithmetic proves.

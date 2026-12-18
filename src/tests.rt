@@ -147,3 +147,38 @@ fn tcp_bytes_make_a_round_trip() {
         assert_eq!(reply, b"ping".to_vec(), "workers {}", workers);
     }
 }
+
+#[test]
+fn every_task_transition_matches_its_row() {
+    use crate::lifecycle::{Event, State, encode, next, queues};
+    use Event::{Pending, Ready, Start, Wake};
+    use State::{Done, Idle, Notified, Running, Scheduled};
+    // (from, event, to, queues): None is an event that can't happen there.
+    let rows: [(State, Event, Option<State>, bool); 20] = [
+        (Idle, Wake, Some(Scheduled), true),
+        (Idle, Start, None, false),
+        (Idle, Pending, None, false),
+        (Idle, Ready, None, false),
+        (Scheduled, Wake, Some(Scheduled), false),
+        (Scheduled, Start, Some(Running), false),
+        (Scheduled, Pending, None, false),
+        (Scheduled, Ready, None, false),
+        (Running, Wake, Some(Notified), false),
+        (Running, Start, None, false),
+        (Running, Pending, Some(Idle), false),
+        (Running, Ready, Some(Done), false),
+        (Notified, Wake, Some(Notified), false),
+        (Notified, Start, None, false),
+        (Notified, Pending, Some(Scheduled), true),
+        (Notified, Ready, Some(Done), false),
+        (Done, Wake, Some(Done), false),
+        (Done, Start, None, false),
+        (Done, Pending, None, false),
+        (Done, Ready, None, false),
+    ];
+    for (i, (from, event, to, queued)) in rows.into_iter().enumerate() {
+        let got = next(from, event);
+        assert_eq!(got.map(encode), to.map(encode), "row {}", i);
+        assert_eq!(got.map(|got| queues(from, got)).unwrap_or(false), queued, "row {} queues", i);
+    }
+}
