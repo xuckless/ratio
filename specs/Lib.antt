@@ -1,21 +1,30 @@
 from RattleGenerated.Prelude use Bool, false, None, Option, Some, true, ℕ
 from Rattle.ratio.types use lifecycle-State, Idle, Scheduled, Running, Notified, Done
+from Rattle.ratio.types use lifecycle-Event, Wake, Start, Pending, Ready
+pub from Rattle.core.specs.Threads.Algebra.Halves use count
 from Rattle.ratio.types use lifecycle-OpPhase, Unsubmitted, InFlight, Completed, Abandoned, Finished
-from Prim.Native.Nat use suc, zero, ◌<◌
-from Rattle.core.specs.Threads.Atomic use definition_under
-from Rattle.core.specs.Threads.AtomicWord use AtomicInvariant, Kind, unsigned
-from RattleLanguage.Syntax use u8
-from RattleLanguage.Types use Concrete, Declarations
-from RattleOwnership.Formula use Definition, Formula
-from RattleOwnership.Formula.Binders use ftruth
--- The state each stored byte names. `encode` and `decode` both agree with it.
-abbrev pub decode_spec : ℕ → Option lifecycle-State
-decode_spec zero = Some Idle
-decode_spec (suc zero) = Some Scheduled
-decode_spec (suc (suc zero)) = Some Running
-decode_spec (suc (suc (suc zero))) = Some Notified
-decode_spec (suc (suc (suc (suc zero)))) = Some Done
-decode_spec (suc (suc (suc (suc (suc _))))) = None
+from Prim.Native.Nat use suc, zero
+-- A task's transitions, as `lifecycle::next` makes them.
+abbrev pub task_next : lifecycle-State → lifecycle-Event → Option lifecycle-State
+task_next Idle Wake = Some Scheduled
+task_next Scheduled Wake = Some Scheduled
+task_next Scheduled Start = Some Running
+task_next Running Wake = Some Notified
+task_next Running Pending = Some Idle
+task_next Running Ready = Some Done
+task_next Notified Wake = Some Notified
+task_next Notified Pending = Some Scheduled
+task_next Notified Ready = Some Done
+task_next Done Wake = Some Done
+task_next _ _ = None
+
+-- Who may act on a task in this state: nobody (0), a run queue (1), or its poller (2).
+abbrev pub holder : lifecycle-State → ℕ
+holder Idle = 0
+holder Scheduled = 1
+holder Running = 2
+holder Notified = 2
+holder Done = 0
 
 -- Whether the kernel holds a reference to an op in this phase.
 abbrev pub kernel_holds : lifecycle-OpPhase → Bool
@@ -29,19 +38,3 @@ kernel_holds Finished = false
 abbrev pub holds : Option lifecycle-OpPhase → Bool
 holds None = false
 holds (Some phase) = kernel_holds phase
-
--- ---- A task's state byte
-
--- Every value the byte ever holds is below 5, so it always decodes.
-
-instance abbrev pub byte_kind : Kind
-byte_kind = unsigned u8
-
-abbrev pub is_state {𝓁} : ℕ → Formula {𝓁}
-is_state n = ftruth (n < 5)
-
-abbrev pub always_a_state {𝓁} : AtomicInvariant {𝓁}
-always_a_state = record { each = is_state; latest = None }
-
-abbrev pub state_definition {𝓁} : ⦃D : Declarations⦄ (self : Concrete) → Definition {𝓁}
-state_definition self = definition_under self λ _. always_a_state

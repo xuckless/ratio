@@ -1,9 +1,9 @@
-//! Task and op lifecycles as pure functions, proved. `task` keeps a task's state in an
-//! `AtomicU8` and moves it only through `next`; `op` moves an op's state only through
+//! Task and op lifecycles as pure functions, proved. `task` keeps a task's state under a
+//! lock and moves it only through `next`; `op` moves an op's state only through
 //! `op_next`. So these contracts hold for every task and every op.
 
 /// Where a task is.
-#[derive(Clone, Copy, Drop)]
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum State {
     /// Waiting on a waker.
     Idle,
@@ -34,6 +34,7 @@ pub enum Event {
 /// Every lifecycle change is an arm here: add a state or an arm, never a branch in `task`.
 #[total]
 pub fn next(state: State, event: Event) -> Option<State>
+    ensures table { result ≡ specs.task_next state event }
     // No wake is lost: a live task woken anywhere ends up polled again.
     ensures wake_is_kept {
         event ≡ types.Wake → state ≢ types.Done →
@@ -73,36 +74,6 @@ pub fn queues(from: State, to: State) -> bool
         (State::Scheduled, _) => false,
         (_, State::Scheduled) => true,
         _ => false,
-    }
-}
-
-/// The byte `task` stores for a state.
-#[total]
-pub fn encode(state: State) -> u8
-    ensures { specs.decode_spec result ≡ Some state }
-    ensures below_five { result < 5 }
-{
-    match state {
-        State::Idle => 0,
-        State::Scheduled => 1,
-        State::Running => 2,
-        State::Notified => 3,
-        State::Done => 4,
-    }
-}
-
-/// The state a stored byte names. Every byte `task` stores is below 5 (`task::StateByte`).
-#[total]
-pub fn decode(byte: u8) -> State
-    requires { byte < 5 }
-    ensures { Some result ≡ specs.decode_spec byte }
-{
-    match byte {
-        0 => State::Idle,
-        1 => State::Scheduled,
-        2 => State::Running,
-        3 => State::Notified,
-        _ => State::Done,
     }
 }
 

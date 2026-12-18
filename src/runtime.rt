@@ -13,7 +13,7 @@ use crate::op;
 use crate::slab::Slab;
 use crate::steal;
 use crate::sys::{self, Driver, Notifier};
-use crate::task::{self, JoinHandle, TaskRef};
+use crate::task::{self, JoinHandle, Queued};
 
 const RING_ENTRIES: u32 = 256;
 const REAP_BATCH: usize = 64;
@@ -28,7 +28,7 @@ const STOPPING: u8 = 1; // the root future finished: workers leave their loops
 /// What other threads may touch of one worker.
 #[derive(Drop)]
 struct Remote {
-    queue: Mutex<VecDeque<TaskRef>>,
+    queue: Mutex<VecDeque<Queued>>,
     /// Ops that must go on this worker's ring but were made elsewhere (cancels).
     submissions: Mutex<Vec<sys::Op>>,
     notifier: OnceLock<Notifier>,
@@ -37,7 +37,7 @@ struct Remote {
 #[derive(Drop)]
 pub struct Shared {
     phase: AtomicU8,
-    injector: Mutex<VecDeque<TaskRef>>,
+    injector: Mutex<VecDeque<Queued>>,
     workers: Vec<Arc<Remote>>,
     /// Workers waiting in their ring. Notifies happen under this lock, and so does closing.
     parked: Mutex<Vec<usize>>,
@@ -78,7 +78,7 @@ fn current() -> &'static Local {
 
 impl Shared {
     /// Queues a task: on this thread's worker if it is one of ours, or else on the injector.
-    pub fn schedule(&self, task: TaskRef) {
+    pub fn schedule(&self, task: Queued) {
         let own = match try_current() {
             Some(local) if core::ptr::eq(&*local.shared, self) => Some(&local.own),
             _ => None,
@@ -122,7 +122,7 @@ impl Local {
         }
     }
 
-    fn next_task(&self, fair: bool) -> Option<TaskRef> {
+    fn next_task(&self, fair: bool) -> Option<Queued> {
         let own = || self.own.queue.lock().pop_front();
         let injected = || self.shared.injector.lock().pop_front();
         if fair {
@@ -133,7 +133,7 @@ impl Local {
     }
 
     /// Takes the back half of the first non-empty queue after ours, and runs from it.
-    fn steal(&self) -> Option<TaskRef> {
+    fn steal(&self) -> Option<Queued> {
         let count = self.shared.workers.len();
         if self.index >= count {
             return None;
@@ -225,7 +225,7 @@ where
         }
         output
     });
-    shared.injector.lock().push_back(TaskRef::new(shared.clone(), root));
+    shared.injector.lock().push_back(Queued::new(shared.clone(), root));
 
     let threads: Vec<_> = (1..workers)
         .map(|index| {
@@ -239,10 +239,10 @@ where
     }
 
     // Tasks in queues hold the shared state, so clear them to break the cycle.
-    let leftover: Vec<TaskRef> = shared.injector.lock().drain(..).collect();
+    let leftover: Vec<Queued> = shared.injector.lock().drain(..).collect();
     drop(leftover);
     for worker in &shared.workers {
-        let leftover: Vec<TaskRef> = worker.queue.lock().drain(..).collect();
+        let leftover: Vec<Queued> = worker.queue.lock().drain(..).collect();
         drop(leftover);
     }
 
@@ -260,7 +260,7 @@ where
 {
     let (future, handle) = task::joined(future);
     let shared = current().shared.clone();
-    shared.schedule(TaskRef::new(shared.clone(), future));
+    shared.schedule(Queued::new(shared.clone(), future));
     handle
 }
 
