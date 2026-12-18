@@ -1,11 +1,12 @@
 //! Workers: each has a ring and a run queue that others steal from. Idle workers park in
 //! their ring's wait, and anything that queues work wakes one through its eventfd.
 
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use core::future::Future;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
@@ -55,16 +56,15 @@ struct Local {
 }
 
 std::thread_local! {
-    static CURRENT: Cell<*const Local> = const { Cell::new(core::ptr::null()) };
+    static CURRENT: RefCell<Option<Rc<Local>>> = const { RefCell::new(None) };
 }
 
-fn try_current() -> Option<&'static Local> {
-    let local = CURRENT.with(|current| current.get());
-    // Valid while non-null: `work` clears it before `Local` goes away.
-    if local.is_null() { None } else { Some(unsafe { &*local }) }
+/// This thread's worker, if it is one: `work` sets it for the worker's whole life.
+fn try_current() -> Option<Rc<Local>> {
+    CURRENT.with(|current| current.borrow().clone())
 }
 
-fn current() -> &'static Local {
+fn current() -> Rc<Local> {
     try_current().expect("ratio: not on a runtime worker")
 }
 
@@ -162,8 +162,8 @@ impl Local {
 fn work(index: usize, shared: Arc<Shared>) -> Driver {
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
     shared.workers[index].notifier.set(driver.notifier()).ok();
-    let local = Local { index, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) };
-    CURRENT.with(|current| current.set(&local));
+    let local = Rc::new(Local { index, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) });
+    CURRENT.with(|current| *current.borrow_mut() = Some(local.clone()));
     let mut ticks: u32 = 0;
     while local.shared.phase.load(Ordering::Acquire) == RUNNING {
         ticks = ticks.wrapping_add(1);
@@ -176,8 +176,9 @@ fn work(index: usize, shared: Arc<Shared>) -> Driver {
             None => local.park(),
         }
     }
-    CURRENT.with(|current| current.set(core::ptr::null()));
-    let Local { index: _, shared: _, driver, ops } = local;
+    CURRENT.with(|current| *current.borrow_mut() = None);
+    let Local { index: _, shared: _, driver, ops } =
+        Rc::try_unwrap(local).ok().expect("ratio: a worker's state outlived its thread");
     // Ops still in flight leak: closing a ring doesn't wait for the kernel to let go of them.
     core::mem::forget(ops);
     driver.into_inner()
@@ -249,7 +250,7 @@ where
     T: Send + Drop + 'static,
 {
     let (future, handle) = task::joined(future);
-    let shared = &current().shared;
+    let shared = current().shared.clone();
     shared.schedule(TaskRef::new(shared.clone(), future));
     handle
 }
