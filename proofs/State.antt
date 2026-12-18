@@ -1,0 +1,427 @@
+-- A task's state byte: every value it holds is below 5. Adapted from Rattle's
+-- tests/programs/by_hand/atomic (Evens), whose invariant is of the same kind.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod State {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.alloc.specs.Lemmas.ScalarDrops {𝓁} use atomic_to_drop, drops_atomic
+use Rattle.ratio.contracts {𝓁} as contracts
+use Rattle.ratio.crate.goals {𝓁} as goals
+use Rattle.ratio.crate.src
+from Rattle.ratio.specs use always_a_state, byte_kind, is_state, state_definition
+use Rattle.ratio.types {𝓁} as types
+use Rattle.core.contracts {𝓁} as core
+from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use
+    asking_only, calls_down, nth_number, nth_pointer, passing_in, rewriting_latest, scalar_owned, scalars,
+    the_callee, with_plain
+from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered, passed_on
+from Rattle.core.specs.Lemmas.Steps.Invoking use invoking
+from Rattle.core.specs.Lemmas.Steps.Unlimited {𝓁} use implementing_plain
+from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use
+    known_start, known_struct, owned_in, starred_fact, the_row, without_parameters, without_starred
+from Rattle.core.specs.Lemmas.Threads.AtomicSharing {𝓁} use keeping_each, look_under, wrapping
+from Rattle.core.specs.Lemmas.Threads.AtomicTypes {𝓁} use a_u8 as atomic_u8
+use Rattle.core.specs.Lemmas.Written
+from Rattle.core.specs.Lemmas.Written use asked_possible, fact_among
+from Rattle.core.specs.Threads.Atomic use
+    Access, Comparison, any_operation, before, comparison_row, exchanges, if_written, loads, matches,
+    new_content, one_step_row
+from Rattle.core.specs.Threads.AtomicWord use is_unsigned
+from RattleAssertions.Assertion {𝓁} use emp, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleDescriptions.Linking.HostFacts {𝓁} use SupportsAtomicPointers
+from RattleDescriptions.Rows {𝓁} use calls_rows
+from RattleDescriptions.Use {𝓁} use lower_rank, of_the_host
+from RattleMachine.History use View
+from RattleOwnership.Formula {𝓁} use ftrue
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use Model, left_of, number_of, right_of
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use Assertion
+from RattleAssertions.Quantifiers use given
+from RattleDescriptions.Use {𝓁} use Basics
+from RattleIntegers.Integer use negsuc, pos, positive_part, ℤ
+from RattleLanguage.Value use fits
+from RattleOwnership.Meaning {𝓁} use own
+from RattleOwnership.References use scalar_model
+from RattleOwnership.Values use HasType, number_of as size_in
+from RattleSep.Statements.Control {𝓁} use Activation, Position, executing
+from RattleSep.Statements.Scalars use in_range_if, typed_int
+from RattleContracts.AtomicSteps {𝓁} use u32_fits
+from RattleSep.Statements.Switches {𝓁} use IsAKey, taking_each_arm
+from RattleLanguage.Value use aggregate, to_values
+from RattleSep.Statements.Steps {𝓁} use rewriting, typing
+from RattleSep.Statements.Symbolic use Assigned, local_value
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Proof, hypothesis, remove
+from RattleSpecs.Proofs.SepQuantifiers use for_each_beside
+from RattleTypes.Builtin.Owned {𝓁} use scalar_out
+from std.Option use Option
+from std.Path use subst, ◌∙◌
+from RattleOwnership.Proofs.Lifetime use ⊑_trans
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleSep.Derived {𝓁} use acquire
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, update
+from RattleTypes.Builtin.Shared {𝓁} use ref_out
+from RattleTypes.Lifetime use meet_left
+from Rattle.core.specs.Lemmas.Threads.Cells {𝓁} use struct_fields
+from Rattle.core.specs.Lemmas.Threads.Threadless {𝓁} use in_shared_under
+from Rattle.core.specs.Lemmas.Written use with_clause
+from Rattle.core.specs.Threads.AtomicWord use IsJustA, WrapsAnAtomic, as_number, only_field
+use Rattle.core.types {𝓁} as core_types
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleAssertions.Shares use whole
+from RattleContracts.Steps {𝓁, 𝓁} use leaving
+from RattleContracts.Witness {𝓁} use unpinned
+from RattleLanguage.Syntax use Ty, u8, u32
+from RattleLanguage.Types use Concrete, to_args, witness_of
+from RattleLanguage.Value use Value, ptr
+from RattleOwnership.Builtin {𝓁} use Scalar
+from RattleOwnership.Model use nil
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Proofs.Lifetime use ⊑_static
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Source {𝓁} use unsigned_source
+from RattleOwnership.Values use field_pointer, hides_niche, int_type
+from RattleSep.Places.Fields {𝓁} use points_fields, rooms_room
+from RattleSep.Places.Laws {𝓁} use points_place, points_typed
+from RattleSep.Statements.Effects {𝓁} use addressing, known_variant
+from RattleSep.Statements.Steps {𝓁} use assigning, comparing, computing, returning
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, drop_emp, first, itself, mono, same, second, ◌⨾◌
+from RattleSep.Statements.Copies {𝓁} use past_copies
+from std.Bool use Bool, cond, false, true
+from std.Option use some
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSep.Obtaining use learn
+from RattleSpecs.Proofs.SepQuantifiers use choosing, give
+from RattleSpecs.Proofs.SepScript {𝓁} use have, ◌>>=◌, ◌>>◌
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleStatements.Proofs.Calls {𝓁} use known_by
+from RattleStatements.Use {𝓁} use calls_function
+from RattleTypes.Lifetime use ⊑_meet
+from RattleTypes.Rules.Threadless {𝓁} use by_shape, in_some
+from RattleTyping.Givens {𝓁} use use_among
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌≡◌
+
+abbrev byte_type : Concrete
+byte_type = int_type u8
+
+abbrev atomic_type : Concrete
+atomic_type = concrete_of (core_types.sync-atomic-plain-Atomic-name (Scalar (Ty.int u8)))
+
+abbrev state_type : Concrete
+state_type = concrete_of types.task-StateByte-name
+
+abbrev a_u8 : ℕ → Value
+a_u8 n = Value.int u8 (pos n)
+
+-- A u8 that fits is not negative.
+-- A compare_exchange's result is Ok (0) or Err (1), so no other arm runs.
+either_variant : (b : Bool) → ¬ (pos (cond b 0 1) ≡ pos 0) → ¬ (pos (cond b 0 1) ≡ pos 1) → ⊥
+either_variant true not_ok _ = not_ok refl
+either_variant false _ not_err = not_err refl
+
+-- In an arm, the variant is that arm's key.
+ok_variant : (b : Bool) → IsAKey u32 (pos (cond b 0 1)) [ 0 ] → cond {A = ℕ} b 0 1 ≡ 0
+ok_variant true _ = refl
+ok_variant false (inl e) = absurd (grind only e)
+ok_variant false (inr never) = absurd never
+
+err_variant : (b : Bool) → IsAKey u32 (pos (cond b 0 1)) [ 1 ] → cond {A = ℕ} b 0 1 ≡ 1
+err_variant false _ = refl
+err_variant true (inl e) = absurd (grind only e)
+err_variant true (inr never) = absurd never
+
+nonnegative : (i : ℤ) → fits u8 i ≡ true → i ≡ pos (positive_part i)
+nonnegative (pos _) _ = refl
+nonnegative (negsuc _) fails = absurd (grind only fails)
+
+one_is_a_state : (n : ℕ) → n ≡ 1 → n < 5
+one_is_a_state n is_one = omega
+
+pub task-StateByte-threads-by_hand : goals.task-StateByte-threads
+task-StateByte-threads-by_hand D _ _ =
+    let instance declarations = D in
+    (hlevel by_shape,
+      λ κ _ p. in_some _ _ λ _. in_shared_under always_a_state κ p (hlevel by_shape) (hlevel by_shape),
+      hlevel by_shape)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- A u8 argument's value, as the number its model holds (`naming_size`, for u8).
+  byte_by_model : {v : Value} → HasType byte_type v → v ≡ a_u8 (number_of (scalar_model v))
+  byte_by_model {v} typed =
+      let is_byte : v ≡ a_u8 (size_in v) =
+        (typed_int typed).0 ∙ ap (Value.int u8) (nonnegative _ (typed_int typed).1) in
+      let agrees : size_in v ≡ number_of (scalar_model v) =
+        ap (λ u. number_of (scalar_model u)) (sym is_byte) in
+      is_byte ∙ ap a_u8 agrees
+
+  mod _ {X : Activation} {Γ : Hypotheses} {A : Assigned} {position : Position} where
+    naming_byte :
+        {v : Value} {Rest : Assertion} (m : Model) (G : Basics) (x : ℕ) (name : String)
+        → ◌≡◌ {A = Option (Concrete × Value) × Assertion}
+            (local_value A x, hypothesis name Γ)
+            (some (byte_type, v), own (Scalar (Ty.int u8)) m v ∗ Rest)
+        → (scalar_model v ≡ m
+            → Proof
+                (executing X)
+                ((name, Rest) ∷ remove name Γ)
+                ((x, (byte_type, a_u8 (number_of m))) ∷ A, position))
+        → Proof (executing X) Γ (A, position)
+    naming_byte {v} {Rest} m G x name e go_on = do
+      is_model ← obtain name (
+          along (λ (z : Option (Concrete × Value) × Assertion). z.1) e
+          ⨾ mono (scalar_out ⦃B = G.runtime.builtins⦄ (Ty.int u8) m v) itself
+          ⨾ (for_each_beside _ _ λ h. drop_emp ⨾ give h)
+          ⨾ same (given (scalar_model v ≡ m) Rest))
+      typed ← typing x λ i. (e i).0
+      rewriting x (λ i. (e i).0) (byte_by_model typed ∙ ap (λ n. a_u8 (number_of n)) is_model)
+      go_on is_model
+
+  pub task-impl-StateByte-scheduled-by_hand : goals.task-impl-StateByte-scheduled
+  task-impl-StateByte-scheduled-by_hand G B x uses _ _ =
+      let all = goals.task-impl-StateByte-scheduled-uses in
+      let K = known_by G B.callees all uses in
+      let has = use_among G B.callees all uses in
+      let new = core.sync-atomic-plain-impl-Atomic-u8-new-contract in
+      implementing_plain src.task-impl-StateByte-scheduled [] contracts.task-impl-StateByte-scheduled-contract
+        none B x K refl refl
+        λ no_limit g τ t _ suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          v ←
+              invoking τ t (the_callee G B new (record {}) (has (calls_function new) refl) (tt, tt))
+                (scalars [ a_u8 1 ]) [] "word" refl ⊑_static (passed_on B t _ suits)
+                (calls_down B 1)
+                (scalar_owned G (Ty.int u8) (a_u8 1)
+                  ⨾ alone
+                  ⨾ without_starred (asking_only B.wanted tt))
+          made ← obtain "word" (
+              starred_fact _ _ _
+                λ u. IsJustA byte_type atomic_type × (only_field (only_field u) ≡ a_u8 1))
+          let variants = known_struct {types = [ atomic_type ]} K state_type refl
+          let layout : WrapsAnAtomic state_type = (atomic_type,
+              record {
+                hides = hides_niche state_type;
+                variants = variants;
+                at_start = known_start K variants refl refl;
+              },
+              made.0)
+          let means =
+              without_parameters types.task-StateByte-head state_definition
+                (has contracts.task-StateByte-ownership refl)
+          assigning refl
+          returning refl
+          leaving [] refl (
+              choosing _ nil (
+                add_emp
+                ⨾ mono itself (give (one_is_a_state _ (ap as_number made.1)))
+                ⨾ give layout
+                ⨾ owned_in means state_type nil (wrapping state_type v)
+                ⨾ with_plain λ _. tt))
+
+  pub task-StateByte-impl-Drop-drop-by_hand : goals.task-StateByte-impl-Drop-drop
+  task-StateByte-impl-Drop-drop-by_hand G B x uses _ _ =
+      let all = goals.task-StateByte-impl-Drop-drop-uses in
+      let has = use_among G B.callees all uses in
+      let K = known_by G B.callees all uses in
+      implementing_plain src.task-StateByte-impl-Drop-drop [] contracts.task-StateByte-impl-Drop-drop-contract
+        none B x K refl refl
+        λ no_limit g τ t _ suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let p = nth_pointer g.0.values 0
+          let only = known_variant {types = [ atomic_type ]} K state_type 0 refl
+          v ←
+              obtain "pre" (
+                first _ ⨾ first _ ⨾ unpinned _ _ _ p (has contracts.task-StateByte-ownership refl) λ _. refl)
+          typed ← learn [ "pre" ] (first _ ⨾ points_typed _ _ _ v)
+          is_place ← learn [ "pre" ] (first _ ⨾ points_place _ _ _ v)
+          let field = struct_fields (known_struct {types = [ atomic_type ]} K state_type refl) typed
+          have [ "pre" ] [ "word", "padding" ] (
+              first _
+              ⨾ along (points state_type whole p) (sym field.1)
+              ⨾ points_fields whole p only (field.0.0, tt))
+          addressing refl is_place
+          let w = witness_of _ (to_args [ byte_type ])
+          let q = field_pointer state_type 0 0 p
+          _ ←
+              invoking τ t
+                (drops_atomic G B (unsigned_source u8) w all uses (record { lower = (refl, refl) })
+                  (refl, refl))
+                (passing_in [] [ nil ] [ ptr q ]) [ "word" ] "word" refl (⊑_meet ⊑_static ⊑_static)
+                (passed_on B t _ suits) (calls_down B 2)
+                (atomic_to_drop G B (unsigned_source u8) w q field.0.0
+                  (has core.sync-atomic-plain-Atomic-ownership refl) refl)
+          _ ← obtain "word" itself
+          have [ "word", "padding" ] [ "room" ]
+              (mono (first _ ⨾ first _) itself ⨾ rooms_room p only)
+          returning refl
+          leaving [ "room" ] refl (
+              choosing _ nil
+                (alone ⨾ mono itself (scalar_owned G _ Value.unit) ⨾ with_clause λ _. tt))
+
+  -- A load finds a value that was written, so it is a state; it writes nothing.
+  loaded : (old : ℕ) (W : View)
+      → mean (before loads is_state old W) ∗ emp
+        ⇛ mean (is_state old) at W ∗ mean ftrue ∗ mean (is_state old)
+  loaded old W = by do
+    begin [ "found", "_" ]
+    below ← learn [ "found" ] (acquire W)
+    have [ "found" ] [ "found", "_" ] itself
+    finish [ "found" ] (alone ⨾ mono itself (add_emp ⨾ mono itself (give below)))
+
+  pub task-impl-StateByte-load-by_hand : goals.task-impl-StateByte-load
+  task-impl-StateByte-load-by_hand G B x uses _ _ =
+      let all = goals.task-impl-StateByte-load-uses in
+      let K = known_by G B.callees all uses in
+      let has = use_among G B.callees all uses in
+      let fact = fact_among G B.callees all uses in
+      let f = core.sync-atomic-plain-impl-Atomic-u8-load-contract in
+      let rows = core.sync-atomic-plain-impl-Atomic-u8-load-rows in
+      implementing_plain src.task-impl-StateByte-load [] contracts.task-impl-StateByte-load-contract
+        none B x K refl refl
+        λ no_limit g τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let κ = g.0.ghost.0 0
+          let is_within = ⊑_trans lasts (meet_left κ B.witnesses.during)
+          let p = nth_pointer g.0.values 0
+          let access : Access = record {
+            action = loads;
+            lifetime = κ;
+            address = p;
+            order = 2;
+            is_order = omega;
+          }
+          have [ "pre" ] [ "word" ]
+              (first _ ⨾ first _ ⨾ ref_out ⦃B = G.runtime.builtins⦄ κ types.task-StateByte-name _ _)
+          update [ "word", "alive" ] [ "word", "alive" ] (
+              look_under (is_unsigned u8 refl)
+                (atomic_u8 (fact (of_the_host 1 SupportsAtomicPointers) refl)).aligned state_type
+                (λ _. always_a_state) τ (left_of g.0.models) p
+                (without_parameters types.task-StateByte-head state_definition
+                  (has contracts.task-StateByte-ownership refl))
+                (λ _. itself) is_within)
+          is_place ← obtain "word" itself
+          addressing refl is_place
+          rewriting_latest refl (
+              ap ptr (
+                known_start K (known_struct {types = [ atomic_type ]} K state_type refl) refl refl
+                  is_place.has_layout p))
+          assigning refl
+          keeping_each "law" is_state loads ftrue is_state loaded
+          have [] [ "nothing" ] itself
+          _ ←
+              invoking τ t
+                (the_row G B f rows (record {}) (has (calls_rows lower_rank f rows) refl) (tt, tt)
+                  (one_step_row (is_unsigned u8 refl) access _ _ ftrue is_state refl
+                    (any_operation is_state)))
+                tt [ "word", "law", "nothing" ] "found" refl is_within (passed_on B t _ suits)
+                (calls_down B 1) itself
+          found ← obtain "found" itself
+          below ← obtain "found" itself
+          rewriting_latest refl (sym found.1)
+          returning refl
+          leaving [] refl (Written.plain_result G (Ty.int u8) _ (a_u8 found.0) λ _. below)
+
+  -- An exchange writes `new` only if it matched, and `new` is a state.
+  written_state : (n : ℕ) → n < 5 → (b : Bool) → emp ⊢ mean (if_written (cond b (some n) none) is_state)
+  written_state n fits true = give fits
+  written_state n fits false = itself
+
+  exchanged : (e n : ℕ) → n < 5 → (old : ℕ) (W : View)
+      → mean (before (exchanges e n) is_state old W) ∗ emp
+        ⇛ mean (is_state old) at W ∗ mean (if_written (new_content (exchanges e n) old) is_state)
+          ∗ mean (is_state old)
+  exchanged e n fits old W = by do
+    begin [ "found", "_" ]
+    below ← learn [ "found" ] (acquire W)
+    have [ "found" ] [ "found", "_" ] itself
+    finish [ "found" ]
+        (alone ⨾ mono itself (add_emp ⨾ mono (written_state n fits (matches old e)) (give below)))
+
+  pub task-impl-StateByte-compare_exchange-by_hand : goals.task-impl-StateByte-compare_exchange
+  task-impl-StateByte-compare_exchange-by_hand G B x uses _ _ =
+      let all = goals.task-impl-StateByte-compare_exchange-uses in
+      let K = known_by G B.callees all uses in
+      let has = use_among G B.callees all uses in
+      let fact = fact_among G B.callees all uses in
+      let f = core.sync-atomic-updates-impl-Atomic-u8-2-compare_exchange-contract in
+      let rows = core.sync-atomic-updates-impl-Atomic-u8-2-compare_exchange-rows in
+      implementing_plain src.task-impl-StateByte-compare_exchange []
+        contracts.task-impl-StateByte-compare_exchange-contract none B x K refl refl
+        λ no_limit g τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let κ = g.0.ghost.0 0
+          let is_within = ⊑_trans lasts (meet_left κ B.witnesses.during)
+          let p = nth_pointer g.0.values 0
+          let current = number_of (left_of (right_of g.0.models))
+          let new = number_of (left_of (right_of (right_of g.0.models)))
+          let call : Comparison = record {
+            expected = current;
+            new = new;
+            lifetime = κ;
+            address = p;
+            success = 3;
+            failure = 2;
+            are_orders = (omega, omega);
+          }
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          facts ← learn [ "requires" ] (asked_possible _)
+          have [ "arguments" ] [ "self", "rest" ] itself
+          _ ← naming_byte (left_of (right_of g.0.models)) G 1 "rest" refl
+          _ ← naming_byte (left_of (right_of (right_of g.0.models))) G 2 "rest" refl
+          have [ "self" ] [ "word" ]
+              (ref_out ⦃B = G.runtime.builtins⦄ κ types.task-StateByte-name _ _)
+          update [ "word", "alive" ] [ "word", "alive" ] (
+              look_under (is_unsigned u8 refl)
+                (atomic_u8 (fact (of_the_host 1 SupportsAtomicPointers) refl)).aligned state_type
+                (λ _. always_a_state) τ (left_of g.0.models) p
+                (without_parameters types.task-StateByte-head state_definition
+                  (has contracts.task-StateByte-ownership refl))
+                (λ _. itself) is_within)
+          is_place ← obtain "word" itself
+          addressing refl is_place
+          rewriting_latest refl (
+              ap ptr (
+                known_start K (known_struct {types = [ atomic_type ]} K state_type refl) refl refl
+                  is_place.has_layout p))
+          assigning refl
+          assigning refl
+          keeping_each "law" is_state (exchanges current new) ftrue is_state
+            (exchanged current new (let fits = facts.1 in omega))
+          have [] [ "nothing" ] itself
+          _ ←
+              invoking τ t
+                (the_row G B f rows (record {}) (has (calls_rows lower_rank f rows) refl) (tt, tt)
+                  (comparison_row (is_unsigned u8 refl) call _ _ ftrue is_state refl
+                    (any_operation is_state)))
+                tt [ "word", "law", "nothing" ] "found" refl is_within (passed_on B t _ suits)
+                (calls_down B 1) itself
+          found ← obtain "found" itself
+          below ← obtain "found" itself
+          rewriting_latest refl (sym found.1)
+          let matched = matches found.0 current
+          let result_type =
+              concrete_of (core.result-Result-source S.declarations (unsigned_source u8) (unsigned_source u8)).name
+          let outcome = λ (k : ℕ). aggregate result_type k (to_values [ a_u8 found.0 ])
+          computing refl (in_range_if {t = u32} {n = pos (cond matched 0 1)} (u32_fits (cond matched 0 1) grind))
+          taking_each_arm refl (
+              λ is_ok. do
+                rewriting 4 refl (ap outcome (ok_variant matched is_ok))
+                assigning refl
+                assigning refl
+                returning refl
+                leaving [] refl (Written.plain_result G (Ty.int u8) _ (a_u8 found.0) λ _. below),
+              λ not_ok. (
+                λ is_err. do
+                  rewriting 4 refl (ap outcome (err_variant matched is_err))
+                  assigning refl
+                  assigning refl
+                  returning refl
+                  leaving [] refl (Written.plain_result G (Ty.int u8) _ (a_u8 found.0) λ _. below),
+                λ not_err. absurd (either_variant matched (not_ok.0 omega) (not_err.0 omega))))

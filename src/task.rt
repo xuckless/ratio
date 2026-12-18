@@ -1,6 +1,7 @@
 //! A spawned future, its lifecycle, and the handle that awaits its output.
 
 use core::future::Future;
+use core::marker::Owns;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -11,9 +12,48 @@ use crate::runtime::Shared;
 
 pub type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send + Drop>>;
 
+/// A task's state byte. Every value it ever holds is below 5 (`specs.state_definition`), so
+/// `lifecycle::decode` always finds a state in it. Its methods are proved by hand (proofs/State.antt).
+#[derive(Drop)]
+pub struct StateByte(AtomicU8);
+
+unsafe impl Owns for StateByte {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.state_definition Self-mir };
+}
+
+impl StateByte {
+    /// Holds 1, which is `encode(Scheduled)`.
+    #[total]
+    pub fn scheduled() -> StateByte {
+        StateByte(AtomicU8::new(1))
+    }
+
+    #[total]
+    pub fn load(&self) -> u8
+        ensures { result < 5 }
+    {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Writes `new` if the byte holds `current`, and gives what it held: `current` exactly
+    /// when it wrote.
+    #[total]
+    pub fn compare_exchange(&self, current: u8, new: u8) -> u8
+        requires { new < 5 }
+        ensures { result < 5 }
+    {
+        match self.0.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(found) => found,
+            Err(found) => found,
+        }
+    }
+}
+
 #[derive(Drop)]
 pub struct Task {
-    state: AtomicU8,
+    state: StateByte,
     future: Mutex<Option<BoxFuture>>,
     shared: Arc<Shared>,
 }
@@ -25,19 +65,20 @@ pub struct TaskRef(Arc<Task>);
 impl TaskRef {
     /// A task that starts out scheduled; the caller queues it.
     pub fn new(shared: Arc<Shared>, future: BoxFuture) -> TaskRef {
-        TaskRef(Arc::new(Task { state: AtomicU8::new(lifecycle::encode(State::Scheduled)), future: Mutex::new(Some(future)), shared }))
+        TaskRef(Arc::new(Task { state: StateByte::scheduled(), future: Mutex::new(Some(future)), shared }))
     }
 
     /// Applies `event` through `lifecycle::next` and returns whether the task must now be queued.
     fn step(&self, event: Event) -> bool {
-        let mut stored = self.0.state.load(Ordering::Acquire);
+        let mut from = lifecycle::decode(self.0.state.load());
         loop {
-            let from = lifecycle::decode(stored).expect("ratio: task state byte not written by encode");
             let to = lifecycle::next(from, event).expect("ratio: task event can't happen in this state");
-            match self.0.state.compare_exchange(stored, lifecycle::encode(to), Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return lifecycle::queues(from, to),
-                Err(now) => stored = now,
+            let stored = lifecycle::encode(from);
+            let found = self.0.state.compare_exchange(stored, lifecycle::encode(to));
+            if found == stored {
+                return lifecycle::queues(from, to);
             }
+            from = lifecycle::decode(found);
         }
     }
 

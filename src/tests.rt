@@ -177,7 +177,7 @@ fn a_write_the_driver_refuses_fails_at_once_and_gives_back_its_buffer() {
 
 #[test]
 fn every_task_transition_matches_its_row() {
-    use crate::lifecycle::{Event, State, encode, next, queues};
+    use crate::lifecycle::{Event, State, decode, encode, next, queues};
     use Event::{Pending, Ready, Start, Wake};
     use State::{Done, Idle, Notified, Running, Scheduled};
     // (from, event, to, queues): None is an event that can't happen there.
@@ -207,6 +207,8 @@ fn every_task_transition_matches_its_row() {
         let got = next(from, event);
         assert_eq!(got.map(encode), to.map(encode), "row {}", i);
         assert_eq!(got.map(|got| queues(from, got)).unwrap_or(false), queued, "row {} queues", i);
+        // The stored byte names the state it was made from.
+        assert_eq!(encode(decode(encode(from))), encode(from), "row {} decodes", i);
     }
 }
 

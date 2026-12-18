@@ -80,6 +80,7 @@ pub fn queues(from: State, to: State) -> bool
 #[total]
 pub fn encode(state: State) -> u8
     ensures { specs.decode_spec result ≡ Some state }
+    ensures below_five { result < 5 }
 {
     match state {
         State::Idle => 0,
@@ -90,18 +91,18 @@ pub fn encode(state: State) -> u8
     }
 }
 
-/// The state a stored byte names. Only `encode` writes the byte, so None never happens.
+/// The state a stored byte names. Every byte `task` stores is below 5 (`task::StateByte`).
 #[total]
-pub fn decode(byte: u8) -> Option<State>
-    ensures { result ≡ specs.decode_spec byte }
+pub fn decode(byte: u8) -> State
+    requires { byte < 5 }
+    ensures { Some result ≡ specs.decode_spec byte }
 {
     match byte {
-        0 => Some(State::Idle),
-        1 => Some(State::Scheduled),
-        2 => Some(State::Running),
-        3 => Some(State::Notified),
-        4 => Some(State::Done),
-        _ => None,
+        0 => State::Idle,
+        1 => State::Scheduled,
+        2 => State::Running,
+        3 => State::Notified,
+        _ => State::Done,
     }
 }
 

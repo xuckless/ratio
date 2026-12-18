@@ -1,8 +1,13 @@
-from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use Bool, false, None, Option, Some, true, ℕ
 from Rattle.ratio.types use lifecycle-State, Idle, Scheduled, Running, Notified, Done
 from Rattle.ratio.types use lifecycle-OpPhase, Unsubmitted, InFlight, Completed, Abandoned, Finished
-
+from Prim.Native.Nat use suc, zero, ◌<◌
+from Rattle.core.specs.Threads.Atomic use definition_under
+from Rattle.core.specs.Threads.AtomicWord use AtomicInvariant, Kind, unsigned
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Types use Concrete, Declarations
+from RattleOwnership.Formula use Definition, Formula
+from RattleOwnership.Formula.Binders use ftruth
 -- The state each stored byte names. `encode` and `decode` both agree with it.
 abbrev pub decode_spec : ℕ → Option lifecycle-State
 decode_spec zero = Some Idle
@@ -24,3 +29,19 @@ kernel_holds Finished = false
 abbrev pub holds : Option lifecycle-OpPhase → Bool
 holds None = false
 holds (Some phase) = kernel_holds phase
+
+-- ---- A task's state byte
+
+-- Every value the byte ever holds is below 5, so it always decodes.
+
+instance abbrev pub byte_kind : Kind
+byte_kind = unsigned u8
+
+abbrev pub is_state {𝓁} : ℕ → Formula {𝓁}
+is_state n = ftruth (n < 5)
+
+abbrev pub always_a_state {𝓁} : AtomicInvariant {𝓁}
+always_a_state = record { each = is_state; latest = None }
+
+abbrev pub state_definition {𝓁} : ⦃D : Declarations⦄ (self : Concrete) → Definition {𝓁}
+state_definition self = definition_under self λ _. always_a_state
