@@ -32,18 +32,22 @@ impl TcpListener {
     /// Listens on `ip:port`; port 0 picks a free one (see `port`).
     pub fn bind(ip: [u8; 4], port: u16) -> io::Result<TcpListener> {
         let fd = sys::check(sys::ratio_tcp_listen(u32::from_be_bytes(ip), port, 1024))?;
-        Ok(TcpListener { fd: Fd(fd as i32) })
+        Ok(TcpListener { fd: Fd(fd) })
     }
 
     pub fn port(&self) -> io::Result<u16> {
-        Ok(sys::check(sys::ratio_local_port(self.fd.0))? as u16)
+        let port = sys::check(sys::ratio_local_port(self.fd.0))?;
+        if port > u16::MAX as i32 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(port as u16)
     }
 
     pub async fn accept(&self) -> io::Result<TcpStream> {
         loop {
             let (result, _) = Op::new(sys::Op::of(sys::ACCEPT, self.fd.0, 0, 0), Vec::new()).await;
             if result != -sys::EAGAIN {
-                return Ok(TcpStream { fd: Fd(sys::check(result)? as i32) });
+                return Ok(TcpStream { fd: Fd(sys::check(result)?) });
             }
             // ACCEPT never waits: its kernel wait can lose a wakeup to a cancelled accept
             // (ISSUES.md, kernel 1). READABLE's can't, and another accept may win the race.
@@ -55,7 +59,7 @@ impl TcpListener {
 
 impl TcpStream {
     pub async fn connect(ip: [u8; 4], port: u16) -> io::Result<TcpStream> {
-        let stream = TcpStream { fd: Fd(sys::check(sys::ratio_tcp_socket())? as i32) };
+        let stream = TcpStream { fd: Fd(sys::check(sys::ratio_tcp_socket())?) };
         // struct sockaddr_in: family, port and address in network order, then 8 zero bytes.
         let port = port.to_be_bytes();
         let addr = vec![AF_INET[0], AF_INET[1], port[0], port[1], ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0];

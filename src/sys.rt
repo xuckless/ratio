@@ -28,6 +28,9 @@ pub const UNWATCHED: u64 = 0;
 /// The kernel's EAGAIN: ACCEPT found no connection waiting.
 pub const EAGAIN: i32 = 11;
 
+/// The kernel's EIO, for a failure with no errno of its own.
+const EIO: i32 = 5;
+
 /// The kernel's EBUSY: the submission queue is full.
 const EBUSY: i32 = 16;
 
@@ -73,12 +76,14 @@ unsafe extern "C" {
     pub safe fn close(fd: i32) -> i32;
 }
 
-/// A syscall's result: a count or fd, or `-errno`.
-pub fn check(result: i32) -> io::Result<u32> {
-    if result < 0 {
-        return Err(io::Error::from_raw_os_error(result.wrapping_neg()));
+/// A syscall's `got`: a count or fd, or `-errno`, which becomes the error.
+pub fn check(got: i32) -> io::Result<i32>
+    ensures { elim result [ Ok it ↦ (it ≡ got) × (pos 0 ≤ℤ it) | Err _ ↦ ⊤ ] }
+{
+    if got < 0 {
+        return Err(io::Error::from_raw_os_error(got.wrapping_neg()));
     }
-    Ok(result as u32)
+    Ok(got)
 }
 
 /// A syscall's `got` as a count of at most `limit`: a negative one counts none.
@@ -104,7 +109,9 @@ impl Driver {
     pub fn open(entries: u32) -> io::Result<Driver> {
         let handle = ratio_driver_open(entries);
         if handle < 0 {
-            return Err(io::Error::from_raw_os_error((handle as i32).wrapping_neg()));
+            // Errnos are below 4096; anything else from the driver is reported as EIO.
+            let errno = if handle > -4096 { (-handle) as i32 } else { EIO };
+            return Err(io::Error::from_raw_os_error(errno));
         }
         Ok(Driver { handle })
     }
@@ -143,7 +150,7 @@ impl Driver {
     }
 
     /// Closes the ring. On another thread than the one that opened it, this does nothing.
-    pub fn close(self) {
+    pub fn close(&mut self) {
         ratio_driver_close(self.handle);
     }
 }

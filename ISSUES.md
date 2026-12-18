@@ -17,6 +17,8 @@ None of these are compiler bugs: the first compile of ratio needed only the fixe
 8. **A program over a crate with `cc_deps` needs `cc_deps = []` itself,** tests included (`bazel/rules.bzl`, `_binary_impl`). The error says so.
 9. **An outside Bazel module must not set `--@rules_rust//rust/toolchain/channel`.** Rattle's own `.bazelrc` does, but in another module `@rules_rust` isn't visible and Bazel refuses the flag. `tests/outside/.bazelrc` shows the right shape: no rules_rust flag at all.
 
+10. **`ManuallyDrop<T>`'s `drop` contract still depends on `T`'s.** Its `drop` does nothing and `drops_nothing` is true, but a thread local of type `ManuallyDrop<RefCell<Option<Rc<Local>>>>` gets a `drop_at_exit` goal that `grind_qf` refutes with a value of `T`. The `RefCell` clauses it would need to unfold aren't `unfoldable` outside core. So a thread local can't park a value whose `drop` might panic in a `ManuallyDrop`; ratio leaks a `&'static` instead (`src/runtime.rt`).
+
 ## Kernel issues (not Rattle)
 
 1. **An accept submitted while another accept on the same socket is being cancelled can miss its wakeup** (Linux 7.3.9, with or without `DEFER_TASKRUN`/`SINGLE_ISSUER`). Repro: push ACCEPT(a1) and submit; then in one submit push CANCEL(a1), ACCEPT(a2) and a loopback CONNECT to the socket. a1 ends with -ECANCELED, the connect succeeds, and a2 never completes; the connection waits in the backlog until another arrives. If the connect comes after the cancel's completion, a2 works, and so does arming a2 during the cancel. So the connection's wakeup reaches a1 before its teardown, and a1 dies without passing it on: io_uring waits for accept exclusively. Making the listener O_NONBLOCK doesn't help: io_uring arms the wait anyway.

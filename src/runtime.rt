@@ -6,7 +6,6 @@ use core::future::Future;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
@@ -55,15 +54,23 @@ struct Local {
 }
 
 std::thread_local! {
-    static CURRENT: RefCell<Option<Rc<Local>>> = const { RefCell::new(None) };
+    // A leaked reference, not an Rc: a thread local's drop at thread exit must be proved not
+    // to panic, and a worker's state reaches wakers, whose drops nothing promises about yet
+    // (VERIFICATION.md, stage 5). So each worker leaks its state, once per `run`.
+    static CURRENT: RefCell<Option<&'static Local>> = const { RefCell::new(None) };
 }
 
 /// This thread's worker, if it is one: `work` sets it for the worker's whole life.
-fn try_current() -> Option<Rc<Local>> {
-    CURRENT.with(|current| current.borrow().clone())
+fn try_current() -> Option<&'static Local> {
+    CURRENT.with(|current| *current.borrow())
 }
 
-fn current() -> Rc<Local> {
+/// Makes `worker` this thread's worker, dropping the one before.
+fn set_current(worker: Option<&'static Local>) {
+    CURRENT.with(|current| *current.borrow_mut() = worker);
+}
+
+fn current() -> &'static Local {
     try_current().expect("ratio: not on a runtime worker")
 }
 
@@ -159,8 +166,8 @@ impl Local {
 fn work(index: usize, shared: Arc<Shared>) {
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
     shared.workers[index].notifier.set(driver.notifier()).ok();
-    let local = Rc::new(Local { index, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) });
-    CURRENT.with(|current| *current.borrow_mut() = Some(local.clone()));
+    let local: &'static Local = Box::leak(Box::new(Local { index, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) }));
+    set_current(Some(local));
     let mut ticks: u32 = 0;
     while local.shared.phase.load(Ordering::Acquire) == RUNNING {
         ticks = ticks.wrapping_add(1);
@@ -173,18 +180,15 @@ fn work(index: usize, shared: Arc<Shared>) {
             None => local.park(),
         }
     }
-    CURRENT.with(|current| *current.borrow_mut() = None);
-    let Local { index: _, shared: _, driver, ops } =
-        Rc::try_unwrap(local).ok().expect("ratio: a worker's state outlived its thread");
-    // Ops still in flight leak their cells, as the driver leaks their data: closing a
-    // ring doesn't wait for the kernel to let go of them. Only this thread can close it.
-    core::mem::forget(ops);
-    driver.into_inner().close();
+    set_current(None);
+    // Only this thread can close its ring.
+    local.driver.borrow_mut().close();
 }
 
 /// Runs `future` on `workers` threads (the caller's among them) and returns its output once
-/// it is done. Tasks still running then are dropped. Ops still in flight then leak their
-/// buffers, which is safe: the kernel cancels them when the ring closes.
+/// it is done. Tasks still running then are dropped. Each worker's state leaks, with the
+/// ops still in flight and their driver data: closing a ring doesn't wait for the kernel
+/// to let go of them, and the leak keeps the thread local's exit provably safe.
 pub fn run<T, F>(workers: usize, future: F) -> T
 where
     F: Future<Output = T> + Send + Drop + 'static,
@@ -272,7 +276,7 @@ pub fn cancel(worker: usize, op: sys::Op) {
         local.driver.borrow_mut().push(&op, &[]);
         return;
     }
-    let remote = &local.shared.workers[worker];
+    let Some(remote) = local.shared.workers.get(worker) else { return };
     remote.submissions.lock().push(op);
     if let Some(notifier) = remote.notifier.get() {
         notifier.notify();

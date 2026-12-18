@@ -23,13 +23,19 @@ ratio builds unproved today. Here is the order for proving it, cheapest first. `
      - a key's index and generation round-trip, and generations wrap within range;
      - `insert` and `take` can't overflow or index out of bounds.
    - `Timeout<F>` is a struct future, not a `poll_fn` closure.
-   - The current worker is an `Rc<Local>` in the thread-local, not a raw pointer.
+   - The current worker is a reference in the thread-local, not a raw pointer (an `Rc` at first; stage 3 says why it became a leaked `&'static`).
    - Moved to the stages that use them, since they only pay off once `task` and `op` are proved:
      - the ghost invariant tying an op's phase to its fields goes to stage 3;
      - the keyed `Outcome` for `JoinHandle` (as in `R/tests/programs/keyed/oneshot`) goes to stage 5, where a spawned future's `ensures` would reach its handle.
-3. **Driver axioms that are true.**
-   - The driver owns the I/O buffers: `push` copies in, `take` copies out, and `reap` fills a `&mut [Done]`.
-   - Then write the contracts and prove `op`, `net` and `time`, which gives a verdict for I/O programs under `sys` axioms.
+3. **Driver axioms that are true. Done.** `sys`, `op`, `net` and `time` are proved, with the runtime functions they call (`submit`, `cancel`, the thread-local's accessor); `runtime` and `task` themselves wait for stage 4.
+   - Each import is a `safe fn` with no clause. Rattle then assumes it is safe at any arguments, on any thread, and touches only what its references point to, during the call. `sys/driver.h` makes that true:
+     - the driver owns all memory the kernel touches: `push` copies input in, `take` copies output out after the completion is reaped, and `reap` fills a `&mut [Done]`;
+     - `addr` from Rattle is read only by CANCEL, and `offset` passes only for READ and WRITE, so no caller integer becomes a kernel address;
+     - a driver is a generation-checked integer handle that only its opening thread can use or close; `notify` works anywhere, and after close it gives -EBADF under a lock instead of writing to a reused fd.
+   - `driver_test.c` checks each promise, under ASan, UBSan and TSan: other threads' calls, made-up and stale handles, `take` before `reap`, oversized data, and `notify` racing `close`.
+   - The imports promise nothing about their results, so the Rattle side checks them: `sys::count` clamps a count to its buffer (`ensures result ≤ limit`) and `sys::check` gives only non-negative `Ok`s. An op the driver refuses ends at once through a new `Refuse` event (`refused_was_unsubmitted`).
+   - The cost of the copies doesn't show on the echo stress test (500 clients × 200 KB in 0.33 s, as before).
+   - A thread-local's value must be proved not to panic when its thread ends. A worker's state reaches wakers, whose `drop` has no contract yet, and `ManuallyDrop` doesn't help: its contract still asks about its element's `drop` (ISSUES.md, 10). So the thread-local holds a leaked `&'static Local`, and each worker leaks its state once per `run`. Stage 5's waker contracts should let it go back to an `Rc`.
    - Struct layouts stay unchecked; `driver_test.c` guards them.
 4. **One queue, one poller (weeks, by hand).**
    - A linear `Scheduled` token that queues hold and `run` consumes, which needs no proof.
