@@ -5,8 +5,8 @@ module(name = "ratio")
 bazel_dep(name = "rattle")
 local_path_override(
     module_name = "rattle",
-    # The Rattle checkout that bootstrap.sh built; see README.md to point it elsewhere.
-    path = "/home/xuckl/.local/src/rattle/rattle",
+    # A symlink to the `rattle` folder of a checkout that bootstrap.sh built (README.md, "Build").
+    path = ".rattle",
 )
 
 bazel_dep(name = "rules_cc", version = "0.2.18")

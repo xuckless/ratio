@@ -2,6 +2,8 @@
 
 An async I/O runtime for [Rattle](https://github.com/anthropics/rattle): io_uring underneath, stackless tasks on work-stealing workers above. In the spirit of tokio and zio, sized to be proved later.
 
+Rattle is Anthropic's research-preview, dependently typed systems language. ratio is an independent experiment in it, not an Anthropic project.
+
 ```rattle
 ratio::run(workers, async {
     let listener = TcpListener::bind([127, 0, 0, 1], 7007)?;
@@ -27,7 +29,16 @@ Why stackless: Rattle's `asm fn` must restore `rsp` and can't call out, and its 
 
 ## Building
 
-Needs the Rattle compiler built from source (`bootstrap.sh`, about 70 minutes on 28 cores) at the path in `MODULE.bazel`, and Bazelisk as `bazel`.
+You need Linux with io_uring (tested on 7.3), a C compiler, [Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel`, and the Rattle compiler built from source:
+
+```sh
+git clone https://github.com/anthropics/rattle ~/src/rattle
+(cd ~/src/rattle/rattle && ./bootstrap.sh)      # about 70 minutes on 28 cores
+git clone https://github.com/xuckless/ratio && cd ratio
+ln -s ~/src/rattle/rattle .rattle               # MODULE.bazel finds Rattle here
+```
+
+Then:
 
 ```sh
 bazel test //:driver_test             # the C driver, alone
