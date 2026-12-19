@@ -330,6 +330,33 @@ Fairness (per-connection bytes, max/min, single runs, 64 / 512 connections): mai
 
 The base of these numbers (main, 88ef96f) is the 3f694ba table above within noise: its one change, worker 0 no longer locking the root's output on every turn, took the lock pairs per op from 11 to 9 at one connection and measured 3005 → 3055 and 1877 → 1891 MB/s.
 
+## Gathering completions (`ratio_driver_wait_min`): in the driver, not in ratio's loop
+
+Driver 2.2 adds `ratio_driver_wait_min(d, min_complete, min_usec, max_ms)` (`sys/CONTRACT.md`): on io_uring 6.12+ the kernel's `min_wait_usec` (`IORING_ENTER_EXT_ARG`, feature `IORING_FEAT_MIN_TIMEOUT`), so a waiter can take 8 completions in one wake-up instead of one, as `proxy.c -w8 -t250` does. Tried in ratio's park (the only place the worker blocks, with nothing to run), measured on the echo server with `perf stat` and `/proc` context switches, interleaved, after 40 s of load on every CPU; server on P-cores (1 worker on CPU 2, 28 on 0–15 and 16–27 shared with the client as before). MB/s, CPU ms per MB, context switches per MB, ping-pong p50:
+
+| park waits for | 28 w 64 × 16 KB | 28 w 512 × 200 KB | 28 w ping-pong 8 × 64 B p50 | 1 w ping-pong 1 × 64 B p50 |
+|---|---:|---:|---:|---:|
+| 1 completion (main) | 6969, 1.195, 5.1 | 7966, 1.249, 1.6 | 17.5 µs | 17.8 µs |
+| 8 or 50 µs | 7415, 1.603, 28.5 | 8264–8351, 1.38–1.59, 8–26 | 60.9 µs | 56.3 µs |
+| 8 or 250 µs | 7602, 1.293, 9.0 | | 259.9 µs | |
+| 32 or 100 µs | 7553, 1.436, 17.0 | | 109.3 µs | |
+
+(3 rounds, medians, in an earlier and busier session than the table below, so compare within a column; the 512 × 200 KB variants as a range over the three.) Gathering on every park buys 6–9% MB/s at 28 workers with CPU per MB and context switches up and latency 3.5–15× worse at low load: it holds a lone request for the whole window. Gathering only after a park that reaped a burst (4 or more completions) keeps low-load latency, 5 rounds, medians [min–max]:
+
+| point | 1 completion (main) | 8 or 50 µs after a burst | 8 or 100 µs after a burst |
+|---|---|---|---|
+| 1 w 64 × 16 KB, MB/s, ms/MB | 3438 [3389–3530], 0.291 | 3461 [3341–3482], 0.289 | 3471 [3408–3490], 0.288 |
+| 1 w 512 × 200 KB | 2309 [2305–2342], 0.434 | 2320 [2288–2354], 0.433 | 2307 [2301–2331], 0.435 |
+| 28 w 64 × 16 KB, MB/s, ms/MB, cs/MB | 8974 [8839–9061], 1.043, 8.2 | 8900 [8881–9010], 1.038, 8.3 | 8906 [8837–8994], 1.043, 8.2 |
+| 28 w 512 × 200 KB | 10492 [10467–10582], 0.906, 1.8 | 10515 [10306–10899], 0.943, 1.7 | 10513 [10169–10626], 0.954, 1.7 |
+| 1 w ping-pong 1 × 64 B, p50 / p99 µs | 17.9 / 21.0 | 17.9 / 20.8 | 17.9 / 21.1 |
+| 1 w ping-pong 8 × 64 B | 33.6 / 40.0 | 33.5 / 40.3 | 33.5 / 39.9 |
+| 28 w ping-pong 1 × 64 B | 10.8 / 23.0 | 10.8 / 17.9 | 10.8 / 23.4 |
+| 28 w ping-pong 8 × 64 B | 21.2 / 42.3 | 21.1 / 41.9 | 21.1 / 41.7 |
+| 28 w ping-pong 64 × 16 KB | 178.7 / 424.5 | 177.9 / 423.7 | 177.5 / 425.5 |
+
+All within noise, spread within earlier levels. A worker with I/O in flight rarely parks: at 1 worker the throughput runs make 0.00–0.02 context switches per MB, so there is little for gathering to save, and at 28 workers a parked worker is usually one with nothing to do. So ratio's park still wakes at the first completion. Its loop uses the call's time bound only, to sleep until the next timer (`src/wheel.rt`).
+
 ## Notes
 
 - **Nagle and delayed ACK.** Without `TCP_QUICKACK` on the client, the latency workload at 16 KB takes about 41 ms per round trip on *both* servers (p50 41.0 ms on each, 64 connections, 1 worker): the server writes back in 4096-byte pieces without `TCP_NODELAY`, Nagle holds the second piece until the first is ACKed, and the client delays that ACK by 40 ms. That measures the timer, not the servers, so the latency runs set `ECHO_QUICKACK=1`. The throughput runs don't (more ACKs cost CPU on both sides). A quick check with quick ACKs in the throughput workload too dropped ratio from 1967 to 867 MB/s and epoll only from 3596 to 3560 MB/s (64 connections, 16 KB, 1 worker), so ratio is far more sensitive to extra packets, which fits a per-wake-up cost; that was one run each, not part of the tables.

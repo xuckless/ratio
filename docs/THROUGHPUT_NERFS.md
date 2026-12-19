@@ -49,6 +49,8 @@ Groups:
 
 Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); multishot receive over a provided-buffer ring, 15–27% slower. Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
 
+Checked and not a nerf: a parked worker waking at its first completion, not gathering several (`ratio_driver_wait_min`, driver 2.2). Gathering 8 completions or 50–250 µs on every park gave +6–9% MB/s at 28 workers but +8–34% CPU per MB, 2–6× the context switches per MB and 3.5–15× the p50 of an 8-connection ping-pong; gathering only after a park that reaped 4 or more was within noise at every point (`bench/README.md`, "Gathering completions").
+
 Found and fixed, not a nerf: `poll_io` zeroed its 1 KB completion array on every call, and since 5fe50a0 it runs about once per op: 2.6% of user cycles. 98e8381 keeps the array in the worker (−8% user instructions per MB at both points).
 
 Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) saves work; at most one searching worker (`Idle::searching`) and the fairness interval are tokio's throughput choices, and were part of the scheduler fix that made 28 workers 5.8× faster; cancels going to the submitting ring are required by io_uring.

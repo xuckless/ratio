@@ -1037,6 +1037,101 @@ static void notify_wakes_wait(int64_t d) {
     }
 }
 
+// wait_min (CONTRACT.md §9): one row's arrivals, a byte on each of two socket pairs at so
+// many ms (0: none), each for a RECV pushed first (users 1 and 2), and a notify at
+// `notify_ms` (0: none), all from another thread; then one wait_min, which must reap
+// `reaped` of the RECVs and take between `low` and `high` ms. The rest are then waited out.
+// Bytes, not TIMEOUTs: [uring] a TIMEOUT that fires ends any wait. Timings have room for a
+// loaded machine.
+struct gather {
+    const char *name;
+    int arrivals[2];
+    int notify_ms;
+    uint32_t min_complete, min_usec;
+    int32_t max_ms;
+    int reaped;
+    uint64_t low, high;
+};
+
+struct feed {
+    const struct gather *row;
+    int64_t d;
+    int fds[2][2];
+};
+
+// Writes each arrival's byte and makes the notify, in time order.
+static void *feeder(void *arg) {
+    struct feed *f = arg;
+    int at[3] = {f->row->arrivals[0], f->row->arrivals[1], f->row->notify_ms}, now = 0;
+    for (int done = 0; done < 3; done++) {
+        int next = -1;
+        for (int k = 0; k < 3; k++) {
+            if (at[k] && (next < 0 || at[k] < at[next])) next = k;
+        }
+        if (next < 0) break;
+        usleep((useconds_t)(at[next] - now) * 1000);
+        now = at[next];
+        at[next] = 0;
+        if (next < 2) t_write(f->fds[next][1], "x", 1);
+        else ratio_driver_notify(f->d);
+    }
+    return NULL;
+}
+
+static void gathers(int64_t d, const struct gather *rows, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const struct gather *row = &rows[i];
+        struct feed f = {row, d, {{-1, -1}, {-1, -1}}};
+        int32_t results[3] = {0, row->arrivals[0] ? NOT_YET : 0, row->arrivals[1] ? NOT_YET : 0};
+        for (int k = 0; k < 2; k++) {
+            if (!row->arrivals[k]) continue;
+            CHECK(row->name, t_socketpair(f.fds[k]), 0);
+            struct ratio_op recv = {.user = (uint64_t)k + 1, .opcode = RATIO_RECV, .fd = f.fds[k][0], .len = 1};
+            CHECK(row->name, ratio_driver_push(d, &recv, NULL, 0), 0);
+        }
+        // The RECVs go in before the clock starts.
+        ratio_driver_wait(d, 0);
+        pthread_t thread;
+        pthread_create(&thread, NULL, feeder, &f);
+        uint64_t start = ratio_clock_ns();
+        CHECK(row->name, ratio_driver_wait_min(d, row->min_complete, row->min_usec, row->max_ms) >= 0, 1);
+        uint64_t took = (ratio_clock_ns() - start) / 1000000;
+        struct ratio_done done[4];
+        int got = ratio_driver_reap(d, done, 4);
+        for (int k = 0; k < got; k++) {
+            results[done[k].user] = done[k].result;
+            ratio_driver_take(d, done[k].user, NULL, 0);
+        }
+        CHECK(row->name, got, row->reaped);
+        if (took < row->low || took > row->high) {
+            __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);
+            fprintf(stderr, "FAIL %s: took %llu ms, want %llu to %llu\n", row->name, (unsigned long long)took, (unsigned long long)row->low, (unsigned long long)row->high);
+        }
+        until(d, results, 2, 0, NULL, 0);
+        pthread_join(thread, NULL);
+        for (int k = 0; k < 2; k++) {
+            if (f.fds[k][0] >= 0) t_close(f.fds[k][0]);
+            if (f.fds[k][1] >= 0) t_close(f.fds[k][1]);
+        }
+    }
+}
+
+static void waits_min(int64_t d) {
+    static const struct gather rows[] = {
+        {"wait_min: min_complete reached", {5, 30}, 0, 2, 0, 5000, 2, 25, 1000},
+        {"wait_min: a ready one waits at most min_usec", {5, 500}, 0, 2, 20000, 5000, 1, 4, 400},
+        {"wait_min: one alone wakes within min_usec", {30}, 0, 8, 5000, 5000, 1, 25, 400},
+        {"wait_min: max_ms ends it with none", {0}, 0, 1, 1000, 30, 0, 29, 400},
+        {"wait_min: max_ms ends it before min_usec", {0}, 0, 8, 500000, 30, 0, 29, 400},
+        {"wait_min: a notify ends it", {0}, 20, 8, 1000, 5000, 0, 15, 1000},
+        {"wait_min: min_complete 0 never blocks", {200}, 0, 0, 1000, 1000, 0, 0, 150},
+    };
+    gathers(d, rows, sizeof rows / sizeof *rows);
+    uint64_t before = ratio_clock_ns();
+    usleep(10000);
+    CHECK("the clock goes on", ratio_clock_ns() - before >= 9000000, 1);
+}
+
 // Every owner-only call from another thread, on a live handle: each must refuse.
 static void *intrude(void *driver) {
     int64_t d = *(int64_t *)driver;
@@ -1246,6 +1341,11 @@ static void close_races_router(void) {
 // How the Linux backend meets the contract, not the contract itself: a binding may not
 // rely on these, and other backends skip them.
 #ifdef __linux__
+#include <linux/io_uring.h>
+#include <sys/syscall.h>
+#ifdef RATIO_TEST_HOOKS
+extern int ratio_test_no_min_wait;
+#endif
 // Each row opens a driver with `entries`, fills its queue until push refuses, and waits
 // once with nothing to wait for: the queue is the submission ring, `entries` rounded up to
 // a power of two (two at least), and wait counts the ops it handed the kernel, the notify
@@ -1284,6 +1384,30 @@ static void uring_only(void) {
         }
         CHECK(rows[i].name, ratio_driver_close(d), 0);
     }
+    // wait_min waits for more past the first with the kernel's min_wait_usec (6.12), and ends
+    // at the first without it (the test hook, or an older kernel).
+    struct io_uring_params params = {0};
+    int ring = (int)syscall(__NR_io_uring_setup, 2, &params);
+    int min_wait = ring >= 0 && (params.features & IORING_FEAT_MIN_TIMEOUT);
+    if (ring >= 0) close(ring);
+    static const struct gather kernel[] = {
+        {"wait_min gathers past the first", {2, 10}, 0, 8, 30000, 5000, 2, 25, 400},
+    };
+    static const struct gather fallback[] = {
+        {"wait_min without min_wait_usec ends at the first", {2, 10}, 0, 8, 30000, 5000, 1, 1, 25},
+    };
+    int64_t d = ratio_driver_open(8);
+    if (min_wait) gathers(d, kernel, 1);
+    ratio_driver_close(d);
+#ifdef RATIO_TEST_HOOKS
+    __atomic_store_n(&ratio_test_no_min_wait, 1, __ATOMIC_RELAXED);
+    d = ratio_driver_open(8);
+    __atomic_store_n(&ratio_test_no_min_wait, 0, __ATOMIC_RELAXED);
+    gathers(d, fallback, 1);
+    ratio_driver_close(d);
+#else
+    (void)fallback;
+#endif
 }
 #else
 static void uring_only(void) {}
@@ -1366,6 +1490,7 @@ int main(void) {
     send_zc(d);
     reused_fd(d);
     notify_wakes_wait(d);
+    waits_min(d);
     handles(d);
     driver_fds();
     notify_races_close();

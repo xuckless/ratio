@@ -72,6 +72,9 @@ enum { RING, EVENT };
 
 struct ratio_driver {
     struct shared shared;
+    // Whether the kernel has min_wait_usec (IORING_FEAT_MIN_TIMEOUT, 6.12): else wait_min ends
+    // at the first completion, which its contract allows.
+    int min_wait;
     // Whether a read on event_fd is in flight; re-armed by wait after reap sees it.
     int notify_armed;
     uint64_t notify_count;
@@ -99,10 +102,19 @@ static int sys_setup(uint32_t entries, struct io_uring_params *params) {
     return fd < 0 ? -errno : (int)fd;
 }
 
-static int sys_enter(int fd, uint32_t submit, uint32_t min_complete, uint32_t flags) {
-    long n = syscall(__NR_io_uring_enter, fd, submit, min_complete, flags, NULL, 0);
+static int sys_enter(int fd, uint32_t submit, uint32_t min_complete, uint32_t flags, struct io_uring_getevents_arg *arg) {
+    long n = syscall(__NR_io_uring_enter, fd, submit, min_complete, flags, arg, arg ? sizeof *arg : 0);
     return n < 0 ? -errno : (int)n;
 }
+
+#ifdef RATIO_TEST_HOOKS
+// Test builds only (sys/Makefile's driver_test): 1 makes drivers opened after it act as on a
+// kernel without min_wait_usec.
+int ratio_test_no_min_wait = 0;
+#define NO_MIN_WAIT() __atomic_load_n(&ratio_test_no_min_wait, __ATOMIC_RELAXED)
+#else
+#define NO_MIN_WAIT() 0
+#endif
 // Unmaps and closes what open made.
 void backend_close(struct shared *shared) {
     struct ratio_driver *d = (struct ratio_driver *)shared;
@@ -138,6 +150,7 @@ struct shared *backend_open(uint32_t entries, int *err) {
         return NULL;
     }
     d->shared.fds[RING] = fd;
+    d->min_wait = (params.features & IORING_FEAT_MIN_TIMEOUT) && !NO_MIN_WAIT();
     size_t sq_size = params.sq_off.array + params.sq_entries * sizeof(uint32_t);
     size_t cq_size = params.cq_off.cqes + params.cq_entries * sizeof(struct io_uring_cqe);
     d->ring_size = sq_size > cq_size ? sq_size : cq_size;
@@ -243,20 +256,36 @@ void backend_queue(struct shared *shared, const struct ratio_op *op, struct held
 }
 
 // Hands the kernel everything it hasn't consumed, so ops left by an enter that failed go
-// too, and waits for `min_complete` completions.
-static int submit(struct ratio_driver *d, uint32_t min_complete) {
+// too, and waits for `min_complete` completions, or for one past `min_usec`, or for `max_ms`.
+// Without the kernel's min_wait_usec, one completion ends it. With neither time, a plain enter.
+static int submit(struct ratio_driver *d, uint32_t min_complete, uint32_t min_usec, int32_t max_ms) {
     uint32_t pending = d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE);
     __atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELEASE);
+    if (min_usec && !d->min_wait && min_complete > 1) min_complete = 1;
+    // The kernel applies max_ms only once min_usec has passed.
+    if (max_ms >= 0 && min_usec > (uint64_t)max_ms * 1000) min_usec = (uint32_t)max_ms * 1000u;
+    struct __kernel_timespec max = {max_ms / 1000, (long long)(max_ms % 1000) * 1000000};
+    struct io_uring_getevents_arg arg = {
+        .min_wait_usec = d->min_wait ? min_usec : 0,
+        .ts = max_ms >= 0 ? (uint64_t)(uintptr_t)&max : 0,
+    };
+    int ext = min_complete && (arg.min_wait_usec || arg.ts);
     // GETEVENTS also runs deferred task work, which posts completions.
-    return sys_enter(d->shared.fds[RING], pending, min_complete, IORING_ENTER_GETEVENTS);
+    int n = sys_enter(d->shared.fds[RING], pending, min_complete, IORING_ENTER_GETEVENTS | (ext ? IORING_ENTER_EXT_ARG : 0), ext ? &arg : NULL);
+    // The time bound passing is no error.
+    return n == -ETIME ? 0 : n;
 }
 
 int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
+    return ratio_driver_wait_min(handle, min_complete, 0, -1);
+}
+
+int ratio_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int32_t max_ms) {
     struct ratio_driver *d = (struct ratio_driver *)owned(handle);
     if (!d) return -RATIO_EBADF;
     // A wait without the notify read armed can't be woken: a full queue goes in first
     // to make room for it.
-    int first = !d->notify_armed && !next_sqe(d) ? submit(d, 0) : 0;
+    int first = !d->notify_armed && !next_sqe(d) ? submit(d, 0, 0, -1) : 0;
     if (first < 0) return first;
     struct io_uring_sqe *sqe = d->notify_armed ? NULL : next_sqe(d);
     // A queue the kernel didn't take leaves it unarmed until the next wait.
@@ -270,14 +299,14 @@ int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
         d->sq_local_tail++;
         d->notify_armed = 1;
     }
-    int rest = submit(d, min_complete);
+    int rest = submit(d, min_complete, min_usec, max_ms);
     return rest < 0 ? rest : first + rest;
 }
 
 // Queues SEND_ZC `held` of `user` again as a plain SEND, making room by submitting if the
 // queue is full. Whether it went: if not, its -ENOMEM is the completion.
 static int resend(struct ratio_driver *d, uint64_t user, struct held *held) {
-    if (!free_sqes(d)) submit(d, 0);
+    if (!free_sqes(d)) submit(d, 0, 0, -1);
     struct io_uring_sqe *sqe = next_sqe(d);
     if (!sqe) return 0;
     sqe->opcode = IORING_OP_SEND;

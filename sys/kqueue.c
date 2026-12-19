@@ -487,6 +487,10 @@ void backend_queue(struct shared *s, const struct ratio_op *op, struct held *hel
 }
 
 int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
+    return ratio_driver_wait_min(handle, min_complete, 0, -1);
+}
+
+int ratio_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int32_t max_ms) {
     struct ratio_driver *d = (struct ratio_driver *)owned(handle);
     if (!d) return -RATIO_EBADF;
     uint32_t started = d->queued;
@@ -498,10 +502,17 @@ int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
         else watch(d, i);
     }
     d->queued = 0;
-    // Block only while fewer than min_complete completions, a wake counting as one, are ready.
+    // Block only while fewer than min_complete completions, a wake counting as one, are ready;
+    // with one ready, only until min_usec from the start; with none, only until max_ms.
+    uint64_t start = ratio_clock_ns(), gather = start + (uint64_t)min_usec * 1000;
+    uint64_t end = max_ms >= 0 ? start + (uint64_t)max_ms * 1000000 : UINT64_MAX;
     for (int block = 1; block;) {
-        block = min_complete > d->done_len - d->done_head + (size_t)d->woken;
-        int n = kevent(kq(d), d->changes, d->nchanges, d->events, CHANGES, block ? NULL : &ZERO);
+        size_t ready = d->done_len - d->done_head + (size_t)d->woken;
+        uint64_t until = min_usec && ready && gather < end ? gather : end, now = ratio_clock_ns();
+        block = block && min_complete > ready && now < until;
+        uint64_t left = now < until ? until - now : 0;
+        struct timespec span = {(time_t)(left / 1000000000), (long)(left % 1000000000)};
+        int n = kevent(kq(d), d->changes, d->nchanges, d->events, CHANGES, !block ? &ZERO : until == UINT64_MAX ? NULL : &span);
         if (n < 0) {
             // A signal comes after the changes went in; other errors keep them for the next wait.
             if (errno == EINTR) d->nchanges = 0;

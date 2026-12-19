@@ -1,9 +1,13 @@
 // What the POSIX backends (uring.c, kqueue.c) share beyond common.c: native errors as
-// RATIO_E* and ratio_close. The socket helpers are socket.c's.
+// RATIO_E*, ratio_close and the clock. The socket helpers are socket.c's.
 
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #include "common.h"
 
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -42,4 +46,11 @@ int ratio_close(int32_t fd) {
     int result = any_driver_fd(fd) ? -RATIO_EBADF : close(fd) < 0 ? error_of(errno) : 0;
     unlock_table();
     return result;
+}
+
+// CLOCK_MONOTONIC, which io_uring's and kqueue's timers count on too.
+uint64_t ratio_clock_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
 }

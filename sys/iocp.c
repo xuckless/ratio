@@ -929,17 +929,36 @@ static int dequeue(struct ratio_driver *d, DWORD timeout) {
 }
 
 int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
+    return ratio_driver_wait_min(handle, min_complete, 0, -1);
+}
+
+uint64_t ratio_clock_ns(void) {
+    return (uint64_t)now_ns();
+}
+
+// Waits are in milliseconds: one that would hold a ready completion for less than a
+// millisecond more ends at once, as the contract allows; max_ms is waited out in full.
+int ratio_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int32_t max_ms) {
     struct ratio_driver *d = (struct ratio_driver *)owned(handle);
     if (!d) return -RATIO_EBADF;
     uint32_t started = d->queued;
     d->queued = 0;
     for (uint32_t i = 0; i < started; i++) start(d, &d->queue[i]);
+    int64_t begun = now_ns(), gather = begun + (int64_t)min_usec * 1000;
+    int64_t end = max_ms >= 0 ? begun + (int64_t)max_ms * 1000000 : INT64_MAX;
     for (;;) {
         int n;
         while ((n = dequeue(d, 0)) == 64) {}
         if (n < 0) return n;
         DWORD timeout = fire_timers(d);
-        if (d->ready_end - d->ready_head + (size_t)d->woken >= min_complete) break;
+        size_t ready = d->ready_end - d->ready_head + (size_t)d->woken;
+        int64_t now = now_ns();
+        if (ready >= min_complete || now >= end) break;
+        int64_t left = end == INT64_MAX ? INFINITE : (end - now + 999999) / 1000000;
+        int64_t held = min_usec && ready ? (gather > now ? (gather - now) / 1000000 : 0) : left;
+        if (held < left) left = held;
+        if (left == 0) break;
+        if (left < (int64_t)timeout) timeout = (DWORD)left;
         if ((n = dequeue(d, timeout)) < 0) return n;
     }
     // A notify counts toward min_complete once, and only a wait that may block uses it up.

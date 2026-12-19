@@ -11,7 +11,8 @@
 // Not a test target: it runs until stopped. Besides the sanitizers it checks a model:
 // a completion names only an op in flight, never the driver's own; take frees only a
 // reaped op with data and never refuses one whose every op has completed; and every op
-// in flight completes once the input ends and the rest are cancelled; push refuses the
+// in flight completes once the input ends and the rest are cancelled; a wait_min with a
+// max_ms ends by it; push refuses the
 // driver's own fds, and CLOSE pushed on it and ratio_close refuse a second driver's too,
 // whose notify still wakes it at the end.
 
@@ -336,9 +337,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             break;
         }
-        case 2: { // wait: 1 only with the notifier to end it
-            int r = ratio_driver_wait(d, (uint32_t)next(&in, 1) % 2);
+        case 2: { // wait: 1 only with the notifier to end it. wait_min: above 1 only with a
+                  // min_usec (after which a notify ends it) or a max_ms, which bounds it
+            uint8_t how = (uint8_t)next(&in, 1);
+            uint32_t min = how % 2, usec = 0;
+            int32_t max_ms = -1;
+            if (how & 2) {
+                min = how >> 4;
+                usec = (uint32_t)next(&in, 1) * 8;
+                max_ms = (int32_t)next(&in, 1) % 24 - 4;
+                if (!usec && max_ms < 0 && min > 1) usec = 1;
+            }
+            uint64_t start = ratio_clock_ns();
+            int r = how & 2 ? ratio_driver_wait_min(d, min, usec, max_ms) : ratio_driver_wait(d, min);
             EXPECT(r >= 0 || r == -RATIO_EINTR || r == -RATIO_EBUSY);
+            // Generous: sanitizers and a loaded machine are slow, but not by seconds.
+            EXPECT(max_ms < 0 || ratio_clock_ns() - start < (uint64_t)max_ms * 1000000 + 2000000000u);
             break;
         }
         case 3:
