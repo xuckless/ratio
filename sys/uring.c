@@ -98,6 +98,7 @@ struct held {
     size_t len;
     int output;     // take copies bytes out
     int reaped;     // axiom: take frees only after the kernel is done
+    int32_t result; // the op's result, once reaped: an output op's count of arrived bytes
 };
 
 struct ratio_driver {
@@ -451,6 +452,7 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
         uint32_t index = (uint32_t)user;
         if (TAGGED(cqe->user_data) && index < d->held_cap && d->held[index].bytes && d->held[index].user == user) {
             d->held[index].reaped = 1;
+            d->held[index].result = cqe->res;
         }
         out[n++] = (struct ratio_done){.user = user, .result = cqe->res, .flags = cqe->flags};
     }
@@ -465,7 +467,10 @@ int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_le
     if (index >= d->held_cap || !d->held[index].bytes || d->held[index].user != user) return -ENOENT;
     struct held *held = &d->held[index];
     if (!held->reaped) return -EBUSY;
-    size_t n = held->output ? (out_len < held->len ? out_len : held->len) : 0;
+    // Only the bytes the kernel wrote: the rest of a reused buffer holds an earlier op's.
+    size_t arrived = held->output && held->result > 0 ? (size_t)held->result : 0;
+    if (arrived > held->len) arrived = held->len;
+    size_t n = out_len < arrived ? out_len : arrived;
     if (n && out) memcpy(out, held->bytes, n);
     unsigned k = class_of(held->len);
     size_t size = (size_t)1 << (MIN_SHIFT + k);

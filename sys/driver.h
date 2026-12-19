@@ -16,9 +16,10 @@
 //   it; any other gets -EBADF. notify works from any thread, even racing a
 //   close.
 // - The driver owns all memory the kernel reads or writes. push copies input
-//   bytes in; take copies output bytes out, and only after the op's
-//   completion was reaped. Ops still in flight at close leak their buffers,
-//   since closing a ring doesn't wait for the kernel to let go of them.
+//   bytes in; take copies output bytes out, only after the op's completion
+//   was reaped, and only the bytes the op received. Ops still in flight at
+//   close leak their buffers, since closing a ring doesn't wait for the
+//   kernel to let go of them.
 //
 // Errors are negative errno values, as the kernel returns them.
 
@@ -31,7 +32,7 @@
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATIO_DRIVER_VERSION_MAJOR 1
-#define RATIO_DRIVER_VERSION_MINOR 0
+#define RATIO_DRIVER_VERSION_MINOR 1
 
 // The library's version, major << 16 | minor. A binding refuses a library
 // whose major differs from the header's it was built against.
@@ -106,10 +107,12 @@ int ratio_driver_wait(int64_t driver, uint32_t min_complete);
 // Copies up to `cap` completions into `out` and returns how many, or -EBADF.
 int ratio_driver_reap(int64_t driver, struct ratio_done *out, size_t cap);
 
-// Frees the data of op `user`, whose completion was reaped, copying up to
-// `out_len` bytes of an output op's buffer into `out` first. Returns the
-// bytes copied (0 for input ops), -ENOENT if `user` holds no data, or -EBUSY
-// before its completion was reaped.
+// Frees the data of op `user`, whose completion was reaped, copying the bytes
+// that arrived into `out` first: for an output op (READ, RECV), the first
+// min(out_len, max(result, 0)) of its buffer; for any other, none. Never a byte
+// the op's own OS call didn't write. Returns the bytes copied (0 for input ops
+// or a NULL `out`), -ENOENT if `user` holds no data, or -EBUSY before its
+// completion was reaped.
 int ratio_driver_take(int64_t driver, uint64_t user, uint8_t *out, size_t out_len);
 
 // Wakes the owning thread out of ratio_driver_wait. Returns 0 or -EBADF.

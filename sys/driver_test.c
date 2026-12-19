@@ -56,9 +56,12 @@ static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t 
 
 static int pipe_fds[2];
 static const int64_t ONE_MS[2] = {0, 1000000};
+// Bytes of an earlier op that a reused buffer still holds; filled by single_ops.
+static char secret[1000];
 
 // One op each, run in order, so a row may rely on the rows above it. A READ or WRITE
-// with fd 0 names the pipe's end. `taken` is take's result after the completion.
+// with fd 0 names the pipe's end. `taken` is take's result after the completion: only
+// the bytes that arrived, never what a reused buffer held from an earlier op.
 static const struct {
     const char *name;
     struct ratio_op op;
@@ -68,19 +71,27 @@ static const struct {
 } SINGLE[] = {
     {"nop", {.opcode = RATIO_NOP}, NULL, 0, 0, -ENOENT},
     {"write to pipe", {.opcode = RATIO_WRITE, .offset = -1}, "hello", 5, 5, 0},
-    {"read from pipe", {.opcode = RATIO_READ, .len = 16, .offset = -1}, NULL, 0, 5, 16},
-    {"read bad fd", {.opcode = RATIO_READ, .fd = -1, .len = 1, .offset = -1}, NULL, 0, -EBADF, 1},
+    {"read from pipe", {.opcode = RATIO_READ, .len = 16, .offset = -1}, NULL, 0, 5, 5},
+    {"read bad fd", {.opcode = RATIO_READ, .fd = -1, .len = 1, .offset = -1}, NULL, 0, -EBADF, 0},
+    // The secret passes through one buffer twice; the small read gets that buffer back.
+    {"big write", {.opcode = RATIO_WRITE, .offset = -1}, secret, sizeof secret, sizeof secret, 0},
+    {"big read", {.opcode = RATIO_READ, .len = sizeof secret, .offset = -1}, NULL, 0, sizeof secret, sizeof secret},
+    {"small write", {.opcode = RATIO_WRITE, .offset = -1}, "abc", 3, 3, 0},
+    {"small read in a reused buffer", {.opcode = RATIO_READ, .len = sizeof secret, .offset = -1}, NULL, 0, 3, 3},
+    {"failed read in a reused buffer", {.opcode = RATIO_READ, .fd = -1, .len = sizeof secret, .offset = -1}, NULL, 0, -EBADF, 0},
     {"close bad fd", {.opcode = RATIO_CLOSE, .fd = 9999}, NULL, 0, -EBADF, -ENOENT},
     {"timeout fires", {.opcode = RATIO_TIMEOUT}, (const char *)ONE_MS, sizeof ONE_MS, -ETIME, 0},
     {"cancel nothing", {.opcode = RATIO_CANCEL, .addr = 12345}, NULL, 0, -ENOENT, -ENOENT},
     // The kernel reads off as a sockaddr for SEND; the driver must not pass it through.
     {"send ignores offset", {.opcode = RATIO_SEND, .fd = -1, .offset = 0xdead0000}, "x", 1, -EBADF, 0},
-    {"read ignores addr", {.opcode = RATIO_READ, .addr = 0xdead0000, .len = 1, .fd = -1}, NULL, 0, -EBADF, 1},
+    {"read ignores addr", {.opcode = RATIO_READ, .addr = 0xdead0000, .len = 1, .fd = -1}, NULL, 0, -EBADF, 0},
 };
 
 static void single_ops(int64_t d) {
-    char buffer[16] = {0};
+    char buffer[sizeof secret + 24];
+    memset(secret, 'S', sizeof secret);
     for (size_t i = 0; i < sizeof SINGLE / sizeof *SINGLE; i++) {
+        memset(buffer, 0, sizeof buffer);
         struct call call = {SINGLE[i].op, SINGLE[i].in, SINGLE[i].in_len, buffer, sizeof buffer};
         if (call.op.opcode == RATIO_WRITE && call.op.fd == 0) call.op.fd = pipe_fds[1];
         if (call.op.opcode == RATIO_READ && call.op.fd == 0) call.op.fd = pipe_fds[0];
@@ -88,6 +99,9 @@ static void single_ops(int64_t d) {
         run(d, &call, 1, &result, &taken);
         CHECK(SINGLE[i].name, result, SINGLE[i].want);
         CHECK(SINGLE[i].name, taken, SINGLE[i].taken);
+        size_t clean = taken > 0 ? (size_t)taken : 0;
+        while (clean < sizeof buffer && buffer[clean] == 0) clean++;
+        CHECK("take writes nothing past what arrived", clean, sizeof buffer);
         if (call.op.opcode == RATIO_READ && result == 5) CHECK("read gives what was written", memcmp(buffer, "hello", 5), 0);
     }
 }
@@ -203,7 +217,7 @@ static void unwatched_beside_slot_zero(int64_t d) {
         int32_t push, result, taken;
     } rows[] = {
         {"unwatched timeout", {.opcode = RATIO_TIMEOUT}, ONE_MS, sizeof ONE_MS, -EINVAL, 0, 0},
-        {"keyed read in slot 0", {.user = 1ull << 32, .opcode = RATIO_READ, .len = 8, .offset = -1}, NULL, 0, 0, 3, 8},
+        {"keyed read in slot 0", {.user = 1ull << 32, .opcode = RATIO_READ, .len = 8, .offset = -1}, NULL, 0, 0, 3, 3},
         {"unwatched nop", {.opcode = RATIO_NOP}, NULL, 0, 0, 0, -ENOENT},
         {"keyed timeout in slot 1", {.user = 1ull << 32 | 1, .opcode = RATIO_TIMEOUT}, ONE_MS, sizeof ONE_MS, 0, -ETIME, 0},
     };
@@ -293,7 +307,7 @@ static void tcp_round_trip(int64_t d) {
     run(d, io, 2, results, taken);
     CHECK("send", results[0], 5);
     CHECK("recv", results[1], 5);
-    CHECK("recv's buffer taken", taken[1], 8);
+    CHECK("recv's arrived bytes taken", taken[1], 5);
     CHECK("recv gives what was sent", memcmp(got, "hello", 5), 0);
 
     struct call closes[3] = {

@@ -38,6 +38,11 @@ Errors are negative `errno` values of the host's `<errno.h>` ([uring]: as the ke
 
 `driver.h` defines `RATIO_DRIVER_VERSION_MAJOR` and `RATIO_DRIVER_VERSION_MINOR`, and `ratio_driver_version()` returns the library's `major << 16 | minor`. A binding compares the library's major with the header's it was built against and refuses a mismatch. The major changes when a call, a struct layout, a reserved value or a stated behaviour changes incompatibly; the minor when something is added (an opcode, a function), so a newer minor runs older bindings. `RATIO_OPCODES` grows with the minor: a binding built against an older header just doesn't use the newer opcodes.
 
+| Version | Change |
+|---|---|
+| 1.0 | First version. |
+| 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. |
+
 ## 3. Types
 
 All integers are fixed-width, in the host's byte order. Layouts are C's, and bindings declare them field for field (`#[repr(C)]` in Rattle and Rust).
@@ -82,10 +87,17 @@ The driver owns all memory the OS reads or writes for an op ("held data"). The c
 
 - An op "with data" is an input op (WRITE, CONNECT, SEND, TIMEOUT) or an output op (READ, RECV). Its held data is kept by the low 32 bits of its user ([§7](#7-users)) from push until `take`, which may free it only after the op's own completion was reaped. Until then `take` gives -EBUSY.
 - Input: `push` copies `data_len` bytes from `data`. The caller may reuse its buffer as soon as push returns; changes after push never reach the OS (driver_test: "bytes as pushed").
-- Output: `push` allocates `op->len` bytes. `take` copies `min(out_len, op->len)` bytes, whatever the result was; only the first `result` bytes are what the OS wrote. The rest are unspecified: [uring] buffers are reused by size class within a driver without zeroing, so they may hold bytes of an earlier op of the same driver. A binding hands out only the first `result` bytes.
+- Output: `push` allocates `op->len` bytes. `take` copies only the bytes that arrived, `min(out_len, arrived)`, and never a byte the op's own OS call didn't write. Held buffers are reused (below) and may hold an earlier op's bytes, possibly another connection's, so a backend must never copy past `arrived`. Per opcode:
+
+| Opcode | Arrived bytes |
+|---|---|
+| `READ`, `RECV` | `min(op->len, max(result, 0))`: the count read; none on an error or a cancel |
+| every other | none: input ops' data is never copied back, and no other op has output (ACCEPT asks for no peer address, so it writes none) |
+
+  A new output opcode adds its row here; one whose OS call writes a length separately from its result (an ACCEPT that returns the peer's sockaddr, say) counts that length, not the result.
 - `RATIO_MAX_DATA` (64 MiB) is the most bytes one op carries in or out; more gives -EINVAL. Zero is allowed.
 - Held data of ops still in flight at `close` is leaked, never freed under the OS ([§11](#11-close)).
-- [uring]: buffers come in power-of-two size classes from 64 bytes to 64 MiB; `take` keeps up to 4 MiB of freed ones per driver for `push` to reuse.
+- [uring]: buffers come in power-of-two size classes from 64 bytes to 64 MiB; `take` keeps up to 4 MiB of freed ones per driver for `push` to reuse, without zeroing them: `take`'s bound on arrived bytes is what keeps their old bytes in. reap records each op's result for `take`.
 
 ## 7. Users
 
@@ -195,7 +207,7 @@ Owner only. `out` must be valid for `out_len` bytes, or NULL. Frees the held dat
 
 | Result | When |
 |---|---|
-| bytes copied | output op: `min(out_len, op->len)`, or 0 when `out` is NULL ([§6](#6-memory-and-buffers)) |
+| bytes copied | output op: `min(out_len, arrived)` ([§6](#6-memory-and-buffers)), so 0 for a failed or cancelled op; 0 when `out` is NULL |
 | 0 | input op |
 | -EBADF | stale, made-up or foreign handle |
 | -ENOENT | no data held under exactly this `user` (an op without data, a NOP, a slot held by another generation, or already taken) |
