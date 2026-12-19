@@ -91,7 +91,9 @@ impl<T: Drop> Slab<T> {
     }
 
     /// The value stored under `key`, removed, or None if the key is stale or never was.
-    pub fn take(&mut self, key: u64) -> Option<T> {
+    pub fn take(&mut self, key: u64) -> Option<T>
+        panics_only_if { ⊥ }
+    {
         let index = key % SLOTS_PER_GENERATION;
         let generation = key / SLOTS_PER_GENERATION;
         let slot = self.slots.get_mut(index as usize)?;

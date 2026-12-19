@@ -3,11 +3,10 @@
 
 use core::cell::{Cell, RefCell};
 use core::future::Future;
+use core::marker::Unconditional;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll, Waker};
 
 use crate::op;
 use crate::slab::Slab;
@@ -98,19 +97,19 @@ impl Shared {
 impl Local {
     /// Puts remote submissions on the ring, waits for `min_complete` completions, and handles them.
     fn poll_io(&self, min_complete: u32) {
+        // Only this thread borrows these, and only `submit` (from a poll) and `cancel` (which
+        // falls back) do outside here, so both are free. Were one taken, nothing is reaped:
+        // the completions wait in the ring for the next call.
+        let Ok(mut ops) = self.ops.try_borrow_mut() else { return };
+        let Ok(mut driver) = self.driver.try_borrow_mut() else { return };
+        for op in self.own.submissions.lock().drain(..) {
+            driver.push(&op, &[]);
+        }
+        driver.wait(min_complete);
         let mut done = [sys::Done { user: 0, result: 0, flags: 0 }; REAP_BATCH];
-        let reaped = {
-            let mut driver = self.driver.borrow_mut();
-            for op in self.own.submissions.lock().drain(..) {
-                driver.push(&op, &[]);
-            }
-            driver.wait(min_complete);
-            driver.reap(&mut done)
-        };
+        let reaped = driver.reap(&mut done);
         for completion in &done[..reaped] {
-            let entry = self.ops.borrow_mut().take(completion.user);
-            let mut driver = self.driver.borrow_mut();
-            match entry {
+            match ops.take(completion.user) {
                 Some(entry) => op::complete(entry, completion.result, &mut *driver),
                 // A key that finds nothing (UNWATCHED, or stale) has no op waiting; free its data.
                 None => driver.take(completion.user, &mut []),
@@ -118,42 +117,50 @@ impl Local {
         }
     }
 
-    fn next_task(&self, fair: bool) -> Option<Queued> {
-        let own = || self.own.queue.lock().pop_front();
-        let injected = || self.shared.injector.lock().pop_front();
+    fn next_task(&self, fair: bool) -> Option<Queued>
+        panics_only_if { ⊥ }
+    {
+        let own = || panics_only_if { ⊥ } { self.own.queue.lock().pop_front() };
+        let injected = || panics_only_if { ⊥ } { self.shared.injector.lock().pop_front() };
+        let steal = || panics_only_if { ⊥ } { self.steal() };
         if fair {
-            injected().or_else(own).or_else(|| self.steal())
+            injected().or_else(own).or_else(steal)
         } else {
-            own().or_else(injected).or_else(|| self.steal())
+            own().or_else(injected).or_else(steal)
         }
     }
 
     /// Takes the back half of the first non-empty queue after ours, and runs from it.
-    fn steal(&self) -> Option<Queued> {
+    fn steal(&self) -> Option<Queued>
+        panics_only_if { ⊥ }
+    {
         let count = self.shared.workers.len();
         if self.index >= count {
             return None;
         }
         for k in 1..count {
             let Some(victim) = self.shared.workers.get(steal::victim(self.index, k, count)) else { continue };
-            let stolen = {
+            let mut stolen = {
                 let mut queue = victim.queue.lock();
                 let keep = steal::kept(queue.len());
                 queue.split_off(keep)
             };
             if !stolen.is_empty() {
                 let mut own = self.own.queue.lock();
-                own.extend(stolen);
+                // `append`, not `extend`, whose panic clause asks about the iterator it is given.
+                own.append(&mut stolen);
                 return own.pop_front();
             }
         }
         None
     }
 
-    fn has_work(&self) -> bool {
+    fn has_work(&self) -> bool
+        panics_only_if { ⊥ }
+    {
         !self.shared.injector.lock().is_empty()
             || !self.own.submissions.lock().is_empty()
-            || self.shared.workers.iter().any(|worker| !worker.queue.lock().is_empty())
+            || self.shared.workers.iter().any(|worker| panics_only_if { ⊥ } { !worker.queue.lock().is_empty() })
     }
 
     fn park(&self) {
@@ -167,14 +174,21 @@ impl Local {
     }
 }
 
-/// One worker's thread, until the runtime stops. Returns its driver so `run` can close it.
-fn work(index: usize, own: Arc<Remote>, shared: Arc<Shared>) {
+/// One worker's thread, until `stopped` gives a value, which it returns.
+fn work<T, S>(index: usize, own: Arc<Remote>, shared: Arc<Shared>, mut stopped: S) -> T
+where
+    S: FnMut(&Shared) -> Option<T> + Unconditional + Drop,
+    T: Drop,
+{
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
     own.notifier.set(driver.notifier()).ok();
     let local: &'static Local = Box::leak(Box::new(Local { index, own, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) }));
     set_current(Some(local));
     let mut ticks: u32 = 0;
-    while local.shared.phase.load(Ordering::Acquire) == RUNNING {
+    let output = loop {
+        if let Some(output) = stopped(&local.shared) {
+            break output;
+        }
         ticks = ticks.wrapping_add(1);
         let fair = ticks % FAIRNESS_INTERVAL == 0;
         if fair {
@@ -184,10 +198,14 @@ fn work(index: usize, own: Arc<Remote>, shared: Arc<Shared>) {
             Some(task) => task.run(),
             None => local.park(),
         }
-    }
+    };
     set_current(None);
-    // Only this thread can close its ring.
-    local.driver.borrow_mut().close();
+    // Only this thread can close its ring. Nothing borrows the driver between polls; were it
+    // borrowed, the ring would stay open, leaked with the rest of the worker's state.
+    if let Ok(mut driver) = local.driver.try_borrow_mut() {
+        driver.close();
+    }
+    output
 }
 
 /// Runs `future` on `workers` threads (the caller's among them) and returns its output once
@@ -210,16 +228,19 @@ where
     // Worker 0 is this thread. With no workers nothing could run the future: a caller's error.
     let Some(first) = shared.workers.first().cloned() else { panic!("ratio: a runtime needs a worker") };
 
-    let stopper = shared.clone();
-    let (root, mut handle) = task::joined(async move {
-        let output = future.await;
+    // The root's output, put here before the phase moves on: `run`'s own worker stops when
+    // it can take it, so it has it by construction.
+    let output = Arc::new(Mutex::new(None));
+    let (stopper, sender) = (shared.clone(), output.clone());
+    let root: task::BoxFuture = Box::pin(async move {
+        let value = future.await;
+        *sender.lock() = Some(value);
         stopper.phase.store(STOPPING, Ordering::Release);
         for worker in &stopper.workers {
             if let Some(notifier) = worker.notifier.get() {
                 notifier.notify();
             }
         }
-        output
     });
     shared.injector.lock().push_back(Queued::new(shared.clone(), root));
 
@@ -230,10 +251,11 @@ where
         .skip(1)
         .map(|(index, own)| {
             let (own, shared) = (own.clone(), shared.clone());
-            std::thread::spawn(move || work(index, own, shared))
+            // The other workers stop once the root future is done.
+            std::thread::spawn(move || work(index, own, shared, |shared: &Shared| (shared.phase.load(Ordering::Acquire) != RUNNING).then_some(())))
         })
         .collect();
-    work(0, first, shared.clone());
+    let output = work(0, first, shared.clone(), |_: &Shared| output.lock().take());
     for thread in threads {
         thread.join();
     }
@@ -245,11 +267,7 @@ where
         let leftover: Vec<Queued> = worker.queue.lock().drain(..).collect();
         drop(leftover);
     }
-
-    match Pin::new(&mut handle).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => unreachable!("ratio: the runtime stopped before its root future finished"),
-    }
+    output
 }
 
 /// Spawns `future` onto the current runtime. Panics off a worker thread.
