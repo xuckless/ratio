@@ -3,7 +3,12 @@
 // Like examples/echo, each connection reads at most 16384 bytes and writes them
 // all back before it reads again.
 //
-//   cc -O2 -pthread -o epoll_echo epoll_echo.c && ./epoll_echo PORT THREADS
+//   cc -O2 -pthread -o epoll_echo epoll_echo.c && ./epoll_echo PORT THREADS [READS]
+//
+// READS, if given, caps the reads per readiness event: a connection that still has data
+// waits for the next epoll_wait, behind the others ready (level-triggered), so service is
+// round-robin. Without it a connection is served until it would block, which is unfair
+// under pipelined load (bench/README.md, "spread").
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -29,7 +34,7 @@ typedef struct {
     char buf[BUF];
 } Conn;
 
-static int port;
+static int port, reads; // reads: the cap per readiness event, 0 for none
 
 static void die(const char *what) { perror(what); exit(1); }
 
@@ -49,12 +54,13 @@ static int listener(void) {
 // Write what is pending, then read and write until the socket would block.
 // Returns the epoll events to wait for next, or 0 to close.
 static unsigned serve(Conn *c) {
-    for (;;) {
+    for (int done = 0;; done++) {
         while (c->off < c->len) {
             ssize_t n = write(c->fd, c->buf + c->off, c->len - c->off);
             if (n < 0) return errno == EAGAIN ? EPOLLOUT : 0;
             c->off += n;
         }
+        if (done == reads && reads) return EPOLLIN;
         ssize_t n = read(c->fd, c->buf, BUF);
         if (n < 0) return errno == EAGAIN ? EPOLLIN : 0;
         if (n == 0) return 0;
@@ -99,10 +105,11 @@ static void *worker(void *unused) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) { fprintf(stderr, "usage: epoll_echo PORT THREADS\n"); return 2; }
+    if (argc != 3 && argc != 4) { fprintf(stderr, "usage: epoll_echo PORT THREADS [READS]\n"); return 2; }
     signal(SIGPIPE, SIG_IGN); // a client that closes mid-echo must not kill the server
     port = atoi(argv[1]);
     int threads = atoi(argv[2]);
+    reads = argc == 4 ? atoi(argv[3]) : 0;
     pthread_t t;
     for (int i = 1; i < threads; i++) pthread_create(&t, NULL, worker, NULL);
     printf("epoll_echo: listening on 127.0.0.1:%d with %d threads\n", port, threads);

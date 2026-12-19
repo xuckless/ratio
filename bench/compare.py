@@ -7,9 +7,10 @@ DIR holds ratio_echo, epoll_echo, tokio_echo, monoio_echo, driver_echo and echo_
 README.md, "Reproduce"). Each point is a block: WARM seconds of every CPU spinning (the package
 drops to its sustained power after about 28 s), then ROUNDS rounds; round r runs the servers in
 an order rotated by r, so a slow drift in clock state hits all of them. driver_echo has one
-thread, so it runs only at 1 worker. Each run's server CPU is read from /proc and from
+thread, so it runs only at 1 worker. epoll-r1 and epoll-r4 are epoll capped at 1 or 4 reads per
+readiness event, fair baselines. Each run also records echo_load's spread (fairness). Each run's server CPU is read from /proc and from
 `perf stat -p` (task-clock, user cycles). Servers are started here and killed by PID. Ports
-8050-8099. A summary of medians goes to stderr.
+8100-8149. A summary of medians goes to stderr.
 """
 import glob, os, signal, socket, statistics, subprocess, sys, threading, time
 
@@ -27,6 +28,9 @@ SERVERS = {
     "ratio": ("ratio_echo", [], True),
     "lease": ("ratio_echo", ["lease"], True),
     "epoll": ("epoll_echo", ["{w}"], True),
+    # Fair epoll: at most 1 or 4 reads per readiness event, then round-robin.
+    "epoll-r1": ("epoll_echo", ["{w}", "1"], True),
+    "epoll-r4": ("epoll_echo", ["{w}", "4"], True),
     "tokio": ("tokio_echo", ["{w}"], True),
     "monoio": ("monoio_echo", ["{w}"], True),
     "driver": ("driver_echo", ["l"], False),
@@ -79,9 +83,9 @@ def perf_read(path):
 
 
 print("server,workers,mode,conns,size,round,MBps,msgs,p50_us,p99_us,client_cores,server_cores,"
-      "perf_cpu_ms,cpu_ms_MB,ucyc_k_MB,freq_srv_mhz,freq_max_mhz,pkg_c", flush=True)
+      "perf_cpu_ms,cpu_ms_MB,ucyc_k_MB,freq_srv_mhz,freq_max_mhz,pkg_c,spread", flush=True)
 rows = []
-port = 8050
+port = 8100
 started = []
 perf_out = f"{D}/perf-{os.getpid()}.csv"
 try:
@@ -122,7 +126,7 @@ try:
                     fsrv = f[2] if workers == 1 else statistics.mean(f)
                     row = [n, workers, mode, conns, size, r, *v[3:7], round(float(v[7]) / RUN, 2), round(used, 2),
                            round(clock), round(clock / mb, 4), round(cycles / mb / 1000, 1),
-                           round(fsrv / 1000), round(max(f) / 1000), sample["t"]]
+                           round(fsrv / 1000), round(max(f) / 1000), sample["t"], float(v[8])]
                     rows.append(row)
                     print(",".join(map(str, row)), flush=True)
                     time.sleep(0.3)
@@ -148,8 +152,8 @@ for workers in PLACEMENT:
             got = [x for x in rows if x[:5] == [n, workers, mode, conns, size]]
             if not got:
                 continue
-            col = {"MBps": 6, "p50": 8, "p99": 9, "cpu_ms_MB": 13, "ucyc_k_MB": 14}
+            col = {"MBps": 6, "p50": 8, "p99": 9, "cpu_ms_MB": 13, "ucyc_k_MB": 14, "spread": 18}
             g = {k: [float(x[i]) for x in got] for k, i in col.items()}
             print(f"  {n:7} MB/s {cell(g['MBps'], lambda a: f'{a:.0f}')}  p50/p99 {statistics.median(g['p50']):.0f}/"
                   f"{statistics.median(g['p99']):.0f}  ms/MB {cell(g['cpu_ms_MB'], lambda a: f'{a:.3f}')}  "
-                  f"ucyc k/MB {statistics.median(g['ucyc_k_MB']):.0f}", file=sys.stderr)
+                  f"ucyc k/MB {statistics.median(g['ucyc_k_MB']):.0f}  spread {cell(g['spread'], lambda a: f'{a:.2f}')}", file=sys.stderr)

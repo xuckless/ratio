@@ -35,6 +35,23 @@ Server CPU per MB echoed, from `perf stat -p` on the server over each run: task-
 
 At 1 worker every server keeps its pinned CPU busy the whole run (task-clock is 2.5 s of 2.5 s; `/proc` shows only 0.76 of it, the rest is the loopback's softirq work charged to the task), so there task-clock per MB is just the inverse of throughput and the user-cycles column is the one that tells the servers apart.
 
+**Fairness (spread).** A later session (at e5e441b, the same binaries' code, `compare.py` as above plus two fair epoll variants, results in `results-spread.csv`) recorded `echo_load`'s spread: the most bytes one connection got echoed in the window over the fewest, median [min–max] of 5. 1.00 is perfectly even; inf means a connection got nothing. `epoll-r1` and `epoll-r4` are `epoll_echo` capped at 1 or 4 reads per readiness event, then round-robin (level-triggered): the fair baselines.
+
+| workers | point | ratio | lease | epoll | epoll-r1 | epoll-r4 | tokio | monoio | driver |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 64 × 16 KB spread | 1.06 | 1.04 | **1.83** [1.76–2.60] | 1.07 | 1.05 | **1.29** [1.07–2.06] | 1.07 | 1.07 |
+| 1 | 512 × 200 KB spread | 1.10 | 1.09 | **40.8** [23.0–45.0] | 1.03 | 1.06 | **53.3** [37.4–74.8] | 1.01 | 1.03 |
+| 1 | 64 × 16 KB MB/s, ms/MB | 3454, 0.290 | 3610, 0.277 | 5109, 0.196 | 3803, 0.263 | 4326, 0.231 | 5187, 0.193 | 3635, 0.275 | 3666, 0.273 |
+| 1 | 512 × 200 KB MB/s, ms/MB | 2328, 0.431 | 2423, 0.414 | 4837, 0.207 | 2246, 0.447 | 3032, 0.331 | 4291, 0.234 | 2206, 0.456 | 2129, 0.471 |
+| 1 | latency spread | 1.00 | 1.00 | 1.18 | 1.17 | 1.20 | 1.01 | 1.00 | 1.00 |
+| 28 | 64 × 16 KB spread | 1.32 | 1.30 | 1.53 | 1.35 | 1.52 | 1.35 | 1.37 | — |
+| 28 | 512 × 200 KB spread | 2.57 | 2.64 | 2.95 | 2.62 | 2.47 | 2.36 | 2.61 | — |
+| 28 | latency spread | 1.28 | 1.15 | 1.53 | 1.47 | 1.47 | 1.13 | 1.56 | — |
+
+- **At 1 worker, epoll's and tokio's throughput comes partly from unfairness.** epoll reads a connection until it would block and tokio runs a connection's task as long as it has budget; under pipelined load both serve some connections 40–53× more than others at 512 × 200 KB, and 1.3–1.8× at 64 × 16 KB. ratio, lease, monoio and the driver echo stay within 1.10.
+- **The fair floor** is epoll capped like ratio: `epoll-r4` (4 reads per turn, like ratio's cap of 4) costs 0.231 and 0.331 ms/MB at 1 worker; ratio costs 0.290 and 0.431 (+26%, +30%), lease 0.277 and 0.414 (+20%, +25%). One read per turn (`epoll-r1`) costs what monoio and the driver echo do (FIFO service): 0.263 and 0.447.
+- **At 28 workers** every server's spread is 1.1–3.0, epoll's not far from the others', and the fair variants move about what epoll does: the uneven spread there comes from how connections land on workers, not from per-connection service order.
+
 **Noise.** Two medians are called different below only when their [min–max] ranges don't overlap. Within noise: lease and monoio and driver at 1 w × 64 × 16 KB (3609–3639 against 3635); monoio and driver latency at 1 w; epoll and tokio at 28 w × 64 × 16 KB, and at 28 w × 512 × 200 KB (ranges overlap); ratio and lease at both 28 w throughput points; ratio and lease p50 at 28 w.
 
 **Who wins.**
@@ -47,7 +64,7 @@ At 1 worker every server keeps its pinned CPU busy the whole run (task-clock is 
 
 **Since 3f694ba.** ratio: 1 w +14% (64 × 16 KB, 3050 → 3486) and +23% (512 × 200 KB, 1888 → 2328), from cap-4; 28 w +5–6%; 1 w latency 354 / 424 → 371 / 429, the cap's cost in ping-pong. epoll and tokio came out 12–15% lower at 1 w × 64 × 16 KB than in that quieter session (about the same at 512 × 200 KB), so part of the move from 51% to 67% of tokio there is the machine; 39% → 48% of epoll at 512 × 200 KB is ratio's own.
 
-**What is left.** At 1 worker ratio and lease are where a bare io_uring echo is (driver, monoio), so the gap to epoll and tokio is mostly on the kernel side: io_uring's per-op path and serving ~60 sockets per batch instead of one socket until it would block; the cap of 4 (#23) is about 11% of ratio's CPU, and `uring_proto e` (depth-first, no cap) reaches epoll. On the user side lease still spends 241k cycles per MB to the driver echo's 20: the locks per op (#2, #24), wakers (#25), parking (#4) and the op cells (#5). At 28 workers, stealing a busy worker's last task (#1, −16–18%) and the lock per op under contention add to that. Each is accounted, with its cost, in `docs/THROUGHPUT_NERFS.md` ("The account").
+**What is left.** At 1 worker ratio and lease are where a bare io_uring echo is (driver, monoio), so the gap to epoll and tokio is mostly on the kernel side: io_uring's per-op path and serving ~60 sockets per batch instead of one socket until it would block; the cap of 4 (#23) is the price of fairness: epoll and tokio are faster at 1 worker partly by being unfair (Fairness, above), and an epoll capped like ratio (`epoll-r4`) is the fair floor, 20–23% below ratio's CPU per MB. `uring_proto e` (depth-first, no cap) only looked like it reached epoll: it serves a few connections and starves the rest (`PROFILE.md`, "At 4e71b99"). On the user side lease still spends 241k cycles per MB to the driver echo's 20: the locks per op (#2, #24), wakers (#25), parking (#4) and the op cells (#5). At 28 workers, stealing a busy worker's last task (#1, −16–18%) and the lock per op under contention add to that. Each is accounted, with its cost, in `docs/THROUGHPUT_NERFS.md` ("The account").
 
 ## Superseded: comparison at 3f694ba
 
