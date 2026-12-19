@@ -171,3 +171,25 @@ ECHO_QUICKACK=1 taskset -c 16-27 /tmp/echo_load latency 7100 64 16384 8 2
 # prints: mode conns size MB/s msgs/s p50_us p99_us client_cpu_s
 kill %1
 ```
+
+## vs tokio and monoio
+
+`tokio_echo/` (tokio 1.54, multi-thread runtime, a task per connection) and `monoio_echo/` (monoio 0.2, io_uring, one runtime and one `SO_REUSEPORT` listener per thread) are minimal echo servers taking `PORT WORKERS`. Build each with `cargo build --release` in its folder. Each reads into a **16 KB** buffer and `write_all`s it back; ratio and epoll read **4 KB** at a time, so the Rust servers make a quarter of the system calls at 16 KB and up. That alone may explain much of the gap below. monoio doesn't steal work: a connection stays on the thread whose listener accepted it. ratio and tokio steal.
+
+Only tokio and monoio were run here, twice each, with `echo_load` and the same placement and windows as above, one server at a time (every run is in `results-vs-tokio.csv`). The ratio and epoll columns are the latest numbers above, not re-run: throughput from the lock-cut table (ratio at 7f90772, epoll from the same runs), latency from the main tables (the scheduler fix, 13bac6e). Throughput in MB/s; latency is the ping-pong workload, p50 / p99 in µs. The tokio and monoio cells give run 1, run 2.
+
+| workers | point | ratio | epoll | tokio (2 runs) | monoio (2 runs) |
+|---:|---|---:|---:|---:|---:|
+| 1 | 64 × 16 KB MB/s | 2518 | 4101 | 5120, 4970 | 3613, 3579 |
+| 1 | 512 × 200 KB MB/s | 1534 | 3692 | 4326, 4209 | 2211, 2221 |
+| 1 | 64 × 16 KB p50 / p99 | 980 / 1107 | 386 / 806 | 322 / 374, 325 / 382 | 272 / 314, 280 / 326 |
+| 1 | 512 × 200 KB p50 / p99 | 126288 / 129946 | 33102 / 34166 | 11875 / 88349, 11919 / 88445 | 54665 / 58054, 56996 / 60361 |
+| 28 | 64 × 16 KB MB/s | 4873 | 9647 | 16777, 15069 | 16618, 9875 |
+| 28 | 512 × 200 KB MB/s | 5265 | 10823 | 15025, 11037 | 14159, 10822 |
+| 28 | 64 × 16 KB p50 / p99 | 254 / 948 | 155 / 514 | 112 / 333, 150 / 375 | 170 / 418, 170 / 415 |
+| 28 | 512 × 200 KB p50 / p99 | 23415 / 55055 | 10187 / 13846 | 5274 / 11159, 8103 / 16026 | 11206 / 14625, 11162 / 14822 |
+
+- **tokio wins nearly everywhere**: 2–3× ratio's throughput at every point, and lower p50 and p99, except its one-worker p99 at 512 × 200 KB (88 ms against a 12 ms p50: one worker serves some connections far less often than others).
+- **monoio** beats ratio everywhere and ties tokio at 28 workers on throughput, but with one worker it moves 30–50% less than tokio. Its latency is the most even (p99 close to p50).
+- **ratio is last at every point.** The 4 KB reads explain part of the gap to the Rust servers (they also beat epoll, which reads 4 KB too); the rest is ratio's per-op cost, described above.
+- At 28 workers the machine's fast and slow states (see "Caveat at 28 workers") show here too: the second tokio and monoio runs are up to 40% below the first. The ratio and epoll numbers above are from the slow state, so the 28-worker comparison favours tokio and monoio.
