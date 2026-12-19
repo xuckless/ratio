@@ -1,10 +1,46 @@
 # Where ratio's echo spends its CPU (1 worker, 64 conns × 16 KB)
 
+## At 88ef96f, 16 KB reads (2026-12-19)
+
+The same point as below, on main after the four-server comparison (`README.md`): server on CPU 2, `echo_load` on CPUs 16–27, 64 connections pipelining 16 KB messages, all servers reading 16 KB. Builds as in `README.md`, "Reproduce".
+
+**Short version.** The server's core is saturated (`perf stat` task-clock 100% of the window). 77–78% of ratio's CPU is kernel time, and per byte it is the same as monoio's: both io_uring servers spend 0.19 ms of system time per MB echoed, epoll 0.15. All of ratio's deficit against monoio is user time, 0.055 ms per MB against 0.006, and half of that is the driver's two copies (`THROUGHPUT_NERFS.md` #3). Syscalls are not the problem: both io_uring servers make one `io_uring_enter` per about 30 messages. What the kernel side does lose is locality: each socket is touched once per batch of about 60 ops, and handling a socket's ops back to back instead gained 15–54% in a change held back for the owner (`README.md`, "io_uring features and submission order").
+
+Where ratio's CPU goes at this point:
+
+| share of all CPU | what | on the nerfs list? |
+|---:|---|---|
+| 77% | kernel: TCP over loopback and io_uring, the same per byte as monoio | no; see the submission order |
+| 11% | `__memmove_avx_unaligned_erms`: `ratio_driver_take` 26.5% of user cycles, `ratio_driver_push` 20.8% | #3 |
+| 5% | `os::lock::word::give` 14.8% and `acquire` 7.7% of user cycles: 9 lock pairs per op | #2, #4 |
+| 2% | reference counts: `TaskRef::waker` 5.2%, `Arc` drops 3.1%, `wake_by_ref` 1.5% | #5, #8, and the waker per op |
+| 5% | the rest: the echo's and `net`'s futures, `Op` and task bookkeeping, slab, scheduler, the driver's own C | mostly #2, #7, #11, #12 |
+
+The user cycles (22–23% of the total, from `perf stat` and `/proc/PID/stat`) are from `perf record -e cpu_core/cycles/u -c 100000`, 7k samples; the copy's callers from a `--call-graph dwarf` run. `rattle_copy` (the echo's `resize` after a short read, #6) is 1.2%.
+
+**Lock pairs per op** (gdb on `os::lock::acquire`, 1 connection, 1362 ops): `Queued::run` 2, `Op::poll` 2 (inlined into `transfer`), `Queue::pop` 1, `wake_by_ref` 1, `complete` 1, `Drop for Op` 1, `poll_io`'s queue push 1: 9. At cd4e7c0 there were 11: worker 0's stop check took the root's output mutex on every turn of its loop, twice per op at one connection, once per task run under load. 88ef96f reads the phase first. That was the only per-op cost found that is on nobody's list; it is about 1% of user cycles, and its gain is within noise (3005 → 3055 MB/s, 1877 → 1891).
+
+**Syscalls per 16 KB message echoed** (an `LD_PRELOAD` counter on `syscall`, `read`, `write`, `send` and `recv`, over one 2.5 s run each):
+
+| server | `io_uring_enter` | SQEs | SQEs per enter | other |
+|---|---:|---:|---:|---|
+| ratio | 0.034 | 2.07 | 60 | none |
+| monoio | 0.033 | 2.09 | 64 | none |
+| epoll | – | – | – | 1.06 `read`, 1.00 `write` (plus `epoll_wait`, not counted) |
+
+No enter waits: each finds completions ready. A temporary counter in `uring.c` found no CQ overflow at 64 × 16 KB or 512 × 200 KB (at most 64 CQEs ready per enter at 64 connections, 147 enters in 10000 above 64 at 512).
+
+**Per MB echoed** (`/proc/PID/stat`, same runs): ratio 0.055 ms user + 0.188 ms system, monoio 0.006 + 0.189, epoll 0.004 + 0.149.
+
+Commands, besides those below: the counter is `syscount.c`, read before and after `echo_load`; the gdb script breaks on `os::lock::acquire`, prints `bt 4` and continues.
+
+## At 1cfe09a, 4 KB reads
+
 A profile of `examples/echo` with one worker, under `echo_load` at 64 connections and 16 KB messages, the point where the server saturates its core and ratio moves about half of epoll's bytes (see `README.md`). Profiled at 1cfe09a, with the working tree's uncommitted scheduler changes in `src/` included in the build.
 
 **Short version.** ratio spends about 1.9× epoll's CPU per byte here, and the excess is split roughly in half between user space (54%) and the kernel (46%). In user space, 35% of ratio's cycles are the `lock cmpxchg` in `os::lock::acquire` and `os::lock::word::give`: about 13 uncontended lock pairs per I/O op. The next costs are the driver's two 4 KB `memcpy`s per op (10–13%), reference counting for wakers, tasks and op cells (about 11%), and re-zeroing the read buffer (4–6%). `Vec` allocation per read is not a cost: the buffer is reused, and the only per-op allocation is the op's `Arc` cell. The kernel's share can't be profiled here (see Limits), and it is the bigger lever: removing *all* of ratio's user time would still leave it about 1.4× epoll per byte.
 
-## Tools
+### Tools
 
 - `valgrind`, `bpftrace` and `ltrace` are not installed.
 - `perf` works when the event is named explicitly and kept to user space. `perf_event_paranoid` is 2, so the default `cycles` event (which includes the kernel) is refused, as is `-g` unless `--user-callchains` is given:
@@ -15,7 +51,7 @@ A profile of `examples/echo` with one worker, under `echo_load` at 64 connection
 - The server runs on CPU 2 (a P-core), so the event is `cpu_core/...`.
 - Every Rattle build of the echo has the same GNU build ID, so `perf report` on a second binary can resolve its symbols from the first one's copy in perf's build-ID cache, and print nonsense. Run `perf buildid-cache -r BINARY` before reporting on another build.
 
-## Commands
+### Commands
 
 ```sh
 S=/tmp/profile   # any scratch dir
@@ -55,7 +91,7 @@ timeout 60 taskset -c 2 gdb -q -batch -x count.gdb --args ./echo 7230 &
 sleep 4; ECHO_QUICKACK=0 taskset -c 16-27 ./echo_load throughput 7230 1 16384 1 1
 ```
 
-## Where the CPU goes overall
+### Where the CPU goes overall
 
 Three runs each, alternating servers, 64 × 16 KB, 2.5 s windows. The machine was in its slower state (see README "Caveat"), so compare within a row pair only.
 
@@ -66,7 +102,7 @@ Three runs each, alternating servers, 64 × 16 KB, 2.5 s windows. The machine wa
 
 Per MB echoed: ratio uses 0.077 user + 0.205 system ticks, epoll 0.004 + 0.141. ratio's total is 1.94× epoll's; of its excess (0.136 ticks/MB), user space is 0.073 and the kernel 0.064. ratio executes about 7300 user instructions (5700 cycles) per 4 KB echoed, epoll about 100.
 
-## Per-op call counts (gdb, 1 connection, 339 ops)
+### Per-op call counts (gdb, 1 connection, 339 ops)
 
 | per op (read or write) | count | where |
 |---|---:|---|
@@ -79,7 +115,7 @@ Per MB echoed: ratio uses 0.077 user + 0.205 system ticks, epoll 0.004 + 0.141. 
 
 The 13 lock pairs per op, by caller: `Queued::run` 3 (`life.with` start, the `future` mutex, `life.with` pend), `Op::poll` 2 (one poll to submit, one to collect), the worker loop and `park` 2 (`Idle`, `submissions`; fewer at 64 connections, where the worker parks less often), `Queue::pop` 1, `Shared::schedule` (queue push) 1, `wake_by_ref` (`life.with` wake) 1, `poll_io` (`submissions`) 1, `op::complete` 1, `Drop for Op` 1.
 
-## Top 10 hotspots
+### Top 10 hotspots
 
 Share of ratio's user cycles, from run 1 (`ratio.data`, 17.8k samples). Run 2 (`ratio-cg.data`) agrees within a few points (give 14.9%, acquire 13.4%, memmove 12.8%, rattle_copy 4.8%). User time is about 27% of ratio's total CPU at this point, so multiply by 0.27 for a share of the whole.
 
@@ -98,7 +134,7 @@ Share of ratio's user cycles, from run 1 (`ratio.data`, 17.8k samples). Run 2 (`
 
 Next: `TaskRef` drop 2.3, `Inner::poll` 2.3, `op::complete` 1.9, `ratio_driver_reap` 1.5, `Drop for Op` 1.5, `Arc` drop 1.1, `ratio_driver_take` 1.0. By group: locks 35%, reference counts (`waker`, `wake_by_ref`, `TaskRef` drop, `Arc` drop, `try_current`'s `Weak` upgrade) about 11%, op bookkeeping (`Op::poll`, `Inner::poll`, `complete`, `Op` drop, `Op::new`, `op_next`) about 11%, driver copies 10–13%, scheduler and slab about 8%, the driver's own C about 7%, the echo future and `net` futures about 7%, zero fill 4–6%.
 
-## Fix ideas, ranked by estimated win
+### Fix ideas, ranked by estimated win
 
 Wins are in user cycles; multiply by about 0.27 for total CPU. None is applied: `src/` and `sys/` were read-only for this profile. Items marked **lead** raise a concurrency, lifetime or proof question for the lead to decide.
 
@@ -115,7 +151,7 @@ Doing 1, 3, 4 and 5 would cut ratio's user time by roughly half, about 13% of it
 
 **The kernel side is the larger lever, and is unprofiled.** ratio's system time per byte is 1.45× epoll's (0.205 against 0.141 ticks/MB) and is 73% of its CPU. Kernel samples need `perf_event_paranoid` ≤ 1 (the owner's `sudo sysctl kernel.perf_event_paranoid=1`). The likeliest cause to test first: ratio submits each `recv` before data has arrived, so io_uring tries it, arms an internal poll, and retries it when data comes, about twice the work of epoll's read of a socket it already knows is ready. Candidates: `IORING_RECVSEND_POLL_FIRST` on recv, or a multishot recv over a provided-buffer ring (which also removes fix 3's copy for reads). Measure by system ticks per MB with `measure.sh`.
 
-## After the lock work (7f90772)
+### After the lock work (7f90772)
 
 Six commits (`README.md`, "Fewer locks per op") applied parts of fixes 1, 4 and 5 below. Same commands, same point, the binaries from before (d734153) and after, run back to back.
 
@@ -147,7 +183,7 @@ What is left of the ideas:
 - **`park` with one worker (2 pairs).** Registering in `Idle` is useless when no other worker could notify; skipping it is a special case for one worker.
 - Fixes 2, 3 and 6 below are untouched (lead's calls).
 
-## Limits
+### Limits
 
 - Kernel time isn't sampled (above); `perf trace` and tracepoints are refused too, so io_uring_enter calls weren't counted.
 - The gdb counts come from 1 connection, where the worker parks after almost every op; at 64 connections the `park` locks (2 of the 13 pairs) happen less often.

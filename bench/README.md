@@ -145,7 +145,7 @@ Another job shared the machine during these runs, so the absolute numbers sit be
 
 - **Kept: buffer reuse.** `push` took a `malloc` per op with data and `take` a `free`. Now buffers come in power-of-two size classes (64 B to 64 MB) and `take` keeps up to 4 MB of freed ones per driver for `push` to reuse. Only a reaped op's buffer goes back, so the kernel never holds a reused one; the copies in and out stay, since they are the safety boundary. +2–5% with one worker, noise with 28. `take` already copies only the bytes that arrived: `op.rt` passes `&mut bytes[..arrived]`.
 - **Dropped: a lock-free `notify`.** A version that counted notifies into the slot with a CAS on a generation|live|count word (close cleared live and waited for the count to drain) measured within ±0.5% of the locked one at every point, so the global lock isn't contended enough to matter, and the lock stays.
-- **Nothing to do: batching.** `push` never enters the kernel; only `wait` does, once per worker loop with everything queued since, so submissions were already batched.
+- **Nothing to do: batching.** `push` never enters the kernel; only `wait` does, once per worker loop with everything queued since, so submissions were already batched. (Batching turned out to cost locality instead: see "io_uring features and submission order".)
 
 So the driver is not where ratio's 2× CPU per byte goes. What's left is in the runtime: a task wake-up through the run queue per 4 KB read or write, and `write_all`'s `Vec` drain and the example's resize.
 
@@ -206,7 +206,44 @@ Another agent's benchmarks shared the machine during part of these runs; the rat
 - **Multishot RECV with a provided-buffer ring: not tried; small expected win.** It saves one SQE and one issue per RECV, but RECVs already complete inline without a poll, so it saves no poll arming, and the driver's copy out of the buffer ring stays (it owns all kernel-visible memory). The whole kernel gap at 64 × 16 KB is about 0.18 µs per 4 KB echoed (1.0 against 0.82 µs); the RECV issue is part of that, so the bound is under 5% of ratio's CPU there, for a new op kind, a buffer ring in the driver, and new `src/net.rt` proofs.
 - **The echo's own loop: nothing wasted.** A read of 0 bytes happens only at end of stream, SENDs are never short, and the 4% partial RECVs (about 1 KB) come from the client's pipelining; epoll's reads see the same.
 
-So the system-time gap is not syscalls, polls or blocking. At 512 connections it is probably locality: epoll reads and writes one socket until it would block, while ratio's ~60-op batches touch 60 different sockets in turn, so each op meets a colder socket; with 64 connections the gap is much smaller. That's a guess until the kernel can be profiled. The bigger lever at 64 × 16 KB is still user time: 0.108 against 0.011 ms/MB, the runtime's per-op work in `PROFILE.md`.
+So the system-time gap is not syscalls, polls or blocking. At 512 connections it is probably locality: epoll reads and writes one socket until it would block, while ratio's ~60-op batches touch 60 different sockets in turn, so each op meets a colder socket; with 64 connections the gap is much smaller. That's a guess until the kernel can be profiled. (Since measured by changing the order: "io_uring features and submission order".) The bigger lever at 64 × 16 KB is still user time: 0.108 against 0.011 ms/MB, the runtime's per-op work in `PROFILE.md`.
+
+## io_uring features and submission order: the order matters, the features don't
+
+Measured at 88ef96f on 2026-12-19, 1 worker unless said, interleaved, 5 rounds, medians, each block after 40 s of load on every CPU so the clock is in its sustained state; server on CPU 2, `echo_load` on 16–27. Profile and syscall counts are in `PROFILE.md` (16 KB section): ratio's kernel time per byte equals monoio's, and both make one `io_uring_enter` per about 60 ops.
+
+**Features, on a bare ring.** To measure io_uring features apart from ratio's runtime, `uring_proto.c` is a one-thread C echo on raw io_uring with the same read-16-KB-then-write-it-all loop, `DEFER_TASKRUN | SINGLE_ISSUER`, and one enter per loop turn; flags switch each feature on (64 × 16 KB, MB/s):
+
+| variant | MB/s | vs plain |
+|---|---:|---:|
+| plain | 3831 | |
+| registered files (`IOSQE_FIXED_FILE`) | 3852 | +0.5% |
+| registered ring fd | 3791 | −1% |
+| `IORING_SETUP_NO_SQARRAY` | 3860 | +0.8% |
+| all three | 3868 | +1% |
+| copies in and out of a driver pool, as ratio's driver (nerf #3) | 3318 | −13% |
+| monoio, same runs | 3779 | −1% |
+| multishot RECV over a provided-buffer ring, 512 × 16 KB (single runs) | 3015–3289 | −15–20% |
+| the same with 4096 buffers (single run) | 2776 | −27% |
+
+- Registered files and ring fd, and dropping the SQ array, are within noise: each saves an `fget` or an indirection per op or per enter, against about 1.5 µs of kernel work per 16 KB echoed.
+- Multishot RECV loses. It reads ahead of what the server can send: with 512 buffers the ring ran dry 451000 times in 2.5 s (each costs a re-arm); with 4096 it never did, but 64 MB of buffers fall out of cache. A provided-buffer ring would also not remove ratio's copy out (`THROUGHPUT_NERFS.md` #3), only change its source.
+- `COOP_TASKRUN` has nothing to add to `DEFER_TASKRUN`, which ratio already uses; batching per loop turn is already in place (60 SQEs per enter).
+- Bare io_uring is as fast as monoio here, so monoio has no hidden trick; ratio is 80% of it, and the copies are most of the difference (−13%).
+
+**Submission order.** What does matter is the order sockets are served in. A ring that submits everything once per loop turn serves each socket once per batch of about 60, so the socket's next op meets cold socket state and a cold buffer; epoll's server reads and writes one socket until it would block. In `uring_proto`, entering after each completion and handling what that completes first (`e`) gave 3825 → 5626 MB/s at 64 × 16 KB and 2292 → 6024 at 512 × 200 KB, while entering as often but keeping FIFO order (`q`) *lost* (3563, 2125). But unbounded, it is a monopoly: per-connection bytes ran from 0 to 3.9 GB (`echo_load` counts only the total). epoll's 512 × 200 KB lead has some of the same: its connections moved 3.6 to 141 MB each in a run where monoio's moved 11.4–11.5 MB.
+
+Applied to ratio (a change held back for the owner, **not on main**): after a task run that submitted, the worker enters the ring at once, and if that wakes the task just run, it goes to the front of the queue, at most `FRONT_RUNS` runs of it in a row. MB/s, interleaved:
+
+| point | main | `FRONT_RUNS` 4 | `FRONT_RUNS` 16 | monoio | tokio | epoll |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 w, 64 × 16 KB | 3055 | 3520 (+15%) | 3699 (+21%) | 3649 | 5214 | 5104 |
+| 1 w, 512 × 200 KB | 1891 | 2360 (+25%) | 2919 (+54%) | 2245 | 4276 | 4817 |
+| 28 w, 64 × 16 KB | 8404 (9.4 cores) | 9055 (+8%, 8.0 cores) | 9135 (+9%, 8.1) | 9995 (6.9) | 10194 (6.3) | |
+
+Fairness (per-connection bytes, max/min, single runs, 64 / 512 connections): main 1.07 / 1.09, 4 runs 1.05 / 1.14, 16 runs 1.15 / 1.50, 64 runs 2.0 / 4.3; putting every woken task in front, with no bound, starved connections outright (0 MB). Costs: one more `io_uring_enter` per task run that submitted, and in the 64 × 16 KB ping-pong (latency) workload, where a read after a write never completes on submit, about −5% throughput and p50 333 → 356 µs, p99 388 → 397 µs (`FRONT_RUNS` 4, single runs). The bound and the latency cost are scheduling-policy choices, so they are the owner's; the change passes the proofs, the tests 10× and the echo stress.
+
+The base of these numbers (main, 88ef96f) is the four-server table above within noise: its one change, worker 0 no longer locking the root's output on every turn, took the lock pairs per op from 11 to 9 at one connection and measured 3005 → 3055 and 1877 → 1891 MB/s.
 
 ## Notes
 
