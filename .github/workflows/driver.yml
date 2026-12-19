@@ -1,0 +1,84 @@
+# libratio_driver, alone: builds the C driver with sys/Makefile and runs its contract tests
+# (sys/CONTRACT.md) and a short fuzz run under ASan and UBSan. No Bazel, no Rattle.
+name: driver
+
+on:
+  push:
+    paths: ["sys/**", ".github/workflows/driver.yml"]
+  pull_request:
+    paths: ["sys/**", ".github/workflows/driver.yml"]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The io_uring backend needs Linux 6.10+ (IORING_ACCEPT_DONTWAIT) and io_uring enabled.
+      # On an older or locked-down kernel the test steps show as skipped, not passed.
+      - name: Check the kernel
+        id: kernel
+        run: |
+          release=$(uname -r)
+          disabled=$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 0)
+          echo "kernel $release, kernel.io_uring_disabled=$disabled"
+          if printf '6.10\n%s\n' "${release%%-*}" | sort -V -C && [ "$disabled" = 0 ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::kernel $release (io_uring_disabled=$disabled) can't run the io_uring backend; tests skipped"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the libraries
+        run: make -C sys
+      - name: driver_test (gcc)
+        if: steps.kernel.outputs.ok == 'true'
+        run: make -C sys test
+      - name: driver_test (clang, ASan + UBSan)
+        if: steps.kernel.outputs.ok == 'true'
+        run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+      - name: driver_test (clang, TSan)
+        if: steps.kernel.outputs.ok == 'true'
+        run: make -C sys test OUT=build/tsan CC=clang CFLAGS='-O1 -g -fsanitize=thread'
+      - name: Fuzz for 60 s (ASan + UBSan)
+        if: steps.kernel.outputs.ok == 'true'
+        run: make -C sys fuzz FUZZ_TIME=60
+
+  # Ready for the backends: turn each on once its file exists (sys/CONTRACT.md, "Writing a backend").
+  macos:
+    if: false # until sys/kqueue.c exists
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C sys CC=clang
+      - run: make -C sys test CC=clang
+      - run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+      # Apple's clang has no libFuzzer; Homebrew's llvm does.
+      - run: brew install llvm && make -C sys fuzz FUZZ_CC="$(brew --prefix llvm)/bin/clang" FUZZ_TIME=60
+
+  freebsd:
+    if: false # until sys/kqueue.c exists
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          prepare: pkg install -y gmake
+          run: |
+            gmake -C sys CC=clang
+            gmake -C sys test CC=clang
+            gmake -C sys fuzz FUZZ_CC=clang FUZZ_TIME=60
+
+  windows:
+    if: false # until sys/iocp.c exists, and driver_test's fixtures are ported (sys/CONTRACT.md, "Conformance")
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          install: make mingw-w64-clang-x86_64-clang
+      - run: make -C sys CC=clang
+      - run: make -C sys test CC=clang
