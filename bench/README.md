@@ -1,4 +1,42 @@
-# Echo benchmark: ratio against a plain epoll server
+# Echo benchmark: ratio against epoll, tokio and monoio
+
+## Current comparison (main at 3f694ba, one session)
+
+Four echo servers, all reading **16 KB** at a time and writing it all back: ratio's `examples/echo`; `epoll_echo.c` (one `SO_REUSEPORT` listener and level-triggered epoll loop per thread); `tokio_echo/` (tokio 1.54, multi-thread runtime, a task per connection, work stealing); `monoio_echo/` (monoio 0.2, io_uring, one runtime and `SO_REUSEPORT` listener per thread, no stealing). Builds: `bazel build -c opt //examples/echo` (bazel-bin is `k8-opt`, rustc `opt-level=3`), `cc -O2` for `epoll_echo` and `echo_load`, `cargo build --release` (LTO) for the Rust servers.
+
+**How it was run.** `bench/compare.py`, one session on 2026-12-19, nothing else heavy running. Every point runs 5 rounds; each round runs all four servers back to back, in an order rotated by one each round, so drift in the machine's clock state hits all four equally. Client, windows (0.5 s warm-up, 2 s measured) and CPU placement as in Method below: 1 worker = server on CPU 2 (P-core), `echo_load` with 8 threads on the E-cores 16–27; 28 workers = nobody pinned. Every run is in `results-compare.csv`. Cells are median [min–max] of 5; throughput in MB/s, latency is the ping-pong workload with `TCP_QUICKACK`, p50 / p99 in µs (ranges in the CSV).
+
+| workers | point | ratio | epoll | tokio | monoio |
+|---:|---|---:|---:|---:|---:|
+| 1 | 64 × 16 KB MB/s | 3050 [2908–3072] | **5926** [5713–6024] | 5913 [5499–6167] | 3715 [3602–3760] |
+| 1 | 512 × 200 KB MB/s | 1888 [1872–1906] | **4856** [4825–4883] | 4260 [4256–4309] | 2243 [2204–2272] |
+| 1 | 64 × 16 KB p50 / p99 µs | 354 / 424 | 295 / 610 | 325 / 376 | **278 / 318** |
+| 28 | 64 × 16 KB MB/s | 8423 [8349–11173] | **10496** [10355–10533] | 10228 [10066–10303] | 9952 [9833–9988] |
+| 28 | 512 × 200 KB MB/s | 9646 [9175–9704] | **11902** [11647–11971] | 11018 [10960–12182] | 10838 [10669–11140] |
+| 28 | 64 × 16 KB p50 / p99 µs | 176 / 415 | 163 / **392** | **149** / 403 | 167 / 408 |
+
+Server CPU (cores, median): at 1 worker all four use 0.6–0.8 of their one core; at 28 workers ratio uses about 9 cores against 5–7.5 for the other three, for less throughput.
+
+**Who wins.**
+
+- **1 worker, throughput: epoll and tokio, by a lot.** ratio moves 51% of their bytes at 64 × 16 KB and 39% of epoll's (44% of tokio's) at 512 × 200 KB. monoio is the closest: ratio is at 82–84% of it.
+- **1 worker, latency: monoio**, then tokio. ratio's p50 is 20% above epoll's and 27% above monoio's; its p99 (424 µs) beats epoll's (610) but trails tokio (376) and monoio (318).
+- **28 workers, throughput: epoll, then tokio and monoio within 3–9% of it.** ratio is last at 80–81% of epoll, 82–88% of tokio and 85–89% of monoio, while using the most CPU.
+- **28 workers, latency: close to a tie.** p99 is 392–415 µs for all four (ratio worst, by 2–6%); ratio's p50 is 18% above tokio's.
+
+The remaining gap is probably ratio's per-op user-space cost (about 13 lock pairs per op, the driver's copy per op, refcounts) and the deliberate safety and provability costs listed in `docs/THROUGHPUT_NERFS.md`, as profiled in `bench/PROFILE.md`.
+
+**Machine state and fairness.**
+
+- Governor `performance` on every CPU, turbo on (`intel_pstate/no_turbo` = 0), max 5.3 GHz (P) / 4.2 GHz (E). Package temperature 56–64 °C at 1 worker and 52–57 °C at 28; no thermal throttling seen.
+- Turbo budget is what made earlier sessions disagree. With all cores loaded, the first ~1 minute after idle runs fast and then drops to a sustained state: in a side check, epoll at 28 workers did 18130 MB/s (64 × 16 KB) in its first run and 11190 a minute later, and ratio 15050 then 8890. This sweep ran the 1-worker points first, so every 28-worker run was in the sustained state (all-core mean `scaling_cur_freq` 3.5–3.9 GHz); ratio's 11173 MB/s maximum at 28 × 64 × 16 KB is its round-0 run, the first after the switch. The old vs-tokio table mixed the two states.
+- The `scaling_cur_freq` of CPU 2 sampled mid-run at 1 worker read anything from 0.8 to 5.4 GHz, so it says little; the 1-worker ranges are tight (within ±6%) regardless.
+- Load generator: at 1 worker `echo_load` used 1.1–2.2 cores of its 12 E-cores, so it is not the limit. At 28 workers it used 5–7 of its 8 threads (7 at 512 × 200 KB), sharing the machine with the server. Raising it to 16 threads didn't help: it *lowered* every server's throughput (epoll 12392 → 8472, ratio 10393 → 5362 MB/s at 512 × 200 KB) because client and server then fight for the same 28 threads. So at 28 workers the numbers are machine-bound as much as server-bound, which compresses the gaps between servers; the ranking is consistent across all 5 rounds.
+- The machine had swap in use and some background I/O wait during the session; it hit all four servers alike through the interleaving.
+
+## Older runs: ratio against epoll at 4 KB reads (superseded)
+
+Everything from here down was measured at 4 KB reads, before later runtime changes, and in sessions whose clock state differed; the table above supersedes its numbers. It is kept for the history of the fixes and the method details.
 
 ratio's `examples/echo` against `epoll_echo.c`, a C server with one SO_REUSEPORT listener and one level-triggered epoll loop per thread. Both read at most 4096 bytes per connection and write them all back before reading again, and neither sets `TCP_NODELAY`.
 
@@ -188,6 +226,8 @@ cc -O2 -pthread -o /tmp/echo_load bench/echo_load.c
 python3 bench/run.py /tmp/ratio_echo /tmp/epoll_echo /tmp/echo_load 5 > results.md
 ```
 
+For the current four-server table, put `ratio_echo`, `epoll_echo`, `echo_load` and the two Rust binaries (from `target/release/`) in one folder and run `python3 bench/compare.py DIR 5 > bench/results-compare.csv` (about 7 minutes).
+
 `run.py` starts both servers (ports 7150–7153), runs the sweep (about 25 minutes), kills the servers by PID, and prints every run as CSV followed by the tables above. Its CPU placement assumes CPUs 16–27 exist; edit `PLACEMENT` for another machine. One point by hand:
 
 ```sh
@@ -197,34 +237,3 @@ ECHO_QUICKACK=1 taskset -c 16-27 /tmp/echo_load latency 7100 64 16384 8 2
 kill %1
 ```
 
-## vs tokio and monoio
-
-`tokio_echo/` (tokio 1.54, multi-thread runtime, a task per connection) and `monoio_echo/` (monoio 0.2, io_uring, one runtime and one `SO_REUSEPORT` listener per thread) are minimal echo servers taking `PORT WORKERS`. Build each with `cargo build --release` in its folder. Each reads into a **16 KB** buffer and `write_all`s it back. monoio doesn't steal work: a connection stays on the thread whose listener accepted it. ratio and tokio steal.
-
-`examples/echo` and `epoll_echo.c` read 4 KB at a time up to 2b15d82; every table above this section was measured at 4 KB. They now read **16 KB**, like the Rust servers, and the ratio and epoll columns here were re-run at 16 KB (ratio at 2b15d82, built with `-c opt`; no runtime or driver code changed since ceacc68, only the example's buffer size).
-
-All four servers were run twice each with `echo_load` and the same placement and windows as above, one server at a time, nothing else running (every run is in `results-vs-tokio.csv`; the 16 KB ratio and epoll rows are `ratio-16k` and `epoll-16k`). Throughput in MB/s; latency is the ping-pong workload, p50 / p99 in µs. Each cell gives run 1, run 2. The last column is ratio's old single number at 4 KB, from the earlier tables.
-
-| workers | point | ratio 16 KB | epoll 16 KB | tokio | monoio | ratio 4 KB (old) |
-|---:|---|---:|---:|---:|---:|---:|
-| 1 | 64 × 16 KB MB/s | 3244, 3149 | 5389, 5425 | 5120, 4970 | 3613, 3579 | 2518 |
-| 1 | 512 × 200 KB MB/s | 2022, 2014 | 4916, 4941 | 4326, 4209 | 2211, 2221 | 1534 |
-| 1 | 64 × 16 KB p50 / p99 | 339 / 404, 338 / 416 | 282 / 577, 283 / 577 | 322 / 374, 325 / 382 | 272 / 314, 280 / 326 | 980 / 1107 |
-| 1 | 512 × 200 KB p50 / p99 | 56837 / 59170, 57105 / 58914 | 26594 / 30207, 26612 / 27517 | 11875 / 88349, 11919 / 88445 | 54665 / 58054, 56996 / 60361 | 126288 / 129946 |
-| 28 | 64 × 16 KB MB/s | 15050, 14942 | 18329, 16670 | 16777, 15069 | 16618, 9875 | 4873 |
-| 28 | 512 × 200 KB MB/s | 14891, 14770 | 14574, 12033 | 15025, 11037 | 14159, 10822 | 5265 |
-| 28 | 64 × 16 KB p50 / p99 | 109 / 265, 171 / 402 | 158 / 381, 158 / 376 | 112 / 333, 150 / 375 | 170 / 418, 170 / 415 | 254 / 948 |
-| 28 | 512 × 200 KB p50 / p99 | 8557 / 10110, 12616 / 17892 | 6941 / 14248, 7781 / 13980 | 5274 / 11159, 8103 / 16026 | 11206 / 14625, 11162 / 14822 | 23415 / 55055 |
-
-How much of the gap to tokio closed (ratio's throughput as a share of tokio's mean):
-
-| workers | point | ratio 4 KB | ratio 16 KB |
-|---:|---|---:|---:|
-| 1 | 64 × 16 KB | 50% | 63% |
-| 1 | 512 × 200 KB | 36% | 47% |
-| 28 | 64 × 16 KB | 31% | 94% |
-| 28 | 512 × 200 KB | 40% | 114% |
-
-- **With one worker, 16 KB reads closed about a quarter of the gap.** ratio moves 27–32% more than at 4 KB, but still about 40% less than tokio and epoll; it now ties monoio on throughput, and its 64 × 16 KB latency (p99 ~410 µs) is close to tokio's and monoio's instead of 3× theirs. The rest is ratio's per-op cost (see `PROFILE.md`).
-- **With 28 workers ratio now ties tokio**: 94% of it at 64 × 16 KB and level or ahead at 512 × 200 KB, with tokio's run-to-run spread larger than the difference; p99 latency is in the same range. Don't credit all of the 3× jump to the read size: epoll also went from 9647 to ~17500 MB/s, and the old ratio and epoll numbers were from the machine's slow state (see "Caveat at 28 workers"). The read size and the machine state can't be separated at 28 workers from these runs. The second ratio latency run at 28 workers is ~40% slower than the first, the same fast/slow swing the tokio and monoio runs show.
-- **One worker at 512 × 200 KB** remains ratio's weakest point: 57 ms p50, level with monoio but 2× epoll; tokio's p50 is 12 ms but its p99 is 88 ms.
