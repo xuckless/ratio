@@ -38,12 +38,17 @@
 //!   task once `park` returns;
 //! - if a worker was searching, it stops counting under the lock after the waker did, so
 //!   after W was made stealable: it either parks, and its `has_work` sees W, or it starts a
-//!   task and its `stealable` check sees W and wakes another.
+//!   task and its `stealable` check sees W and wakes another;
+//! - if the waker saw `Shared::sleeping` at 0 and didn't lock: a worker blocks only after
+//!   it registered, then a SeqCst fence, then `has_work`, and the waker loaded `sleeping`
+//!   after its own fence, after W. If the waker's fence came first, that `has_work` sees W.
+//!   If the parker's did, the waker saw its registration or a later count, which is 0 only
+//!   once that worker has left `sleepers`, and so is awake.
 
 use core::cell::{Cell, RefCell};
 use core::future::Future;
 use core::marker::Unconditional;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{self, AtomicU8, AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -150,6 +155,9 @@ pub struct Shared {
     workers: Vec<Arc<Remote>>,
     /// Parked and searching workers (see the module's comment). Notifies happen under this lock.
     idle: Mutex<Idle>,
+    /// `idle.sleepers.len()`, stored under the lock after every change, so a waker that sees
+    /// no sleeper needn't lock.
+    sleeping: AtomicUsize,
 }
 
 #[derive(Drop)]
@@ -233,6 +241,11 @@ impl Shared {
     fn wake_one(&self, caller: Option<usize>)
         panics_only_if { ⊥ }
     {
+        // Pairs with the fence in `park`: we see its registration, or it sees our work.
+        atomic::fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut idle = self.idle.lock();
         if idle.searching > 0 {
             return;
@@ -245,6 +258,7 @@ impl Shared {
         };
         let Some(at) = picked else { return };
         let index = idle.sleepers.swap_remove(at);
+        self.sleeping.store(idle.sleepers.len(), Ordering::Release);
         idle.searching = idle.searching.saturating_add(1);
         // Only `park` pushes here, with its own index, after its driver opened.
         if let Some(notifier) = self.workers.get(index).and_then(|worker| panics_only_if { ⊥ } { worker.notifier.get() }) {
@@ -364,7 +378,10 @@ impl Local {
                 idle.searching = idle.searching.saturating_sub(1);
             }
             idle.sleepers.push(self.index);
+            self.shared.sleeping.store(idle.sleepers.len(), Ordering::Release);
         }
+        // Pairs with the fence in `wake_one`, which may not lock `Idle` once it sees no sleeper.
+        atomic::fence(Ordering::SeqCst);
         // Looked at after registering, so work queued before then is seen here, and work
         // queued after then notifies us; the eventfd keeps a notify that comes before the wait.
         if !self.has_work() && self.shared.phase.load(Ordering::Acquire) == RUNNING {
@@ -374,6 +391,7 @@ impl Local {
         let mut idle = self.shared.idle.lock();
         let before = idle.sleepers.len();
         idle.sleepers.retain(|&index| index != self.index);
+        self.shared.sleeping.store(idle.sleepers.len(), Ordering::Release);
         if idle.sleepers.len() < before { Search::Uncounted } else { Search::Counted }
     }
 }
@@ -444,6 +462,7 @@ where
                 }))
             .collect(),
         idle: Mutex::new(Idle { sleepers: Vec::new(), searching: 0 }),
+        sleeping: AtomicUsize::new(0),
     });
     // Worker 0 is this thread. With no workers nothing could run the future: a caller's error.
     let Some(first) = shared.workers.first().cloned() else { panic!("ratio: a runtime needs a worker") };
