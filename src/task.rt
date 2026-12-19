@@ -17,13 +17,16 @@ pub type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send + Drop>>;
 /// turn, is with whoever may act on the task: a run queue while it is Scheduled, its poller
 /// while it is Running or Notified, or `spare` here while nobody may. The count only goes up,
 /// and mod 3 it is `specs.holder` of the state. So a turn shows its holder which state the
-/// task is in, and `lifecycle::next` can't refuse that holder's event.
+/// task is in, and `lifecycle::next` can't refuse that holder's event. The future is here
+/// too, so one lock covers both: its poller takes it out on Start and puts it back on Pending.
 #[derive(Drop)]
 pub struct Lifecycle {
     state: State,
+    future: Option<BoxFuture>,
     inside: Half,
     spare: Option<Half>,
     ghost held: { specs.count inside % 3 ≡ specs.holder state },
+    ghost polled: { specs.holder state ≡ 2 → future ≡ None },
     ghost spare_while_free: {
         elim spare [
             | Some it ↦ (it.name ≡ inside.name) × (specs.holder state ≡ 0)
@@ -58,21 +61,22 @@ impl Lifecycle {
         Some(turn)
     }
 
-    /// Starts the task, with the queue's turn. Gives the poller's.
-    fn start(&mut self, mut turn: Half) -> Half
+    /// Starts the task, with the queue's turn. Gives the poller's, and the future to poll
+    /// (none once it is done).
+    fn start(&mut self, mut turn: Half) -> (Half, Option<BoxFuture>)
         requires { (turn.name ≡ self.old.inside.name) × (specs.count turn % 3 ≡ 1) }
         ensures key { self.new.inside.name ≡ self.old.inside.name }
-        ensures turn { (result.name ≡ self.old.inside.name) × (specs.count result % 3 ≡ 2) }
+        ensures turn { (result.0.name ≡ self.old.inside.name) × (specs.count result.0 % 3 ≡ 2) }
         panics_only_if { ⊥ }
     {
         turn.advance(&mut self.inside);
         self.state = lifecycle::next(self.state, Event::Start).expect("ratio: a queued task starts");
-        turn
+        (turn, self.future.take())
     }
 
-    /// Ends a poll that was pending, with the poller's turn. Gives the queue's turn if the
-    /// task was woken while it ran.
-    fn pend(&mut self, mut turn: Half) -> Option<Half>
+    /// Ends a poll that was pending, with the poller's turn and the future. Gives the queue's
+    /// turn if the task was woken while it ran.
+    fn pend(&mut self, mut turn: Half, future: BoxFuture) -> Option<Half>
         requires { (turn.name ≡ self.old.inside.name) × (specs.count turn % 3 ≡ 2) }
         ensures key { self.new.inside.name ≡ self.old.inside.name }
         ensures turn {
@@ -81,6 +85,8 @@ impl Lifecycle {
         panics_only_if { ⊥ }
     {
         turn.advance(&mut self.inside);
+        // After the advance, whose counts show the task polled, so `polled` says the slot is empty.
+        self.future = Some(future);
         let from = self.state;
         let to = lifecycle::next(from, Event::Pending).expect("ratio: a running task can pend");
         self.state = to;
@@ -107,7 +113,6 @@ impl Lifecycle {
 #[derive(Drop)]
 pub struct Task {
     life: Arc<KeyedMutex<Lifecycle>>,
-    future: Mutex<Option<BoxFuture>>,
     shared: Arc<Shared>,
 }
 
@@ -137,46 +142,42 @@ impl Queued {
     pub fn new(shared: Arc<Shared>, future: BoxFuture) -> Queued {
         let (mut inside, mut turn) = Half::pair();
         turn.advance(&mut inside);
-        let life = Arc::new(KeyedMutex::new(Lifecycle { state: State::Scheduled, inside, spare: None }));
-        let task = TaskRef(Arc::new(Task { life: life.clone(), future: Mutex::new(Some(future)), shared }));
+        let life = Arc::new(KeyedMutex::new(Lifecycle { state: State::Scheduled, future: Some(future), inside, spare: None }));
+        let task = TaskRef(Arc::new(Task { life: life.clone(), shared }));
         Queued { task, life, turn }
     }
 
     /// Polls the future once. Only a worker that took the task from a queue can.
     pub fn run(self) {
         let Queued { task, life, turn } = self;
-        let turn = life.with(move |it|
+        let (turn, future) = life.with(move |it|
             requires { (turn.name ≡ it.old.inside.name) × (specs.count turn % 3 ≡ 1) }
             ensures key { it.new.inside.name ≡ it.old.inside.name }
-            ensures turn { (result.name ≡ it.old.inside.name) × (specs.count result % 3 ≡ 2) }
+            ensures turn { (result.0.name ≡ it.old.inside.name) × (specs.count result.0 % 3 ≡ 2) }
         { it.start(turn) });
         let waker = Waker::new(task.clone());
         let mut context = Context::from_waker(&waker);
-        let mut slot = task.0.future.lock();
-        let ready = match &mut *slot {
-            Some(future) => future.as_mut().poll(&mut context).is_ready(),
-            None => true,
+        // Polled and, once ready, dropped unlocked: a wake from either only moves Running to
+        // Notified, and only this poller, holding the turn, puts the future back.
+        let pending = match future {
+            Some(mut future) => future.as_mut().poll(&mut context).is_pending().then_some(future),
+            None => None,
         };
-        if ready {
-            // Dropped under the lock: a wake from its destructor only moves Running to Notified.
-            *slot = None;
-        }
-        drop(slot);
         drop(waker);
-        if ready {
+        let Some(future) = pending else {
             life.with(move |it|
                 requires { (turn.name ≡ it.old.inside.name) × (specs.count turn % 3 ≡ 2) }
                 ensures key { it.new.inside.name ≡ it.old.inside.name }
             { it.finish(turn) });
             return;
-        }
+        };
         let again = life.with(move |it|
             requires { (turn.name ≡ it.old.inside.name) × (specs.count turn % 3 ≡ 2) }
             ensures key { it.new.inside.name ≡ it.old.inside.name }
             ensures turn {
                 elim result [ Some t ↦ (t.name ≡ it.old.inside.name) × (specs.count t % 3 ≡ 1) | None ↦ ⊤ ]
             }
-        { it.pend(turn) });
+        { it.pend(turn, future) });
         if let Some(turn) = again {
             let shared = task.0.shared.clone();
             shared.schedule(Queued { task, life, turn });
@@ -186,15 +187,14 @@ impl Queued {
 
 impl std::task::Task for TaskRef {
     fn wake_by_ref(&self) {
-        let life = self.0.life.clone();
-        let woken = life.with(|it|
+        let woken = self.0.life.with(|it|
             ensures key { it.new.inside.name ≡ it.old.inside.name }
             ensures turn {
                 elim result [ Some t ↦ (t.name ≡ it.old.inside.name) × (specs.count t % 3 ≡ 1) | None ↦ ⊤ ]
             }
         { it.wake() });
         if let Some(turn) = woken {
-            self.0.shared.schedule(Queued { task: self.clone(), life, turn });
+            self.0.shared.schedule(Queued { task: self.clone(), life: self.0.life.clone(), turn });
         }
     }
 
