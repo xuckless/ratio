@@ -13,7 +13,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # The io_uring backend needs Linux 6.10+ (IORING_ACCEPT_DONTWAIT) and io_uring enabled.
       # On an older or locked-down kernel the test steps show as skipped, not passed.
       - name: Check the kernel
@@ -48,7 +48,7 @@ jobs:
     if: false # until sys/kqueue.c exists
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: make -C sys CC=clang
       - run: make -C sys test CC=clang
       - run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
@@ -59,7 +59,7 @@ jobs:
     if: false # until sys/kqueue.c exists
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: vmactions/freebsd-vm@v1
         with:
           prepare: pkg install -y gmake
@@ -75,7 +75,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
