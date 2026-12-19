@@ -233,7 +233,7 @@ Measured at 88ef96f on 2026-12-19, 1 worker unless said, interleaved, 5 rounds, 
 
 **Submission order.** What does matter is the order sockets are served in. A ring that submits everything once per loop turn serves each socket once per batch of about 60, so the socket's next op meets cold socket state and a cold buffer; epoll's server reads and writes one socket until it would block. In `uring_proto`, entering after each completion and handling what that completes first (`e`) gave 3825 → 5626 MB/s at 64 × 16 KB and 2292 → 6024 at 512 × 200 KB, while entering as often but keeping FIFO order (`q`) *lost* (3563, 2125). But unbounded, it is a monopoly: per-connection bytes ran from 0 to 3.9 GB (`echo_load` counts only the total). epoll's 512 × 200 KB lead has some of the same: its connections moved 3.6 to 141 MB each in a run where monoio's moved 11.4–11.5 MB.
 
-Applied to ratio (a change held back for the owner, **not on main**): after a task run that submitted, the worker enters the ring at once, and if that wakes the task just run, it goes to the front of the queue, at most `FRONT_RUNS` runs of it in a row. MB/s, interleaved:
+Applied to ratio (**on main since the owner approved it**, with `FRONT_RUNS` 4): after a task run that submitted, the worker enters the ring at once, and if that wakes the task just run, it goes to the front of the queue, at most `FRONT_RUNS` runs of it in a row. MB/s, interleaved:
 
 | point | main | `FRONT_RUNS` 4 | `FRONT_RUNS` 16 | monoio | tokio | epoll |
 |---|---:|---:|---:|---:|---:|---:|
@@ -242,6 +242,8 @@ Applied to ratio (a change held back for the owner, **not on main**): after a ta
 | 28 w, 64 × 16 KB | 8404 (9.4 cores) | 9055 (+8%, 8.0 cores) | 9135 (+9%, 8.1) | 9995 (6.9) | 10194 (6.3) | |
 
 Fairness (per-connection bytes, max/min, single runs, 64 / 512 connections): main 1.07 / 1.09, 4 runs 1.05 / 1.14, 16 runs 1.15 / 1.50, 64 runs 2.0 / 4.3; putting every woken task in front, with no bound, starved connections outright (0 MB). Costs: one more `io_uring_enter` per task run that submitted, and in the 64 × 16 KB ping-pong (latency) workload, where a read after a write never completes on submit, about −5% throughput and p50 333 → 356 µs, p99 388 → 397 µs (`FRONT_RUNS` 4, single runs). The bound and the latency cost are scheduling-policy choices, so they are the owner's; the change passes the proofs, the tests 10× and the echo stress.
+
+**Merged at `FRONT_RUNS` 4.** Measured against its base on the server with `perf stat`: CPU per MB −21–23%, and 1-worker throughput +26–30%. 4 is a fairness bound, not a cache size: 16 spread per-connection bytes 1.47× at 512 connections, and the two unbounded versions (always first; first as many times in a row as tasks are queued) 70× and 31×. A deficit round-robin variant, paying runs out of turn back in bytes, was also tried; none of these were kept (branches `pol-cap16`, `pol-wait`, `pol-queue`, `pol-drr`, deleted).
 
 The base of these numbers (main, 88ef96f) is the four-server table above within noise: its one change, worker 0 no longer locking the root's output on every turn, took the lock pairs per op from 11 to 9 at one connection and measured 3005 → 3055 and 1877 → 1891 MB/s.
 

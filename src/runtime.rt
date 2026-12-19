@@ -19,6 +19,10 @@
 //!   lock. Only if that gives it nothing does it park: it blocks in its ring until its own
 //!   I/O completes or it is notified, unless it sees stealable work, its own remote
 //!   submissions, or the runtime stopping.
+//! - A task run that submitted ops hands them to the ring at once, and if one completes on
+//!   submit, its task goes to the front of the queue (at most `FRONT_RUNS` runs in a row) and
+//!   runs next, while its socket is in cache. This only reorders our own queue; what is
+//!   stealable and who wakes for it is as above.
 //!
 //! No wake is lost. Every change to `Idle` happens under its lock, and so does every
 //! notify. A queue's length and its owner's activity are stored without the `Idle` lock and
@@ -64,6 +68,16 @@ const REAP_BATCH: usize = 64;
 /// Every this many polls a worker reaps completions and takes from the injector first,
 /// so neither starves behind a busy local queue.
 const FAIRNESS_INTERVAL: u32 = 61;
+/// After a task run that submitted ops, the worker hands them to the ring at once, and if
+/// that wakes the task, it goes to the front of the queue, up to this many runs of it in a
+/// row; the next goes to the back. So a task whose op completes on submit runs again while
+/// its socket and buffer are still in cache, and still can't hold back the queue for long.
+// 4 is a fairness bound, not a size tuned to a cache: it is how long one connection may go
+// first before the rest get a turn. Rejected (bench/README.md): 16, whose per-connection
+// bytes spread 1.47x (max/min) at 512 connections against about 1.1x at 4; and the two
+// unbounded versions (always first; first as many times in a row as tasks are queued),
+// which spread 70x and 31x: some connections all but starved.
+const FRONT_RUNS: u32 = 4;
 
 // Runtime phases, in order. Only `run` moves the phase on.
 const RUNNING: u8 = 0;
@@ -108,11 +122,14 @@ impl<T: Drop> Queue<T> {
         task
     }
 
-    /// Queues all of `tasks` at the back, leaving it empty.
-    fn append(&self, tasks: &mut VecDeque<T>)
+    /// Queues `first`, if any, at the front, and all of `tasks` at the back, leaving it empty.
+    fn append(&self, first: Option<T>, tasks: &mut VecDeque<T>)
         panics_only_if { ⊥ }
     {
         let mut queue = self.tasks.lock();
+        if let Some(task) = first {
+            queue.push_front(task);
+        }
         queue.append(tasks);
         self.len.store(queue.len(), Ordering::Release);
     }
@@ -198,6 +215,8 @@ struct Local {
     /// once with one lock and at most one `wake_one`.
     reaping: Cell<bool>,
     woken: RefCell<VecDeque<Queued>>,
+    /// Whether ops were pushed since the ring last took them.
+    pushed: Cell<bool>,
 }
 
 std::thread_local! {
@@ -294,8 +313,10 @@ impl Shared {
 }
 
 impl Local {
-    /// Puts remote submissions on the ring, waits for `min_complete` completions, and handles them.
-    fn poll_io(&self, min_complete: u32) {
+    /// Puts remote submissions on the ring, waits for `min_complete` completions, and handles
+    /// them. The task whose id is `first`, if they wake it, goes to the front of the queue
+    /// (0: none; no task has that id).
+    fn poll_io(&self, min_complete: u32, first: usize) {
         // Only this thread borrows these, and only `submit` (from a poll) and `cancel` (which
         // falls back) do outside here, so both are free. Were one taken, nothing is reaped:
         // the completions wait in the ring for the next call.
@@ -305,6 +326,7 @@ impl Local {
             driver.push(&op, &[]);
         }
         driver.wait(min_complete);
+        self.pushed.set(false);
         let mut done = [sys::Done { user: 0, result: 0, flags: 0 }; REAP_BATCH];
         let reaped = driver.reap(&mut done);
         self.reaping.set(true);
@@ -320,7 +342,11 @@ impl Local {
         if woken.is_empty() {
             return;
         }
-        self.own.queue.append(&mut woken);
+        let front = match woken.iter().position(|task| panics_only_if { ⊥ } { first != 0 && task.id() == first }) {
+            Some(at) => woken.remove(at),
+            None => None,
+        };
+        self.own.queue.append(front, &mut woken);
         if self.own.spare() > 0 {
             self.shared.wake_one(Some(self.index));
         }
@@ -397,7 +423,7 @@ impl Local {
     fn park(&self, search: Search) -> Search {
         // First, without the `Idle` lock: hand the ring what our tasks queued and take what
         // is done. Sends often complete at once, so this usually gives a task to run.
-        self.poll_io(0);
+        self.poll_io(0, 0);
         if self.own.queue.len() > 0 || self.has_work() {
             return search;
         }
@@ -414,7 +440,7 @@ impl Local {
         // Looked at after registering, so work queued before then is seen here, and work
         // queued after then notifies us; the eventfd keeps a notify that comes before the wait.
         if !self.has_work() && self.shared.phase.load(Ordering::Acquire) == RUNNING {
-            self.poll_io(1);
+            self.poll_io(1, 0);
         }
         // Still a sleeper: woken by our own I/O. Gone: `wake_one` popped and counted us.
         let mut idle = self.shared.idle.lock();
@@ -441,10 +467,14 @@ where
         ops: RefCell::new(Slab::new()),
         reaping: Cell::new(false),
         woken: RefCell::new(VecDeque::new()),
+        pushed: Cell::new(false),
     });
     set_current(Rc::downgrade(&local));
     let mut ticks: u32 = 0;
     let mut search = Search::Uncounted;
+    // The task that last ran and submitted, and how many such runs of it came in a row:
+    // up to FRONT_RUNS of them may put it first, the next one goes to the back.
+    let (mut last, mut runs): (usize, u32) = (0, 0);
     let output = loop {
         if let Some(output) = stopped(&local.shared) {
             break output;
@@ -452,7 +482,7 @@ where
         ticks = ticks.wrapping_add(1);
         let fair = ticks % FAIRNESS_INTERVAL == 0;
         if fair {
-            local.poll_io(0);
+            local.poll_io(0, 0);
         }
         let Some(task) = local.next_task(fair) else {
             search = local.park(search);
@@ -466,8 +496,15 @@ where
             Search::Uncounted => {}
         }
         search = Search::Uncounted;
+        let id = task.id();
         task.run();
         local.own.activity.store(LOOKING, Ordering::Release);
+        // What the task submitted goes in now, and if it completes at once, the task runs next.
+        if local.pushed.get() {
+            runs = if id == last { runs % (FRONT_RUNS + 1) + 1 } else { 1 };
+            last = id;
+            local.poll_io(0, if runs <= FRONT_RUNS { id } else { 0 });
+        }
     };
     set_current(Weak::new());
     // Only this thread can close its ring. Nothing borrows the driver between polls; were it
@@ -581,6 +618,7 @@ pub fn submit(mut op: sys::Op, data: &[u8], entry: op::Submitted) -> Result<(usi
     if let Err(lost) = ops.insert(entry) {
         core::mem::forget(lost);
     }
+    local.pushed.set(true);
     Ok((local.index, key))
 }
 
@@ -593,6 +631,7 @@ pub fn cancel(worker: usize, op: sys::Op) {
     if local.index == worker {
         if let Ok(mut driver) = local.driver.try_borrow_mut() {
             driver.push(&op, &[]);
+            local.pushed.set(true);
             return;
         }
     }

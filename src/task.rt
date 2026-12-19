@@ -147,6 +147,13 @@ impl Queued {
         Queued { task, life, turn }
     }
 
+    /// Its task's `Task::id`, which no other live task has.
+    pub fn id(&self) -> usize
+        panics_only_if { ⊥ }
+    {
+        Arc::as_ptr(&self.task.0) as usize
+    }
+
     /// Polls the future once. Only a worker that took the task from a queue can.
     pub fn run(self) {
         let Queued { task, life, turn } = self;
