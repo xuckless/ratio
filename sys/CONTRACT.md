@@ -42,7 +42,7 @@ Errors are negative `RATIO_E*` values from `driver.h`, the same numbers on every
 |---|---|
 | 1.0 | First version. |
 | 2.0 | CONNECT's data is a `struct ratio_addr`, not a `sockaddr` ([§3](#3-types)): no OS address layout reaches a binding. New: SENDTO and RECVFROM ([§8](#8-opcodes-and-their-data)), `take_msg`, the socket helpers for every family (IPv4, IPv6, Unix; stream and datagram), `RATIO_MAX_DATAGRAM`. A 1.x binding that never pushes CONNECT runs unchanged. |
-| 2.1 | Lent buffers ([§6](#lent-buffers)): `ratio_buf_alloc`, `ratio_buf_free`, `ratio_driver_push_buf`, `ratio_driver_take_buf`, zero copy without giving up the driver's ownership. `RATIO_SEND_ZC` ([§8](#8-opcodes-and-their-data)): a send the OS makes from the driver's buffer, whose data take frees only after the OS's notification. Nothing a 2.0 binding calls changes. |
+| 2.1 | Lent buffers ([§6](#lent-buffers)): `ratio_buf_alloc`, `ratio_buf_free`, `ratio_driver_push_buf`, `ratio_driver_take_buf`, zero copy without giving up the driver's ownership. `RATIO_SEND_ZC` ([§8](#8-opcodes-and-their-data)): a send the OS makes from the driver's buffer, whose data take frees only after the OS's notification. `ratio_driver_drain` ([§11](#11-close)): close without a leak. Nothing a 2.0 binding calls changes. |
 | 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). Errors are the `RATIO_E*` constants, Linux's numbers on every OS ([Errors](#errors)); on Linux nothing changes. |
 
 ## 3. Types
@@ -150,7 +150,7 @@ Every transition, refused ones included (driver_test's `lent_buffers` walks them
 | (none) | `take_buf` of a reaped READ, WRITE, RECV or SEND pushed with plain `push` | Lent, under a new id | the bytes that arrived; the op's own buffer, its size the op's len: zero copy for receives the driver allocated |
 | (none) | `take_buf` of an op whose data isn't plain bytes (CONNECT, TIMEOUT, SENDTO, RECVFROM) | - | -EINVAL; take it with take |
 | Lent | `ratio_driver_close(d)` | gone | freed: every pointer to it is invalid |
-| InFlight, Reaped | `ratio_driver_close(d)` | gone | as held data ([§11](#11-close)): leaked, or [iocp] freed by the router once the OS lets go. |
+| InFlight, Reaped | `ratio_driver_close(d)` | gone | as held data ([§11](#11-close)): leaked, or [iocp] freed by the router once the OS lets go. `ratio_driver_drain` first leaks nothing |
 
 A lent buffer is held data like any op's while it is InFlight or Reaped: the held slot of its op's user is busy, and §7's rules on users apply unchanged.
 
@@ -330,9 +330,26 @@ Blocking setup, on any thread; no backend runs these asynchronously. `addr` is a
 1. Retires the handle: from now on every call on it, `notify` included, gives -EBADF, and its slot may be reopened under a new generation.
 2. Unmarks the driver's fds in the bitmap and closes them.
 3. Abandons every op: queued ones never start, and in-flight ones are cancelled by the OS. No completion of them is ever delivered.
-4. Frees the driver's own memory, but **leaks the held data of every op still in flight**: the OS may still read or write it after the close returns, so freeing it would be a use-after-free. [uring]: closing the ring fd cancels its requests asynchronously; the kernel lets go of the buffers at some later point that userspace can't observe. A caller that wants no leak drains first: cancel everything, wait and reap until every op has completed, take each, then close (driver_fuzz's `drain`).
+4. Frees the driver's own memory, but **leaks the held data of every op still in flight**: the OS may still read or write it after the close returns, so freeing it would be a use-after-free. [uring]: closing the ring fd cancels its requests asynchronously; the kernel lets go of the buffers at some later point that userspace can't observe. A caller that wants no leak calls `ratio_driver_drain` first (below).
 
 [kqueue]: a readiness backend has done no syscall into a held buffer while the op waits, so it may free held data at close. It may, not must: a binding can't tell. `kqueue.c` leaks it as io_uring does, since `common.c`'s close is every backend's. [iocp]: closing a port does not cancel overlapped I/O, and the ops are on the shared port anyway ([IOCP](#iocp)). Close calls `CancelIoEx` on every op in flight and leaves its record, `OVERLAPPED` and buffer to the router thread, which frees them when the op's completion comes; so `iocp.c` frees in-flight held data once the OS lets go of it, and leaks the held data of ops that weren't in flight (queued, or completed and not taken), as `common.c`'s close does for every backend.
+
+### `int ratio_driver_drain(int64_t driver, int32_t timeout_ms)`
+
+Owner only (2.1). Makes the following `close` leak nothing, for a process that opens and closes drivers for as long as it runs (libuv's `uv_close` gives the same guarantee):
+
+1. Pushes one CANCEL for every op with data the OS still has (user 0; its completion is dropped like the rest).
+2. Waits, reaps and takes until no data is held: every op with data has completed, and the OS let go of its data ([uring] a SEND_ZC's notification included). Every completion reaped meanwhile, of any op, is dropped, and every op's data taken: a lent buffer is LENT again ([§6](#lent-buffers)).
+3. The deadline is a TIMEOUT of drain's own, keyed by a held slot no op holds data under, cancelled and taken before drain returns 0.
+
+| Result | When |
+|---|---|
+| 0 | nothing is held: `close` now frees every byte the driver has, LENT buffers included |
+| -ETIME | `timeout_ms` (≥ 0) passed first; what is still held stays held, and close leaks it as above. Call again to go on |
+| -EBADF | stale, made-up or foreign handle |
+| -ENOMEM | out of memory for a cancel |
+
+`timeout_ms` < 0 waits as long as the OS takes: an op no cancel stops (a file read on [uring], already running) still ends. Ops without data are neither cancelled nor waited for: they hold no driver memory, and `close` abandons them as before. Call it after the last push: an op pushed by another path meanwhile isn't cancelled. driver_test's `drains`: ops pending, an idle driver, a timeout (with a test hook that turns the cancels off).
 
 ## 12. The driver's fds
 

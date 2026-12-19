@@ -835,6 +835,78 @@ static void send_zc(int64_t d) {
     for (int k = 0; k < 3; k++) CHECK("send_zc's sockets", ratio_close(fds[k]), 0);
 }
 
+// drain (CONTRACT.md §11), each row on a driver of its own, closed after: with ops of every
+// kind pending, a read of the empty pipe copied and lent, a write reaped and not taken and a
+// one-second TIMEOUT, it cancels and takes them all (0), the lent buffer is the caller's again,
+// and nothing is held; on an idle driver it returns 0 at once; with cancels turned off (a
+// test hook) the pending read outlives a 20 ms timeout (-ETIME) and stays held, until a drain
+// that cancels. Under ASan, a close that leaked after a 0 would fail the run.
+#ifdef RATIO_TEST_HOOKS
+extern int ratio_test_drain_cancels;
+#endif
+static void drains(void) {
+    static const struct {
+        const char *name;
+        int pending; // the ops above are pushed first
+        int cancels; // drain cancels (the test hook)
+        int32_t timeout_ms, want;
+    } rows[] = {
+        {"drain with ops pending", 1, 1, -1, 0},
+        {"drain an idle driver", 0, 1, 0, 0},
+        {"drain times out", 1, 0, 20, -RATIO_ETIME},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+#ifndef RATIO_TEST_HOOKS
+        // Bazel's build has no hooks: drain always cancels there.
+        if (!rows[i].cancels) continue;
+#endif
+        int64_t d = ratio_driver_open(8);
+        uint64_t id = 0;
+        uint8_t *ptr;
+        if (rows[i].pending) {
+            CHECK(name, ratio_buf_alloc(d, 8, &id, &ptr), 0);
+            struct ratio_op ops[4] = {
+                {.user = 1, .opcode = RATIO_READ, .fd = pipe_fds[0], .len = 8, .offset = -1},
+                {.user = 2, .opcode = RATIO_READ, .fd = pipe_fds[0], .offset = -1},
+                {.user = 3, .opcode = RATIO_WRITE, .fd = pipe_fds[1], .offset = -1},
+                {.user = 4, .opcode = RATIO_TIMEOUT},
+            };
+            CHECK(name, ratio_driver_push(d, &ops[0], NULL, 0), 0);
+            CHECK(name, ratio_driver_push_buf(d, &ops[1], id, 8), 0);
+            CHECK(name, ratio_driver_push(d, &ops[3], (const uint8_t *)ONE_S, sizeof ONE_S), 0);
+            // The write's byte would feed a read: it goes to a pipe of its own.
+            int spare[2];
+            CHECK(name, t_pipe(spare), 0);
+            ops[2].fd = spare[1];
+            CHECK(name, ratio_driver_push(d, &ops[2], (const uint8_t *)"x", 1), 0);
+            // Reaped, and not taken.
+            for (int written = 0; !written;) {
+                ratio_driver_wait(d, 1);
+                struct ratio_done done[4];
+                int n = ratio_driver_reap(d, done, 4);
+                for (int k = 0; k < n; k++) written |= done[k].user == 3;
+            }
+            t_close(spare[0]);
+            t_close(spare[1]);
+        }
+#ifdef RATIO_TEST_HOOKS
+        __atomic_store_n(&ratio_test_drain_cancels, rows[i].cancels, __ATOMIC_RELAXED);
+#endif
+        CHECK(name, ratio_driver_drain(d, rows[i].timeout_ms), rows[i].want);
+#ifdef RATIO_TEST_HOOKS
+        __atomic_store_n(&ratio_test_drain_cancels, 1, __ATOMIC_RELAXED);
+#endif
+        if (rows[i].want == -RATIO_ETIME) {
+            CHECK(name, ratio_driver_take(d, 1, NULL, 0), -RATIO_EBUSY);
+            CHECK(name, ratio_driver_drain(d, -1), 0);
+        }
+        for (uint64_t u = 1; u <= 4; u++) CHECK(name, ratio_driver_take(d, u, NULL, 0), -RATIO_ENOENT);
+        if (id) CHECK(name, ratio_buf_free(d, id), 0);
+        CHECK(name, ratio_driver_close(d), 0);
+    }
+}
+
 static void *notify_later(void *driver) {
     usleep(20000);
     ratio_driver_notify(*(int64_t *)driver);
@@ -1173,6 +1245,7 @@ int main(void) {
     handles(d);
     driver_fds();
     notify_races_close();
+    drains();
     uring_only();
     CHECK("close", ratio_driver_close(d), 0);
     puts(failures ? "driver_test: FAILED" : "driver_test: ok");

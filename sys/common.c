@@ -456,3 +456,60 @@ int ratio_buf_free(int64_t handle, uint64_t id) {
     return 0;
 }
 
+#ifdef RATIO_TEST_HOOKS
+// Test builds only (sys/Makefile's driver_test): 0 makes drain cancel nothing, so an op that
+// never completes shows its timeout.
+int ratio_test_drain_cancels = 1;
+#define DRAIN_CANCELS() __atomic_load_n(&ratio_test_drain_cancels, __ATOMIC_RELAXED)
+#else
+#define DRAIN_CANCELS() 1
+#endif
+
+// Pushes `op` (without data, or a TIMEOUT's), submitting the queue while it is full.
+static int push_now(int64_t handle, struct shared *d, const struct ratio_op *op, const void *data, size_t len) {
+    int r;
+    while ((r = push(d, op, data, len, 0)) == -RATIO_EBUSY) ratio_driver_wait(handle, 0);
+    return r;
+}
+
+int ratio_driver_drain(int64_t handle, int32_t timeout_ms) {
+    struct shared *d = owned(handle);
+    if (!d) return -RATIO_EBADF;
+    // One cancel per op whose data the OS has: the caller pushes nothing while drain runs.
+    for (size_t i = 0; i < d->held_cap && DRAIN_CANCELS(); i++) {
+        struct ratio_op cancel = {.opcode = RATIO_CANCEL, .addr = d->held[i].user};
+        int r = d->held[i].bytes && d->held[i].phase == IN_OS ? push_now(handle, d, &cancel, NULL, 0) : 0;
+        if (r) return r;
+    }
+    // The deadline is a TIMEOUT of drain's own, keyed by a free held slot so it holds no op's
+    // data; once nothing else is held it is cancelled, and taken like the rest.
+    uint32_t timer = 1;
+    while (timer < d->held_cap && d->held[timer].bytes) timer++;
+    const int64_t span[2] = {timeout_ms / 1000, (int64_t)(timeout_ms % 1000) * 1000000};
+    for (int timing = 0, cutting = 0;;) {
+        // Take what the OS let go of; count what it still has, the timer apart.
+        size_t left = 0;
+        int expired = 0;
+        for (uint32_t i = 0; i < d->held_cap; i++) {
+            if (!d->held[i].bytes) continue;
+            int mine = timing && i == timer;
+            if (d->held[i].phase == FREED) {
+                expired |= mine;
+                ratio_driver_take(handle, d->held[i].user, NULL, 0);
+            } else {
+                left += !mine;
+            }
+        }
+        int ticking = timing && timer < d->held_cap && d->held[timer].bytes;
+        if (!left && !ticking) return 0;
+        if (expired) return -RATIO_ETIME;
+        struct ratio_op op = {.user = timer, .opcode = left ? RATIO_TIMEOUT : RATIO_CANCEL, .addr = timer};
+        int r = 0;
+        if (left && !timing && timeout_ms >= 0) r = push_now(handle, d, &op, span, sizeof span), timing = r == 0;
+        if (!left && !cutting) r = push_now(handle, d, &op, NULL, 0), cutting = r == 0;
+        if (r && !left) return r;
+        ratio_driver_wait(handle, 1);
+        struct ratio_done done[64];
+        while (ratio_driver_reap(handle, done, 64) == 64) {}
+    }
+}

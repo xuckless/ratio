@@ -219,6 +219,13 @@ int ratio_driver_take(int64_t driver, uint64_t user, uint8_t *out, size_t out_le
 // Wakes the owning thread out of ratio_driver_wait. Returns 0 or -EBADF.
 int ratio_driver_notify(int64_t driver);
 
+// Cancels every op with data still in flight, then waits, reaps and takes until no data is
+// held, so a following close leaks nothing (2.1). Reaps and drops every completion that comes
+// meanwhile, of any op: call it to shut down, after the last push. `timeout_ms` < 0 waits as long
+// as it takes. 0 when nothing is held; -ETIME when the time passed first (what is left stays
+// held, and close leaks it as before); -EBADF; push's -ENOMEM.
+int ratio_driver_drain(int64_t driver, int32_t timeout_ms);
+
 // ---- Lent buffers (2.1) -----------------------------------------------------------------
 // Zero copy, for a caller that keeps one rule: it touches a lent buffer only while it is
 // LENT, never between pushing it and taking it back. The driver still owns every byte the OS

@@ -472,7 +472,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (next(&in, 1) % 4) break;
             size_t held = 0;
             for (size_t u = 0; u < NUSERS; u++) held += model[u].data == NONE ? 0 : model[u].len + 1;
-            if (leaked + held > (1u << 30)) drain(d, fds);
+            // Now and then ratio_driver_drain, which must end every held op: fed or cancelled,
+            // each completes within the 5 s drain() allows.
+            if (next(&in, 1) % 2) EXPECT(ratio_driver_drain(d, 5000) == 0);
+            else if (leaked + held > (1u << 30)) drain(d, fds);
             else leaked += held;
             EXPECT(ratio_driver_close(d) == 0);
             EXPECT(ratio_driver_close(d) == -RATIO_EBADF);
