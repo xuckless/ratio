@@ -23,6 +23,22 @@ pub const CLOSE: u32 = 7;
 pub const TIMEOUT: u32 = 8;
 pub const CANCEL: u32 = 9;
 pub const READABLE: u32 = 10;
+pub const SENDTO: u32 = 11;
+pub const RECVFROM: u32 = 12;
+
+/// driver.h's `struct ratio_addr`, as bytes: family (u16), port (u16), scope (u32), path
+/// length (u32), then `PATH_MAX` bytes of address or path, all in the host's byte order.
+pub const ADDR_BYTES: usize = 120;
+/// driver.h's `struct ratio_msg`: a `ratio_addr`, its flags (u32), and 4 bytes reserved.
+pub const MSG_BYTES: usize = 128;
+pub const PATH_MAX: usize = 108;
+/// RATIO_AF_*.
+pub const AF_NONE: u16 = 0;
+pub const AF_INET: u16 = 1;
+pub const AF_INET6: u16 = 2;
+pub const AF_UNIX: u16 = 3;
+/// RATIO_MSG_TRUNC: the datagram was longer than its buffer.
+pub const MSG_TRUNC: u32 = 1;
 
 /// `offset` for reads and writes at the file's current position.
 pub const AT_CURSOR: u64 = u64::MAX;
@@ -43,6 +59,9 @@ pub const EBUSY: i32 = 16;
 
 /// RATIO_EPERM: an op submitted off a runtime worker.
 pub const EPERM: i32 = 1;
+
+/// RATIO_EMSGSIZE: a datagram longer than the buffer it arrived in.
+pub const EMSGSIZE: i32 = 90;
 
 #[repr(C)]
 #[derive(Clone, Copy, Drop)]
@@ -80,14 +99,16 @@ unsafe extern "C" {
         panics_only_if { ⊥ };
     safe fn ratio_driver_reap(driver: i64, out: &mut [Done]) -> i32
         panics_only_if { ⊥ };
-    safe fn ratio_driver_take(driver: i64, user: u64, out: &mut [u8]) -> i32
+    safe fn ratio_driver_take_msg(driver: i64, user: u64, out: &mut [u8], msg: &mut [u8]) -> i32
         panics_only_if { ⊥ };
     safe fn ratio_driver_notify(driver: i64) -> i32
         panics_only_if { ⊥ };
 
-    pub safe fn ratio_tcp_listen(ip: u32, port: u16, backlog: i32) -> i32;
-    pub safe fn ratio_tcp_socket() -> i32;
-    pub safe fn ratio_local_port(fd: i32) -> i32;
+    pub safe fn ratio_listen(addr: &[u8], backlog: i32) -> i32;
+    pub safe fn ratio_socket(family: u32) -> i32;
+    pub safe fn ratio_bind_datagram(addr: &[u8]) -> i32;
+    pub safe fn ratio_connect_datagram(fd: i32, addr: &[u8]) -> i32;
+    pub safe fn ratio_local_addr(fd: i32, addr: &mut [u8]) -> i32;
     pub safe fn ratio_close(fd: i32) -> i32;
 }
 
@@ -162,11 +183,12 @@ impl Driver {
         count(ratio_driver_reap(self.handle, out), limit)
     }
 
-    /// Frees op `user`'s data after its completion, copying an output op's bytes into `out`.
-    pub fn take(&mut self, user: u64, out: &mut [u8])
+    /// Frees op `user`'s data after its completion, copying an output op's bytes into `out`,
+    /// and a RECVFROM's sender and flags into `msg` if it has room (`MSG_BYTES`).
+    pub fn take(&mut self, user: u64, out: &mut [u8], msg: &mut [u8])
         panics_only_if { ⊥ }
     {
-        ratio_driver_take(self.handle, user, out);
+        ratio_driver_take_msg(self.handle, user, out, msg);
     }
 
     pub fn notifier(&self) -> Notifier {

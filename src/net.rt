@@ -1,13 +1,100 @@
-//! TCP over the driver. Reads and writes take an owned buffer and give it back with the
-//! result, so one allocation serves a whole connection.
+//! Sockets over the driver: TCP and Unix streams, UDP and Unix datagrams, IPv4 and IPv6.
+//! Reads, writes, sends and receives take an owned buffer and give it back with the
+//! result, so one allocation serves a whole connection. An address is a `SocketAddr`,
+//! which crosses to the driver as its portable `struct ratio_addr`: no OS sockaddr is
+//! built here.
 
 use std::io;
 
 use crate::op::Op;
 use crate::sys;
 
-/// AF_INET, as a sockaddr's first two bytes hold it on this (little-endian) target.
-const AF_INET: [u8; 2] = [2, 0];
+/// A socket address.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum SocketAddr {
+    /// IPv4: the address and the port.
+    V4([u8; 4], u16),
+    /// IPv6: the address, the port and the scope id (an interface index, or 0).
+    V6([u8; 16], u16, u32),
+    /// A Unix socket's path, at most `sys::PATH_MAX` bytes (104 on the BSDs). Empty: an
+    /// unnamed socket. Linux's abstract names begin with a 0 byte.
+    Unix(Vec<u8>),
+    /// A sender the OS named with nothing.
+    Unnamed,
+}
+
+impl SocketAddr {
+    /// The driver's RATIO_AF_* for this address.
+    fn family(&self) -> u16 {
+        match self {
+            SocketAddr::V4(..) => sys::AF_INET,
+            SocketAddr::V6(..) => sys::AF_INET6,
+            SocketAddr::Unix(_) => sys::AF_UNIX,
+            SocketAddr::Unnamed => sys::AF_NONE,
+        }
+    }
+
+    /// As the driver's `struct ratio_addr` (`sys::ADDR_BYTES`). A path longer than
+    /// `sys::PATH_MAX` keeps its length, so the driver refuses it.
+    fn encode(&self) -> Vec<u8> {
+        let (port, scope, bytes) = match self {
+            SocketAddr::V4(ip, port) => (*port, 0u32, &ip[..]),
+            SocketAddr::V6(ip, port, scope) => (*port, *scope, &ip[..]),
+            SocketAddr::Unix(path) => (0u16, 0u32, &path[..]),
+            SocketAddr::Unnamed => (0u16, 0u32, &[0u8; 0][..]),
+        };
+        let len = match self {
+            SocketAddr::Unix(path) if path.len() <= sys::PATH_MAX => path.len() as u32,
+            SocketAddr::Unix(_) => u32::MAX,
+            _ => 0,
+        };
+        let kept = if bytes.len() < sys::PATH_MAX { bytes.len() } else { sys::PATH_MAX };
+        let mut out = Vec::with_capacity(sys::ADDR_BYTES);
+        out.extend_from_slice(&self.family().to_ne_bytes());
+        out.extend_from_slice(&port.to_ne_bytes());
+        out.extend_from_slice(&scope.to_ne_bytes());
+        out.extend_from_slice(&len.to_ne_bytes());
+        out.extend_from_slice(&bytes[..kept]);
+        out.resize(sys::ADDR_BYTES, 0);
+        out
+    }
+
+    /// The address in a `struct ratio_addr`'s bytes. A family the driver doesn't name is
+    /// `Unnamed`, and a path keeps at most `sys::PATH_MAX` bytes whatever its length field
+    /// says: the claim rests on nothing the driver wrote.
+    pub fn decode(bytes: &[u8]) -> SocketAddr
+        ensures { elim result [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ] }
+    {
+        if bytes.len() < sys::ADDR_BYTES {
+            return SocketAddr::Unnamed;
+        }
+        let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+        let port = u16::from_ne_bytes([bytes[2], bytes[3]]);
+        let scope = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let len = u32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        let at = &bytes[12..];
+        let kept = if len < sys::PATH_MAX { len } else { sys::PATH_MAX };
+        match family {
+            sys::AF_INET => SocketAddr::V4([at[0], at[1], at[2], at[3]], port),
+            sys::AF_INET6 => SocketAddr::V6(
+                [at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7], at[8], at[9], at[10], at[11], at[12], at[13], at[14], at[15]],
+                port,
+                scope,
+            ),
+            sys::AF_UNIX => SocketAddr::Unix(at[..kept].to_vec()),
+            _ => SocketAddr::Unnamed,
+        }
+    }
+}
+
+/// One datagram received: how many of its bytes the buffer holds, who sent it, and whether
+/// it was longer than the buffer (the rest is lost).
+#[derive(Debug, Drop)]
+pub struct Received {
+    pub count: usize,
+    pub from: SocketAddr,
+    pub truncated: bool,
+}
 
 /// An open file descriptor, closed on drop.
 struct Fd(i32);
@@ -18,36 +105,64 @@ impl Drop for Fd {
     }
 }
 
+/// The address `fd` is bound to.
+fn local_addr(fd: i32) -> io::Result<SocketAddr> {
+    let mut bytes = vec![0u8; sys::ADDR_BYTES];
+    sys::check(sys::ratio_local_addr(fd, &mut bytes))?;
+    Ok(SocketAddr::decode(&bytes))
+}
+
+/// A listening stream socket: TCP on an IP address, or Unix on a path.
 #[derive(Drop)]
-pub struct TcpListener {
+pub struct Listener {
     fd: Fd,
 }
 
+/// A connected stream socket.
 #[derive(Drop)]
-pub struct TcpStream {
+pub struct Stream {
     fd: Fd,
 }
 
-impl TcpListener {
-    /// Listens on `ip:port`; port 0 picks a free one (see `port`).
-    pub fn bind(ip: [u8; 4], port: u16) -> io::Result<TcpListener> {
-        let fd = sys::check(sys::ratio_tcp_listen(u32::from_be_bytes(ip), port, 1024))?;
-        Ok(TcpListener { fd: Fd(fd) })
+/// A datagram socket: UDP on an IP address, or Unix on a path (not on Windows).
+#[derive(Drop)]
+pub struct Datagram {
+    fd: Fd,
+}
+
+pub type TcpListener = Listener;
+pub type TcpStream = Stream;
+pub type UnixListener = Listener;
+pub type UnixStream = Stream;
+pub type UdpSocket = Datagram;
+pub type UnixDatagram = Datagram;
+
+impl Listener {
+    /// Listens on `addr`; port 0 picks a free one (see `local_addr`). A Unix path must not
+    /// exist yet.
+    pub fn bind(addr: &SocketAddr) -> io::Result<Listener> {
+        let fd = sys::check(sys::ratio_listen(&addr.encode(), 1024))?;
+        Ok(Listener { fd: Fd(fd) })
     }
 
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        local_addr(self.fd.0)
+    }
+
+    /// The port of a TCP listener.
     pub fn port(&self) -> io::Result<u16> {
-        let port = sys::check(sys::ratio_local_port(self.fd.0))?;
-        if port > u16::MAX as i32 {
-            return Err(io::ErrorKind::InvalidData.into());
+        match self.local_addr()? {
+            SocketAddr::V4(_, port) => Ok(port),
+            SocketAddr::V6(_, port, _) => Ok(port),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
         }
-        Ok(port as u16)
     }
 
-    pub async fn accept(&self) -> io::Result<TcpStream> {
+    pub async fn accept(&self) -> io::Result<Stream> {
         loop {
             let (result, _) = Op::new(sys::Op::of(sys::ACCEPT, self.fd.0, 0, 0), Vec::new()).await;
             if result != -sys::EAGAIN {
-                return Ok(TcpStream { fd: Fd(sys::check(result)?) });
+                return Ok(Stream { fd: Fd(sys::check(result)?) });
             }
             // ACCEPT never waits: its kernel wait can lose a wakeup to a cancelled accept
             // (ISSUES.md, kernel 1). READABLE's can't, and another accept may win the race.
@@ -57,13 +172,10 @@ impl TcpListener {
     }
 }
 
-impl TcpStream {
-    pub async fn connect(ip: [u8; 4], port: u16) -> io::Result<TcpStream> {
-        let stream = TcpStream { fd: Fd(sys::check(sys::ratio_tcp_socket())?) };
-        // struct sockaddr_in: family, port and address in network order, then 8 zero bytes.
-        let port = port.to_be_bytes();
-        let addr = vec![AF_INET[0], AF_INET[1], port[0], port[1], ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0];
-        let (result, _) = Op::new(sys::Op::of(sys::CONNECT, stream.fd.0, 0, 0), addr).await;
+impl Stream {
+    pub async fn connect(addr: &SocketAddr) -> io::Result<Stream> {
+        let stream = Stream { fd: Fd(sys::check(sys::ratio_socket(addr.family() as u32))?) };
+        let (result, _) = Op::new(sys::Op::of(sys::CONNECT, stream.fd.0, 0, 0), addr.encode()).await;
         sys::check(result)?;
         Ok(stream)
     }
@@ -110,6 +222,77 @@ impl TcpStream {
     }
 }
 
+impl Datagram {
+    /// A datagram socket bound to `addr`: UDP on an IP address (port 0 picks one), or Unix
+    /// on a path. An empty path binds nothing: such a socket can send, but not be answered.
+    pub fn bind(addr: &SocketAddr) -> io::Result<Datagram> {
+        let fd = sys::check(sys::ratio_bind_datagram(&addr.encode()))?;
+        Ok(Datagram { fd: Fd(fd) })
+    }
+
+    /// From now on sends to `addr` with `send`, and receives only from it.
+    pub fn connect(&self, addr: &SocketAddr) -> io::Result<()> {
+        sys::check(sys::ratio_connect_datagram(self.fd.0, &addr.encode()))?;
+        Ok(())
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        local_addr(self.fd.0)
+    }
+
+    /// Sends `buffer` as one datagram to `addr`. The BSDs refuse it on a connected socket.
+    pub async fn send_to(&self, buffer: Vec<u8>, addr: &SocketAddr) -> (io::Result<usize>, Vec<u8>)
+        ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+    {
+        let (sent, buffer, _) = transfer_with(sys::SENDTO, self.fd.0, buffer, addr.encode()).await;
+        (sent, buffer)
+    }
+
+    /// Receives one datagram into `buffer`, with its sender. One longer than `buffer` fills
+    /// it, and says so.
+    pub async fn recv_from(&self, buffer: Vec<u8>) -> (io::Result<Received>, Vec<u8>)
+        ensures {
+            (length result.1 ≡ length buffer)
+            × elim result.0 [
+                | Ok got ↦ (got.count ≤ length result.1)
+                    × elim got.from [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ]
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let (received, buffer, msg) = transfer_with(sys::RECVFROM, self.fd.0, buffer, vec![0u8; sys::MSG_BYTES]).await;
+        match received {
+            Ok(count) => {
+                // The driver's `struct ratio_msg`: the sender, then its flags.
+                let flags = if msg.len() < sys::MSG_BYTES { 0 } else { u32::from_ne_bytes([msg[120], msg[121], msg[122], msg[123]]) };
+                let got = Received { count, from: SocketAddr::decode(&msg), truncated: flags & sys::MSG_TRUNC != 0 };
+                (Ok(got), buffer)
+            }
+            Err(error) => (Err(error), buffer),
+        }
+    }
+
+    /// Sends `buffer` as one datagram to the connected peer.
+    pub async fn send(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
+        ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+    {
+        transfer(sys::SEND, self.fd.0, buffer).await
+    }
+
+    /// Receives one datagram from the connected peer. One longer than `buffer` fills it and
+    /// gives `Err` (EMSGSIZE), never a silent short count.
+    pub async fn recv(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
+        ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+    {
+        let (received, buffer) = self.recv_from(buffer).await;
+        match received {
+            Ok(got) if got.truncated => (Err(io::Error::from_raw_os_error(sys::EMSGSIZE)), buffer),
+            Ok(got) => (Ok(got.count), buffer),
+            Err(error) => (Err(error), buffer),
+        }
+    }
+}
+
 /// What `write_all` still has to send after a write of `rest` sent `count` bytes of it, or
 /// `None` for a zero write: sending the same bytes again could give 0 forever.
 #[total]
@@ -133,5 +316,26 @@ async fn transfer(opcode: u32, fd: i32, buffer: Vec<u8>) -> (io::Result<usize>, 
             (Ok(count), buffer)
         }
         Err(error) => (Err(error), buffer),
+    }
+}
+
+/// `transfer` of `buffer` with `tail` after it: a SENDTO's destination, or room for a
+/// RECVFROM's sender. The op's `len` is the buffer's, so the driver sends or fills only the
+/// buffer (`op::complete`). Gives back the buffer and the tail apart, the count clamped to
+/// the buffer.
+async fn transfer_with(opcode: u32, fd: i32, buffer: Vec<u8>, tail: Vec<u8>) -> (io::Result<usize>, Vec<u8>, Vec<u8>)
+    ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+{
+    let len = buffer.len();
+    let mut whole = buffer;
+    whole.extend_from_slice(&tail);
+    let (result, mut whole) = Op::new(sys::Op::of(opcode, fd, len as u64, 0), whole).await;
+    let tail = whole.split_off(len);
+    match sys::check(result) {
+        Ok(_) => {
+            let count = sys::count(result, whole.len());
+            (Ok(count), whole, tail)
+        }
+        Err(error) => (Err(error), whole, tail),
     }
 }

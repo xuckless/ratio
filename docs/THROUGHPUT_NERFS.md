@@ -37,6 +37,9 @@ Groups:
 | 17 | P | Push before insert (`Slab::vacancy`) | ~0 (est.) | `src/runtime.rt:568` |
 | 18 | P | `prove!`s, `expect`s and ghost turns | 0: ghost state takes no room | `src/op.rt`, `src/task.rt` |
 | 19 | M | Windows: the IOCP router takes the global `table_lock` per batch of completions | one lock per batch of up to 64 on every completion's path (not measured) | `route` in `sys/iocp.c` |
+| 20 | M | Datagram ops hold a 256-byte head (the peer's `sockaddr`, the `msghdr`) in the driver's buffer | a larger size class and an address conversion per SENDTO or RECVFROM (not measured) | `ratio_driver_push`, `ratio_driver_take_msg` |
+| 21 | C | `Datagram::recv` is a RECVFROM, so truncation is reported | a sender's address written and decoded per datagram it didn't need (not measured) | `src/net.rt` `recv` |
+| 22 | P | `send_to` and `recv_from` append their address to the buffer and `split_off` it back | one or two allocations per datagram (not measured) | `src/net.rt` `transfer_with` |
 
 Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) saves work; at most one searching worker (`Idle::searching`) and the fairness interval are tokio's throughput choices, and were part of the scheduler fix that made 28 workers 5.8× faster; cancels going to the submitting ring are required by io_uring.
 
@@ -132,6 +135,15 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **To reverse:** look drivers up without the lock (an entry per driver with an atomic serial or a reference count), and make close wait out the router (a router-side epoch the close waits for, or a per-driver count of packets in transit) before it frees the port and the records. Must hold: no repost to a freed port, no free of a record still linked, no packet left behind at close.
 - **In other languages:** the same with any shared-port design; per-driver ports avoid the router but break moving sockets between workers.
 
+### 20. Datagram ops carry their peer in the driver's buffer
+
+- **What:** SENDTO and RECVFROM hold a 256-byte head before their bytes (`struct head`, `sys/common.h`): the peer as the OS's `sockaddr`, its length, the flags, and the backend's `msghdr` and `iovec`. Push converts SENDTO's `struct ratio_addr` into it; take_msg converts RECVFROM's sender back.
+- **Protects against:** the kernel reading a `msghdr` or `sockaddr`, or writing the sender, into memory freed or moved after push returned: io_uring reads the `msghdr` when the op runs, and IOCP writes the sender at completion. The same rule as #3, for the address. Also keeps every OS's `sockaddr` layout out of the bindings.
+- **Cost:** not measured: each datagram op's buffer is 256 bytes larger (a size class up for small ones), plus a `sockaddr` conversion at push or take, and a payload limit 256 bytes under `RATIO_MAX_DATA`.
+- **Where:** `ratio_driver_push` (the `IN_MSG`/`OUT_MSG` arms), `ratio_driver_take_msg`, `to_sockaddr`/`from_sockaddr` in `sys/socket.c`.
+- **To reverse:** point the `msghdr` at the caller's `sockaddr` and buffer, which then must stay put until the completion is reaped, as #3 describes. A connected socket's SEND and RECV need no address at all.
+- **In other languages:** C and Zig pass a `msghdr` on the stack of a frame that outlives the op; Rust's io_uring runtimes own it in the op, as here.
+
 ## Correctness and liveness
 
 ### 1. A busy worker's last task can be stolen
@@ -160,6 +172,15 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `src/net.rt:305` `accept`, and the ACCEPT row of `OPS` in `sys/uring.c`.
 - **To reverse:** a plain waiting ACCEPT. Must hold: never cancel an accept while another on the same socket is in flight, or a kernel with the fix.
 - **In other languages:** language-independent.
+
+### 21. `recv` reports truncation
+
+- **What:** `Datagram::recv`, for a connected socket, is a RECVFROM whose sender it drops, so that a datagram longer than the buffer gives `Err(EMSGSIZE)` instead of a short count that looks whole.
+- **Protects against:** silently cut datagrams: a RECV truncates with no sign on every OS (Linux only reports it with `MSG_TRUNC` asked for, which macOS lacks).
+- **Cost:** not measured: the head (#20), a 128-byte `ratio_msg` tail on the buffer (#22) and a sender written and decoded per datagram.
+- **Where:** `src/net.rt` `Datagram::recv`.
+- **To reverse:** `transfer(sys::RECV, ...)`, as `Stream::read` is. Must hold: the caller's buffer fits every datagram, or it accepts losing tails unseen.
+- **In other languages:** Rust's `UdpSocket::recv` truncates silently; Go's `ReadMsgUDP` reports `MSG_TRUNC` in its flags.
 
 ## Provability only
 
@@ -215,3 +236,12 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Cost:** 0 for ghost state ("It takes no room, and its functions do nothing", Rattle `core/src/algebra.rt`) and `prove!`; a never-taken branch per `expect`.
 - **Where:** `src/op.rt`, `src/task.rt`.
 - **To reverse:** delete them; there is nothing to gain.
+
+### 22. The address rides on the buffer and is split off
+
+- **What:** `send_to` appends the encoded destination (120 bytes) to the caller's buffer, and `recv_from` 128 zero bytes for the sender; after the op, `split_off` gives the tail back as a new `Vec`. So each datagram allocates the encoded address or the room for it, and the split-off tail, and the caller's buffer may grow once to fit the tail.
+- **Protects against:** nothing at run time. `split_off` states the buffer's length outright, so `send_to` and `recv_from` prove their length clause with no hand proof, and push takes one byte slice, as for every op.
+- **Cost:** not measured: one or two small allocations and a 120- or 128-byte copy per datagram.
+- **Where:** `src/net.rt` `transfer_with`; `op::complete` splits the op's bytes at its `len` for `take`.
+- **To reverse:** keep the address in a fixed array in the op (`op::Inner`) and have `complete` take the sender into it, and `truncate` the buffer rather than split it, with a hand proof of the length like `transfer`'s (`proofs/Net.antt`).
+- **In other languages:** pass the address beside the buffer; nothing to prove.

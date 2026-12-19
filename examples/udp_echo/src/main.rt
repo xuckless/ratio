@@ -1,0 +1,34 @@
+//! A UDP echo server: `udp_echo [port]`, default 7007. Try `nc -u 127.0.0.1 7007`.
+//! Each worker runs one task on the same socket, so datagrams are answered in parallel.
+
+use ratio::net::{SocketAddr, UdpSocket};
+
+async fn echo(socket: std::sync::Arc<UdpSocket>) {
+    let mut buffer = vec![0u8; 65536];
+    loop {
+        let (received, filled) = socket.recv_from(buffer).await;
+        let Ok(got) = received else { return };
+        // A datagram longer than the buffer is answered with what fit.
+        let mut reply = filled;
+        reply.truncate(got.count);
+        let (_, mut sent) = socket.send_to(reply, &got.from).await;
+        // Ownership came back with the result, so the same allocation serves the next datagram.
+        sent.resize(65536, 0);
+        buffer = sent;
+    }
+}
+
+#[unconfined]
+fn main() {
+    let port = std::env::args().nth(1).and_then(|arg| arg.parse().ok()).unwrap_or(7007);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    ratio::run(workers, async move {
+        let socket = UdpSocket::bind(&SocketAddr::V4([127, 0, 0, 1], port)).expect("udp_echo: can't bind");
+        println!("udp_echo: bound to 127.0.0.1:{} with {} workers", port, workers);
+        let socket = std::sync::Arc::new(socket);
+        let tasks: Vec<_> = (0..workers).map(|_| ratio::spawn(echo(socket.clone()))).collect();
+        for task in tasks {
+            task.await;
+        }
+    });
+}

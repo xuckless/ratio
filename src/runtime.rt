@@ -336,7 +336,7 @@ impl Local {
             match ops.take(completion.user) {
                 Some(entry) => op::complete(entry, completion.result, &mut *driver),
                 // A key that finds nothing (UNWATCHED, or stale) has no op waiting; free its data.
-                None => driver.take(completion.user, &mut []),
+                None => driver.take(completion.user, &mut [], &mut []),
             }
         }
         self.reaping.set(false);

@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::net::{TcpListener, TcpStream};
+use crate::net::{Datagram, Listener, SocketAddr, Stream, TcpListener, TcpStream};
 use crate::time::{sleep, timeout};
 use crate::{run, spawn};
 
@@ -170,10 +170,10 @@ fn timeout_cancels_an_op_in_flight() {
     // afterwards, so the cancelled accept took no connection with it.
     for workers in WORKER_COUNTS {
         let accepted = run(workers, async {
-            let listener = TcpListener::bind(LOCALHOST, 0).expect("bind");
+            let listener = TcpListener::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("bind");
             let port = listener.port().expect("port");
             let timed_out = timeout(ms(20), listener.accept()).await.is_none();
-            let client = spawn(async move { TcpStream::connect(LOCALHOST, port).await.is_ok() });
+            let client = spawn(async move { TcpStream::connect(&SocketAddr::V4(LOCALHOST, port)).await.is_ok() });
             let served = listener.accept().await.is_ok();
             timed_out && served && client.await
         });
@@ -181,30 +181,127 @@ fn timeout_cancels_an_op_in_flight() {
     }
 }
 
-#[test]
-fn tcp_bytes_make_a_round_trip() {
-    for workers in WORKER_COUNTS {
-        let (given, reply) = run(workers, async {
-            let listener = TcpListener::bind(LOCALHOST, 0).expect("bind");
-            let port = listener.port().expect("port");
-            let server = spawn(async move {
-                let stream = listener.accept().await.expect("accept");
-                let (read, mut buffer) = stream.read(vec![0u8; 64]).await;
-                buffer.truncate(read.expect("server read"));
-                stream.write_all(buffer).await.0.expect("server write");
-            });
-            let client = TcpStream::connect(LOCALHOST, port).await.expect("connect");
-            let (written, given) = client.write_all(b"ping".to_vec()).await;
-            written.expect("client write");
-            let (read, mut buffer) = client.read(vec![0u8; 64]).await;
-            buffer.truncate(read.expect("client read"));
-            server.await;
-            (given, buffer)
-        });
-        // `write_all` gives the buffer back as it was.
-        assert_eq!(given, b"ping".to_vec(), "workers {}", workers);
-        assert_eq!(reply, b"ping".to_vec(), "workers {}", workers);
+/// A Unix socket path for a test, unique to this process, and gone.
+fn unix_path(name: &str) -> SocketAddr {
+    let at = SocketAddr::Unix(format!("/tmp/ratio-test-{}-{}", std::process::id(), name).into_bytes());
+    forget(at.clone());
+    at
+}
+
+/// Removes a Unix socket's file; other addresses have none.
+fn forget(at: SocketAddr) {
+    if let SocketAddr::Unix(path) = at {
+        let _ = std::fs::remove_file(String::from_utf8_lossy(&path).as_ref());
     }
+}
+
+/// Where a test listens or binds, by family: loopback, with a port picked, or a fresh path.
+fn local(family: &str) -> SocketAddr {
+    match family {
+        "ipv4" => SocketAddr::V4(LOCALHOST, 0),
+        "ipv6" => SocketAddr::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0, 0),
+        other => unix_path(other),
+    }
+}
+
+#[test]
+fn stream_bytes_make_a_round_trip_over_every_family() {
+    for family in ["ipv4", "ipv6", "unix-stream"] {
+        for workers in WORKER_COUNTS {
+            let at = local(family);
+            let (given, reply) = run(workers, async move {
+                let listener = Listener::bind(&at).expect("bind");
+                let at = listener.local_addr().expect("address");
+                let server = spawn(async move {
+                    let stream = listener.accept().await.expect("accept");
+                    let (read, mut buffer) = stream.read(vec![0u8; 64]).await;
+                    buffer.truncate(read.expect("server read"));
+                    stream.write_all(buffer).await.0.expect("server write");
+                });
+                let client = Stream::connect(&at).await.expect("connect");
+                let (written, given) = client.write_all(b"ping".to_vec()).await;
+                written.expect("client write");
+                let (read, mut buffer) = client.read(vec![0u8; 64]).await;
+                buffer.truncate(read.expect("client read"));
+                server.await;
+                (given, buffer)
+            });
+            // `write_all` gives the buffer back as it was.
+            assert_eq!(given, b"ping".to_vec(), "{} workers {}", family, workers);
+            assert_eq!(reply, b"ping".to_vec(), "{} workers {}", family, workers);
+            forget(local(family));
+        }
+    }
+}
+
+#[test]
+fn datagrams_keep_their_boundaries_and_name_their_sender() {
+    // (sent, receiving buffer, count received, truncated), in order on each family: each
+    // datagram arrives alone, a zero-length one too, and one longer than its buffer fills it
+    // and says so. `recv` on a connected socket turns that into EMSGSIZE.
+    let rows: [(&[u8], usize, usize, bool); 4] = [
+        (b"hello", 16, 5, false),
+        (b"abc", 16, 3, false),
+        (b"", 16, 0, false),
+        (b"0123456789", 4, 4, true),
+    ];
+    for family in ["ipv4", "ipv6", "unix-dgram"] {
+        for workers in WORKER_COUNTS {
+            let (a_at, b_at) = (local(family), if family == "unix-dgram" { unix_path("unix-dgram-b") } else { local(family) });
+            run(workers, async move {
+                let a = Datagram::bind(&a_at).expect("bind a");
+                let b = Datagram::bind(&b_at).expect("bind b");
+                let (a_at, b_at) = (a.local_addr().expect("a's address"), b.local_addr().expect("b's address"));
+                for (sent, room, count, truncated) in rows {
+                    let (written, given) = a.send_to(sent.to_vec(), &b_at).await;
+                    assert_eq!(written.expect("send_to"), sent.len(), "{} {:?}", family, sent);
+                    assert_eq!(given, sent.to_vec(), "send_to gives its buffer back");
+                    let (received, buffer) = b.recv_from(vec![0u8; room]).await;
+                    let got = received.expect("recv_from");
+                    assert_eq!((got.count, got.truncated), (count, truncated), "{} {:?}", family, sent);
+                    assert_eq!(&buffer[..count], &sent[..count], "{} {:?}", family, sent);
+                    assert_eq!(buffer.len(), room, "recv_from gives its buffer back whole");
+                    assert_eq!(got.from, a_at, "{} {:?}", family, sent);
+                }
+                a.connect(&b_at).expect("connect a");
+                b.connect(&a_at).expect("connect b");
+                for (sent, room, count, truncated) in rows {
+                    a.send(sent.to_vec()).await.0.expect("send");
+                    let (received, buffer) = b.recv(vec![0u8; room]).await;
+                    match received {
+                        Ok(got) => assert!(!truncated && got == count, "{} {:?}", family, sent),
+                        Err(error) => assert!(truncated && error.raw_os_error() == Some(crate::sys::EMSGSIZE), "{} {:?}", family, sent),
+                    }
+                    assert_eq!(&buffer[..count], &sent[..count], "{} {:?}", family, sent);
+                }
+            });
+            forget(local(family));
+            forget(unix_path("unix-dgram-b"));
+        }
+    }
+}
+
+#[test]
+fn an_address_the_driver_writes_decodes_within_bounds() {
+    // (family, port, path length field, first bytes, the address): whatever the length field
+    // says, a path keeps at most 108 bytes; a family the driver doesn't name is Unnamed.
+    let rows: [(u16, u16, u32, [u8; 4], SocketAddr); 6] = [
+        (1, 80, 0, [127, 0, 0, 1], SocketAddr::V4([127, 0, 0, 1], 80)),
+        (3, 0, 3, *b"/abc", SocketAddr::Unix(b"/ab".to_vec())),
+        (3, 0, 0, [0; 4], SocketAddr::Unix(Vec::new())),
+        (3, 0, 500, *b"/abc", SocketAddr::Unix([&b"/abc"[..], &[0u8; 104][..]].concat())),
+        (0, 0, 0, [0; 4], SocketAddr::Unnamed),
+        (9, 1, 0, [1; 4], SocketAddr::Unnamed),
+    ];
+    for (family, port, len, first, want) in rows {
+        let mut bytes = vec![0u8; crate::sys::ADDR_BYTES];
+        bytes[0..2].copy_from_slice(&family.to_ne_bytes());
+        bytes[2..4].copy_from_slice(&port.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&len.to_ne_bytes());
+        bytes[12..16].copy_from_slice(&first);
+        assert_eq!(SocketAddr::decode(&bytes), want, "family {} len {}", family, len);
+    }
+    assert_eq!(SocketAddr::decode(&[1u8; 10]), SocketAddr::Unnamed, "too short to be an address");
 }
 
 #[test]
@@ -233,7 +330,7 @@ fn a_write_all_bigger_than_the_socket_buffer_arrives_whole() {
     for workers in WORKER_COUNTS {
         let bytes = sent.clone();
         let (given, received) = run(workers, async move {
-            let listener = TcpListener::bind(LOCALHOST, 0).expect("bind");
+            let listener = TcpListener::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("bind");
             let port = listener.port().expect("port");
             let server = spawn(async move {
                 let stream = listener.accept().await.expect("accept");
@@ -248,7 +345,7 @@ fn a_write_all_bigger_than_the_socket_buffer_arrives_whole() {
                 }
                 received
             });
-            let client = TcpStream::connect(LOCALHOST, port).await.expect("connect");
+            let client = TcpStream::connect(&SocketAddr::V4(LOCALHOST, port)).await.expect("connect");
             let (written, given) = client.write_all(bytes).await;
             written.expect("client write");
             (given, server.await)
@@ -265,7 +362,7 @@ fn a_write_the_driver_refuses_fails_at_once_and_gives_back_its_buffer() {
     const TOO_BIG: usize = (64 << 20) + 1;
     for workers in WORKER_COUNTS {
         let (error, returned, reply) = run(workers, async {
-            let listener = TcpListener::bind(LOCALHOST, 0).expect("bind");
+            let listener = TcpListener::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("bind");
             let port = listener.port().expect("port");
             let server = spawn(async move {
                 let stream = listener.accept().await.expect("accept");
@@ -273,7 +370,7 @@ fn a_write_the_driver_refuses_fails_at_once_and_gives_back_its_buffer() {
                 buffer.truncate(read.expect("server read"));
                 buffer
             });
-            let client = TcpStream::connect(LOCALHOST, port).await.expect("connect");
+            let client = TcpStream::connect(&SocketAddr::V4(LOCALHOST, port)).await.expect("connect");
             let (refused, buffer) = client.write(vec![7u8; TOO_BIG]).await;
             let error = refused.expect_err("an oversized write").kind();
             client.write_all(b"after".to_vec()).await.0.expect("client write");

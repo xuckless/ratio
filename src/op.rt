@@ -166,7 +166,8 @@ impl Inner {
 }
 
 /// A pending op: awaiting it gives the syscall's result (or -errno) and its bytes. After a
-/// read or receive, the first `result` bytes are what arrived. Its turn is an `Option` only
+/// read or receive, the first `result` bytes are what arrived; after a RECVFROM, the bytes
+/// past the op's `len` hold the driver's `struct ratio_msg`. Its turn is an `Option` only
 /// so that `drop` can take it.
 pub struct Op {
     cell: Arc<Cell>,
@@ -196,8 +197,13 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
         requires { (turn.name ≡ it.old.kernel.name) × (specs.count turn ≡ 1) }
         ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
     {
-        let arrived = sys::count(got, it.bytes.len());
-        driver.take(it.key, &mut it.bytes[..arrived]);
+        // The bytes past the op's `len` are room for a RECVFROM's sender (`sys::MSG_BYTES`);
+        // the driver writes none for any other op.
+        let len = it.bytes.len();
+        let room = if it.op.len < len as u64 { it.op.len as usize } else { len };
+        let (data, msg) = it.bytes.split_at_mut(room);
+        let arrived = sys::count(got, data.len());
+        driver.take(it.key, &mut data[..arrived], msg);
         it.reap(turn, got)
     });
     // Wake after unlocking: the woken task may be polled on another thread at once.

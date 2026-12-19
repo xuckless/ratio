@@ -1,6 +1,6 @@
 //! A TCP echo server: `echo [port]`, default 7007. Try `nc 127.0.0.1 7007`.
 
-use ratio::net::{TcpListener, TcpStream};
+use ratio::net::{SocketAddr, TcpListener, TcpStream};
 
 async fn echo(stream: TcpStream) {
     let mut buffer = vec![0u8; 16384];
@@ -27,7 +27,7 @@ fn main() {
     let port = std::env::args().nth(1).and_then(|arg| arg.parse().ok()).unwrap_or(7007);
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     ratio::run(workers, async move {
-        let listener = TcpListener::bind([127, 0, 0, 1], port).expect("echo: can't listen");
+        let listener = TcpListener::bind(&SocketAddr::V4([127, 0, 0, 1], port)).expect("echo: can't listen");
         println!("echo: listening on 127.0.0.1:{} with {} workers", port, workers);
         loop {
             match listener.accept().await {
