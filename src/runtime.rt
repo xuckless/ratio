@@ -108,6 +108,15 @@ impl<T: Drop> Queue<T> {
         task
     }
 
+    /// Queues all of `tasks` at the back, leaving it empty.
+    fn append(&self, tasks: &mut VecDeque<T>)
+        panics_only_if { ⊥ }
+    {
+        let mut queue = self.tasks.lock();
+        queue.append(tasks);
+        self.len.store(queue.len(), Ordering::Release);
+    }
+
     /// Takes everything queued.
     fn drain(&self) -> VecDeque<T>
         panics_only_if { ⊥ }
@@ -185,6 +194,10 @@ struct Local {
     driver: RefCell<Driver>,
     /// The ops this worker's ring holds, by the key in their `user_data`.
     ops: RefCell<Slab<op::Submitted>>,
+    /// While `poll_io` handles completions, the tasks they wake wait here, to be queued at
+    /// once with one lock and at most one `wake_one`.
+    reaping: Cell<bool>,
+    woken: RefCell<VecDeque<Queued>>,
 }
 
 std::thread_local! {
@@ -223,6 +236,12 @@ impl Shared {
         };
         // Stealable: a task our queue can spare, or any task on the injector.
         let stealable = match own {
+            // `poll_io` queues these, and wakes for them, once its completions are handled.
+            // Only it borrows `woken` otherwise, and not while `reaping`.
+            Some(local) if local.reaping.get() => {
+                local.woken.borrow_mut().push_back(task);
+                false
+            }
             Some(local) => {
                 local.own.queue.push(task);
                 local.own.spare() > 0
@@ -288,12 +307,22 @@ impl Local {
         driver.wait(min_complete);
         let mut done = [sys::Done { user: 0, result: 0, flags: 0 }; REAP_BATCH];
         let reaped = driver.reap(&mut done);
+        self.reaping.set(true);
         for completion in &done[..reaped] {
             match ops.take(completion.user) {
                 Some(entry) => op::complete(entry, completion.result, &mut *driver),
                 // A key that finds nothing (UNWATCHED, or stale) has no op waiting; free its data.
                 None => driver.take(completion.user, &mut []),
             }
+        }
+        self.reaping.set(false);
+        let Ok(mut woken) = self.woken.try_borrow_mut() else { return };
+        if woken.is_empty() {
+            return;
+        }
+        self.own.queue.append(&mut woken);
+        if self.own.spare() > 0 {
+            self.shared.wake_one(Some(self.index));
         }
     }
 
@@ -404,7 +433,15 @@ where
 {
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
     own.notifier.set(driver.notifier()).ok();
-    let local = Rc::new(Local { index, own, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) });
+    let local = Rc::new(Local {
+        index,
+        own,
+        shared,
+        driver: RefCell::new(driver),
+        ops: RefCell::new(Slab::new()),
+        reaping: Cell::new(false),
+        woken: RefCell::new(VecDeque::new()),
+    });
     set_current(Rc::downgrade(&local));
     let mut ticks: u32 = 0;
     let mut search = Search::Uncounted;
