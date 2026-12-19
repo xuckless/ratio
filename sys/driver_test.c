@@ -5,14 +5,11 @@
 #define _GNU_SOURCE
 #include "driver.h"
 
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
+#include "test_os.h"
+
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 static int failures;
@@ -165,7 +162,7 @@ static void owns_data(int64_t d) {
     CHECK("take after reap", ratio_driver_take(d, 7, NULL, 0), 0);
     CHECK("take twice", ratio_driver_take(d, 7, NULL, 0), -RATIO_ENOENT);
     char got[4] = {0};
-    CHECK("pipe has the bytes", read(pipe_fds[0], got, 3), 3);
+    CHECK("pipe has the bytes", t_read(pipe_fds[0], got, 3), 3);
     CHECK("bytes as pushed", memcmp(got, "abc", 3), 0);
 
     // An empty pipe's read stays in flight; cancel it, then the slot frees on take.
@@ -231,7 +228,7 @@ static void unwatched_beside_slot_zero(int64_t d) {
         CHECK(rows[i].name, r, rows[i].push);
         left += r == 0;
     }
-    CHECK("feed the read", write(pipe_fds[1], "abc", 3), 3);
+    CHECK("feed the read", t_write(pipe_fds[1], "abc", 3), 3);
     int completed[N] = {0};
     char got[8] = {0};
     while (left > 0) {
@@ -348,7 +345,7 @@ static void notify_wakes_wait(int64_t d) {
         CHECK("notify is not a completion", ratio_driver_reap(d, done, 16), 0);
         pthread_join(thread, NULL);
         // Let the reads finish.
-        CHECK("feed the reads", write(pipe_fds[1], "12345678", (size_t)queued), queued);
+        CHECK("feed the reads", t_write(pipe_fds[1], "12345678", (size_t)queued), queued);
         for (int left = queued; left > 0;) {
             ratio_driver_wait(d, 1);
             int got = ratio_driver_reap(d, done, 16);
@@ -414,15 +411,16 @@ static void handles(int64_t d) {
     CHECK("close reopened", ratio_driver_close(again), 0);
 }
 
-// Opens a driver into `d` and finds the fds it opened for itself: those among the first
-// 64 open after the open that weren't before. Returns their count, at most 4.
+// Opens a driver into `d` and finds the fds it opened for itself: those open after the
+// open that weren't before. Returns their count, at most 4.
 static int open_with_fds(int64_t *d, int *fds) {
-    int open_before[64], n = 0;
-    for (int fd = 0; fd < 64; fd++) open_before[fd] = fcntl(fd, F_GETFD) >= 0;
+    static char open_before[T_FD_END / T_FD_STEP];
+    int n = 0;
+    for (int fd = 0; fd < T_FD_END; fd += T_FD_STEP) open_before[fd / T_FD_STEP] = t_open(fd);
     *d = ratio_driver_open(8);
     CHECK("open for driver fds", *d >= 0, 1);
-    for (int fd = 0; fd < 64 && n < 4; fd++) {
-        if (!open_before[fd] && fcntl(fd, F_GETFD) >= 0) fds[n++] = fd;
+    for (int fd = 0; fd < T_FD_END && n < 4; fd += T_FD_STEP) {
+        if (!open_before[fd / T_FD_STEP] && t_open(fd)) fds[n++] = fd;
     }
     CHECK("driver holds fds", n > 0, 1);
     return n;
@@ -464,7 +462,7 @@ static void driver_fds(void) {
     for (int k = 0; k < 2; k++) {
         for (int f = 0; f < n[k]; f++) {
             CHECK("ratio_close driver fd", ratio_close(fds[k][f]), -RATIO_EBADF);
-            CHECK("driver fd still open", fcntl(fds[k][f], F_GETFD) >= 0, 1);
+            CHECK("driver fd still open", t_open(fds[k][f]), 1);
         }
         CHECK("notify after", ratio_driver_notify(d[k]), 0);
         int r = ratio_driver_wait(d[k], 1);
@@ -475,11 +473,11 @@ static void driver_fds(void) {
         CHECK("ring still runs", result, 0);
     }
     int32_t result = 1, taken;
-    int spare = dup(pipe_fds[0]);
+    int spare = t_dup(pipe_fds[0]);
     struct call close_op = {.op = {.opcode = RATIO_CLOSE, .fd = spare}};
     run(d[0], &close_op, 1, &result, &taken);
     CHECK("close op on a caller's fd", result, 0);
-    spare = dup(pipe_fds[0]);
+    spare = t_dup(pipe_fds[0]);
     CHECK("ratio_close on a caller's fd", ratio_close(spare), 0);
     CHECK("ratio_close twice", ratio_close(spare), -RATIO_EBADF);
     for (int k = 0; k < 2; k++) CHECK("close driver-fd driver", ratio_driver_close(d[k]), 0);
@@ -567,10 +565,11 @@ static void uring_only(void) {}
 #endif
 
 int main(void) {
+    t_init();
     CHECK("version", ratio_driver_version(), RATIO_DRIVER_VERSION_MAJOR << 16 | RATIO_DRIVER_VERSION_MINOR);
     int64_t d = ratio_driver_open(8);
     CHECK("open", d >= 0, 1);
-    CHECK("pipe", pipe(pipe_fds), 0);
+    CHECK("pipe", t_pipe(pipe_fds), 0);
     single_ops(d);
     rejects(d);
     owns_data(d);

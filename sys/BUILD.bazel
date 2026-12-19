@@ -5,8 +5,9 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 # libratio_driver: the OS driver as a standalone C library, with no Rattle in it.
 # The only C in ratio, and the only code that makes syscalls. CONTRACT.md specifies it.
-# The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and FreeBSD; iocp.c is a
-# slot for a backend not written yet. common.c is every backend's, posix.c every one's but IOCP's.
+# The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and FreeBSD, iocp.c on
+# Windows (a mingw-w64 toolchain: iocp.c uses GNU C builtins). common.c is every backend's,
+# posix.c every one's but IOCP's.
 cc_library(
     name = "driver",
     srcs = ["common.c", "common.h", "version.c"] + select(
@@ -14,13 +15,16 @@ cc_library(
             "@platforms//os:linux": ["uring.c", "posix.c"],
             "@platforms//os:macos": ["kqueue.c", "posix.c"],
             "@platforms//os:freebsd": ["kqueue.c", "posix.c"],
-            # "@platforms//os:windows": ["iocp.c"],
+            "@platforms//os:windows": ["iocp.c"],
         },
         no_match_error = "no ratio driver backend for this OS yet (sys/CONTRACT.md, \"Writing a backend\")",
     ),
     hdrs = ["driver.h"],
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
-    linkopts = ["-pthread"],
+    linkopts = ["-pthread"] + select({
+        "@platforms//os:windows": ["-lws2_32", "-lntdll"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
 )
 
@@ -40,7 +44,7 @@ cc_shared_library(
 cc_test(
     name = "driver_test",
     size = "small",
-    srcs = ["driver_test.c"],
+    srcs = ["driver_test.c", "test_os.h"],
     linkopts = ["-pthread"],
     visibility = ["//visibility:public"],
     deps = [":driver"],

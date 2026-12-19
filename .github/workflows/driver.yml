@@ -74,9 +74,8 @@ jobs:
             gmake -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
             gmake -C sys fuzz FUZZ_CC=clang FUZZ_TIME=60
 
-  # Ready for the IOCP backend: turn it on once its file exists (sys/CONTRACT.md, "Writing a backend").
+  # The IOCP backend (sys/iocp.c), with MSYS2's clang and mingw-w64.
   windows:
-    if: false # until sys/iocp.c exists, and driver_test's fixtures are ported (sys/CONTRACT.md, "Conformance")
     runs-on: windows-latest
     defaults:
       run:
@@ -86,6 +85,15 @@ jobs:
       - uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
-          install: make mingw-w64-clang-x86_64-clang
-      - run: make -C sys CC=clang
-      - run: make -C sys test CC=clang
+          install: make mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-compiler-rt
+      - name: Build the libraries
+        run: make -C sys CC=clang
+      - name: driver_test
+        timeout-minutes: 3
+        run: make -C sys test CC=clang
+      - name: driver_test (ASan + UBSan)
+        timeout-minutes: 3
+        run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+      - name: Fuzz for 60 s (ASan + UBSan)
+        timeout-minutes: 5
+        run: make -C sys fuzz FUZZ_TIME=60

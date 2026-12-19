@@ -1,6 +1,6 @@
 # libratio_driver without Bazel or Rattle: GNU make and a C11 compiler.
 #
-#   make                  build/libratio_driver.a and build/libratio_driver.so
+#   make                  build/libratio_driver.a and build/libratio_driver.so (.dll on Windows)
 #   make test             build and run driver_test
 #   make fuzz             build driver_fuzz (clang) and run it for FUZZ_TIME seconds
 #   make clean
@@ -9,9 +9,9 @@
 # Or with no make at all, on Linux:
 #   cc -std=c11 -O2 -fPIC -c uring.c common.c posix.c version.c && ar rcs libratio_driver.a *.o
 #
-# The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and the BSDs. iocp.c
-# is a slot for a backend not written yet (CONTRACT.md, "Writing a backend"). common.c
-# is every backend's, posix.c every one's but IOCP's.
+# The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and the BSDs, iocp.c on
+# Windows (MSYS2's CLANG64 or MINGW64: clang or gcc with mingw-w64). common.c is every
+# backend's, posix.c every one's but IOCP's.
 
 UNAME := $(shell uname -s)
 BACKEND_Linux := uring.c
@@ -31,34 +31,43 @@ CFLAGS ?= -O2 -g
 WARN := -std=c11 -Wall -Wextra -Werror
 OUT ?= build
 FUZZ_TIME ?= 60
-SRCS := $(BACKEND) common.c $(if $(findstring iocp,$(BACKEND)),,posix.c) version.c
+WINDOWS := $(findstring iocp,$(BACKEND))
+# clang has no libFuzzer for mingw-w64: there fuzz_main.c feeds random inputs instead.
+FUZZ_SAN := $(if $(WINDOWS),address,fuzzer,address),undefined
+FUZZ_MAIN := $(if $(WINDOWS),fuzz_main.c)
+FUZZ_ARGS := $(if $(WINDOWS),$(FUZZ_TIME),-max_total_time=$(FUZZ_TIME) -rss_limit_mb=4096 $(OUT)/corpus)
+SRCS := $(BACKEND) common.c $(if $(WINDOWS),,posix.c) version.c
 OBJS := $(SRCS:%.c=$(OUT)/%.o)
+# Windows code is always position-independent, and its libraries are named apart.
+PIC := $(if $(WINDOWS),,-fPIC)
+SO := $(if $(WINDOWS),dll,so)
+LIBS := $(if $(WINDOWS),-lws2_32 -lntdll)
 
-all: $(OUT)/libratio_driver.a $(OUT)/libratio_driver.so
+all: $(OUT)/libratio_driver.a $(OUT)/libratio_driver.$(SO)
 
 $(OUT)/%.o: %.c driver.h common.h | $(OUT)
-	$(CC) $(WARN) $(CFLAGS) -fPIC -c $< -o $@
+	$(CC) $(WARN) $(CFLAGS) $(PIC) -c $< -o $@
 
 $(OUT)/libratio_driver.a: $(OBJS)
 	$(AR) rcs $@ $^
 
-$(OUT)/libratio_driver.so: $(OBJS)
-	$(CC) $(CFLAGS) -shared -pthread $^ -o $@
+$(OUT)/libratio_driver.$(SO): $(OBJS)
+	$(CC) $(CFLAGS) -shared -pthread $^ $(LIBS) -o $@
 
-$(OUT)/driver_test: driver_test.c $(OUT)/libratio_driver.a
-	$(CC) $(WARN) $(CFLAGS) -pthread $^ -o $@
+$(OUT)/driver_test: driver_test.c test_os.h $(OUT)/libratio_driver.a
+	$(CC) $(WARN) $(CFLAGS) -pthread driver_test.c $(OUT)/libratio_driver.a $(LIBS) -o $@
 
 test: $(OUT)/driver_test
 	$(OUT)/driver_test
 
 # libFuzzer needs clang. Leak checks are off: close leaks in-flight ops' data by design.
-$(OUT)/driver_fuzz: driver_fuzz.c $(SRCS) driver.h common.h | $(OUT)
-	$(FUZZ_CC) -std=c11 -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -pthread \
-		driver_fuzz.c $(SRCS) -o $@
+$(OUT)/driver_fuzz: driver_fuzz.c test_os.h $(FUZZ_MAIN) $(SRCS) driver.h common.h | $(OUT)
+	$(FUZZ_CC) -std=c11 -g -O1 -fsanitize=$(FUZZ_SAN) -fno-sanitize-recover=all -pthread \
+		driver_fuzz.c $(FUZZ_MAIN) $(SRCS) $(LIBS) -o $@
 
 fuzz: $(OUT)/driver_fuzz
 	mkdir -p $(OUT)/corpus
-	ASAN_OPTIONS=detect_leaks=0 $(OUT)/driver_fuzz -max_total_time=$(FUZZ_TIME) -rss_limit_mb=4096 $(OUT)/corpus
+	ASAN_OPTIONS=detect_leaks=0 $(OUT)/driver_fuzz $(FUZZ_ARGS)
 
 $(OUT):
 	mkdir -p $@

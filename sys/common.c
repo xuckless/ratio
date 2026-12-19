@@ -9,6 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
 const struct opcode OPCODES[RATIO_OPCODES] = {
     [RATIO_NOP] = {NO_DATA, 0},
     [RATIO_READ] = {OUT_LEN, 0},
@@ -39,7 +46,25 @@ static struct {
     uint32_t generation;
     uint64_t owner; // the owner thread's id; 0: none
 } table[DRIVERS];
-pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef _WIN32
+// An SRW lock: winpthreads' mutex makes a handle the first time it is contended, which
+// would look like a new driver's fd to the tests.
+static SRWLOCK table_lock = SRWLOCK_INIT;
+void lock_table(void) {
+    AcquireSRWLockExclusive(&table_lock);
+}
+void unlock_table(void) {
+    ReleaseSRWLockExclusive(&table_lock);
+}
+#else
+static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+void lock_table(void) {
+    pthread_mutex_lock(&table_lock);
+}
+void unlock_table(void) {
+    pthread_mutex_unlock(&table_lock);
+}
+#endif
 
 // The fds of every live driver, one bit per fd number, set and cleared under `table_lock`
 // together with the fds' opening and closing, so a check under the lock is never stale.
@@ -47,8 +72,15 @@ pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 #define DRIVER_FDS (1u << 20)
 static uint64_t driver_fds[DRIVER_FDS / 64];
 
+// Fds a backend keeps for the whole process, refused like a live driver's for good.
+static int kept_fds[2] = {-1, -1};
+
 int any_driver_fd(int fd) {
-    return fd >= 0 && (unsigned)fd < DRIVER_FDS && (driver_fds[fd / 64] >> (fd % 64) & 1);
+    return fd >= 0 && (((unsigned)fd < DRIVER_FDS && (driver_fds[fd / 64] >> (fd % 64) & 1)) || fd == kept_fds[0] || fd == kept_fds[1]);
+}
+
+void keep_driver_fd(int fd) {
+    kept_fds[kept_fds[0] >= 0] = fd;
 }
 
 // Under `table_lock`: sets or clears the bits of a driver's fds, as it opens or closes.
@@ -103,7 +135,7 @@ static void destroy(struct shared *d) {
 // CLOSE never see a driver's fd unmarked while it is the driver's.
 int64_t ratio_driver_open(uint32_t entries) {
     int err = 0;
-    pthread_mutex_lock(&table_lock);
+    lock_table();
     struct shared *d = backend_open(entries, &err);
     if (d && (d->fds[0] >= (int)DRIVER_FDS || d->fds[1] >= (int)DRIVER_FDS)) {
         destroy(d);
@@ -122,20 +154,20 @@ int64_t ratio_driver_open(uint32_t entries) {
         break;
     }
     if (d && handle < 0) destroy(d);
-    pthread_mutex_unlock(&table_lock);
+    unlock_table();
     return handle;
 }
 
 int ratio_driver_close(int64_t handle) {
     struct shared *d = owned(handle);
     if (!d) return -RATIO_EBADF;
-    pthread_mutex_lock(&table_lock);
+    lock_table();
     uint32_t slot = (uint32_t)handle;
     __atomic_store_n(&table[slot].owner, 0, __ATOMIC_RELEASE);
     table[slot].driver = NULL;
     mark_driver_fds(d, 0);
     destroy(d);
-    pthread_mutex_unlock(&table_lock);
+    unlock_table();
     return 0;
 }
 
@@ -143,10 +175,10 @@ int ratio_driver_notify(int64_t handle) {
     if (handle < 0) return -RATIO_EBADF;
     uint32_t slot = (uint32_t)handle, generation = (uint32_t)((uint64_t)handle >> 32);
     if (slot >= DRIVERS) return -RATIO_EBADF;
-    pthread_mutex_lock(&table_lock);
+    lock_table();
     struct shared *d = table[slot].driver;
     int result = d && table[slot].generation == generation ? backend_notify(d) : -RATIO_EBADF;
-    pthread_mutex_unlock(&table_lock);
+    unlock_table();
     return result;
 }
 
@@ -175,9 +207,9 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
     if (driver_fd(d, op->fd)) return -RATIO_EBADF;
     if (op->opcode >= RATIO_OPCODES) return -RATIO_EINVAL;
     if (OPCODES[op->opcode].closes) {
-        pthread_mutex_lock(&table_lock);
+        lock_table();
         int theirs = any_driver_fd(op->fd);
-        pthread_mutex_unlock(&table_lock);
+        unlock_table();
         if (theirs) return -RATIO_EBADF;
     }
     enum data kind = OPCODES[op->opcode].data;

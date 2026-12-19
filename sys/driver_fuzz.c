@@ -1,6 +1,7 @@
 // libFuzzer harness for the driver contract (CONTRACT.md): each input is a sequence of
 // calls, with any opcodes, fds, sizes, users and handles, including stale ones, while
-// another thread notifies whatever handle is current. Backend-neutral POSIX C. Run under
+// another thread notifies whatever handle is current. Backend-neutral C, on POSIX or
+// Windows through test_os.h. Run under
 // ASan and UBSan, with leak checks off (close leaks the data of ops still in flight, by
 // design):
 //
@@ -16,16 +17,13 @@
 #define _GNU_SOURCE
 #include "driver.h"
 
-#include <errno.h>
-#include <fcntl.h>
+#include "test_os.h"
+
 #include <pthread.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
 #define EXPECT(cond)                                                                              \
     do {                                                                                          \
@@ -38,14 +36,14 @@
 // Users the fuzzer picks from, and which ops push takes with each: UNWATCHED (0), which takes
 // no data, small slots, the same slots in another generation (slot 0's beside UNWATCHED),
 // users out of the slots' range, and the driver's own.
-enum takes { ANY, NO_DATA, NOTHING };
+enum takes { ANY, DATALESS, NOTHING };
 static const struct {
     uint64_t user;
     enum takes takes;
 } USERS[] = {
-    {0, NO_DATA}, {1ull << 32, ANY}, {1, ANY}, {2, ANY}, {3, ANY}, {(1ull << 32) | 1, ANY}, {(1ull << 32) | 2, ANY},
-    {RATIO_MAX_HELD - 1, ANY}, {0x7fffffffull << 32, ANY}, {RATIO_MAX_HELD, NO_DATA},
-    {(1ull << 31) | RATIO_MAX_HELD, NO_DATA}, {UINT64_MAX, NOTHING}, {(1ull << 31) | 1, NOTHING},
+    {0, DATALESS}, {1ull << 32, ANY}, {1, ANY}, {2, ANY}, {3, ANY}, {(1ull << 32) | 1, ANY}, {(1ull << 32) | 2, ANY},
+    {RATIO_MAX_HELD - 1, ANY}, {0x7fffffffull << 32, ANY}, {RATIO_MAX_HELD, DATALESS},
+    {(1ull << 31) | RATIO_MAX_HELD, DATALESS}, {UINT64_MAX, NOTHING}, {(1ull << 31) | 1, NOTHING},
 };
 #define NUSERS (sizeof USERS / sizeof *USERS)
 // The user of the fuzzer's own cancels at the end of an input.
@@ -61,13 +59,13 @@ static uint8_t big[RATIO_MAX_DATA + 16];
 // weren't before, into fds[at] and fds[at + 1]. A backend with one fd fills both slots
 // with it; one with more than two fails here.
 static int64_t open_driver(uint32_t entries, int *fds, int at) {
-    static char before[1024];
-    for (int fd = 0; fd < 1024; fd++) before[fd] = fcntl(fd, F_GETFD) >= 0;
+    static char before[T_FD_END / T_FD_STEP];
+    for (int fd = 0; fd < T_FD_END; fd += T_FD_STEP) before[fd / T_FD_STEP] = t_open(fd);
     int64_t d = ratio_driver_open(entries);
     EXPECT(d >= 0);
     int n = 0;
-    for (int fd = 0; fd < 1024; fd++) {
-        if (before[fd] || fcntl(fd, F_GETFD) < 0) continue;
+    for (int fd = 0; fd < T_FD_END; fd += T_FD_STEP) {
+        if (before[fd / T_FD_STEP] || !t_open(fd)) continue;
         EXPECT(n < 2);
         fds[at + n++] = fd;
     }
@@ -146,7 +144,7 @@ static int reap(int64_t d, size_t cap, int take_all) {
 
 // Unblocks what the fds can, cancels the rest, and waits until every op has completed.
 static void drain(int64_t d, const int *fds) {
-    for (int i = 1; i < 4; i++) write(fds[i], "x", 1);
+    for (int i = 1; i < 4; i++) t_write(fds[i], "x", 1);
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (int round = 0;; round++) {
@@ -182,21 +180,25 @@ static void drain(int64_t d, const int *fds) {
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     static pthread_t thread;
     if (!thread) {
-        signal(SIGPIPE, SIG_IGN);
+        t_init();
         pthread_create(&thread, NULL, notifier, NULL);
+        // A backend may make fds for the whole process at its first open (IOCP's shared
+        // port, and its router thread's), which aren't a driver's own: make them before any
+        // open counts its own.
+        EXPECT(ratio_driver_close(ratio_driver_open(1)) == 0);
     }
     struct input in = {data, size};
     memset(model, 0, sizeof model);
     cancels_in_flight = 0;
 
-    // fds: pipe read, pipe write, socketpair ends, /dev/null, all non-blocking; then bad
+    // fds: pipe read, pipe write, socket pair ends, /dev/null, all non-blocking; then bad
     // numbers; then the driver's own, which push must refuse for any op; then the other
     // driver's, which push must refuse for CLOSE.
     int fds[NFDS] = {-1, -1, -1, -1, -1, -1, 9999, 0x7fffffff, -1, -1, -1, -1};
-    EXPECT(pipe(fds) == 0);
-    EXPECT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds + 2) == 0);
-    fds[4] = open("/dev/null", O_RDWR);
-    for (int i = 0; i < 5; i++) EXPECT(fcntl(fds[i], F_SETFL, O_NONBLOCK) == 0);
+    EXPECT(t_pipe(fds) == 0);
+    EXPECT(t_socketpair(fds + 2) == 0);
+    fds[4] = t_null();
+    for (int i = 0; i < 5; i++) EXPECT(t_nonblock(fds[i]) == 0);
     int64_t d = open_driver((uint32_t)next(&in, 1) % 64 + 1, fds, 8);
     __atomic_store_n(&current, d, __ATOMIC_RELAXED);
     int64_t stale = d;
@@ -224,14 +226,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             memcpy(big, when, sizeof when);
             // CLOSE closes only a copy of the pipe's read end, or tries a bad fd or a driver's.
             int spare = -1;
-            if (opcode == RATIO_CLOSE) op.fd = next(&in, 1) % 4 ? (spare = dup(fds[0])) : fds[6 + next(&in, 1) % 6];
+            if (opcode == RATIO_CLOSE) op.fd = next(&in, 1) % 4 ? (spare = t_dup(fds[0])) : fds[6 + next(&in, 1) % 6];
             const uint8_t *bytes = next(&in, 1) % 8 ? big : NULL;
             int r = ratio_driver_push(d, &op, bytes, data_len);
-            if (r != 0 && spare >= 0) close(spare);
+            if (r != 0 && spare >= 0) t_close(spare);
             int input = opcode == RATIO_WRITE || opcode == RATIO_CONNECT || opcode == RATIO_SEND || opcode == RATIO_TIMEOUT;
             int output = opcode == RATIO_READ || opcode == RATIO_RECV;
             int bad = opcode >= RATIO_OPCODES || USERS[u].takes == NOTHING ||
-                      ((input || output) && USERS[u].takes == NO_DATA) ||
+                      ((input || output) && USERS[u].takes == DATALESS) ||
                       (input && (data_len > RATIO_MAX_DATA || (data_len && !bytes))) ||
                       (opcode == RATIO_TIMEOUT && data_len != 16) || (output && op.len > RATIO_MAX_DATA);
             int own = op.fd == fds[8] || op.fd == fds[9] ||
@@ -286,7 +288,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             int64_t h = handles[next(&in, 1) % 5];
             struct ratio_op nop = {.opcode = RATIO_NOP};
             struct ratio_done done[1];
-            if (h == d) break;
+            // d + 1 is the other driver when both slots are on the same generation.
+            if (h == d || h == other) break;
             EXPECT(ratio_driver_push(h, &nop, NULL, 0) == -RATIO_EBADF);
             EXPECT(ratio_driver_wait(h, 0) == -RATIO_EBADF);
             EXPECT(ratio_driver_reap(h, done, 1) == -RATIO_EBADF);
@@ -299,8 +302,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         case 7: { // feed or empty the fds so ops complete
             uint8_t bytes[64] = {0};
             int fd = fds[next(&in, 1) % 5];
-            if (next(&in, 1) % 2) write(fd, bytes, (size_t)next(&in, 1) % 64 + 1);
-            else read(fd, bytes, sizeof bytes);
+            if (next(&in, 1) % 2) t_write(fd, bytes, (size_t)next(&in, 1) % 64 + 1);
+            else t_read(fd, bytes, sizeof bytes);
             break;
         }
         case 8: // close mid-sequence: in-flight ops are cancelled, and their data leaks
@@ -326,6 +329,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     EXPECT(ratio_driver_notify(other) == 0);
     EXPECT(ratio_driver_wait(other, 1) >= 0);
     EXPECT(ratio_driver_close(other) == 0);
-    for (int i = 0; i < 5; i++) close(fds[i]);
+    for (int i = 0; i < 5; i++) t_close(fds[i]);
     return 0;
 }

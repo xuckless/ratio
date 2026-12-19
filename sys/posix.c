@@ -41,10 +41,10 @@ int error_of(int e) {
 #endif
 
 int ratio_close(int32_t fd) {
-    pthread_mutex_lock(&table_lock);
+    lock_table();
     // Under the lock, so no driver opens or closes the number between check and close.
     int result = any_driver_fd(fd) ? -RATIO_EBADF : close(fd) < 0 ? error_of(errno) : 0;
-    pthread_mutex_unlock(&table_lock);
+    unlock_table();
     return result;
 }
 

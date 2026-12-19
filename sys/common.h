@@ -9,8 +9,6 @@
 
 #include "driver.h"
 
-#include <pthread.h>
-
 // Where an op's bytes go, by opcode.
 enum data {
     NO_DATA,   // none
@@ -68,11 +66,18 @@ struct shared {
     size_t spare_bytes;
 };
 
-// The process-wide lock over the handle table and the fd bitmap.
-extern pthread_mutex_t table_lock;
+// Take and release `table_lock`, the process-wide lock over the handle table and the fd
+// bitmap.
+void lock_table(void);
+void unlock_table(void);
 
 // Under `table_lock`: whether `fd` belongs to a live driver.
 int any_driver_fd(int fd);
+
+// Under `table_lock`: marks an fd the backend keeps for the whole process, not one driver's
+// (IOCP's shared completion port and AFD device), so CLOSE and ratio_close refuse it for
+// good. At most two.
+void keep_driver_fd(int fd);
 
 // axiom: a driver for this handle owned by the calling thread, or NULL.
 struct shared *owned(int64_t handle);
