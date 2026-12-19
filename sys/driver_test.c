@@ -9,6 +9,7 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -24,7 +25,8 @@ static int failures;
     } while (0)
 
 // One op with its data: `in` is copied by push, and `out` receives take's copy, `msg`
-// (if not NULL) take_msg's.
+// (if not NULL) take_msg's. A `lent` call goes through a lent buffer instead: `in` written
+// into it and push_buf, or room for op.len; then take_buf_msg, its bytes copied to `out`.
 struct call {
     struct ratio_op op;
     const void *in;
@@ -32,6 +34,7 @@ struct call {
     void *out;
     size_t out_len;
     struct ratio_msg *msg;
+    int lent;
 };
 
 // Pushes the calls (users 1 .. n; 0 takes no data), waits until each has completed, takes
@@ -39,16 +42,34 @@ struct call {
 static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t *taken) {
     for (int i = 0; i < n; i++) {
         calls[i].op.user = (uint64_t)i + 1;
-        CHECK("push", ratio_driver_push(d, &calls[i].op, calls[i].in, calls[i].in_len), 0);
+        uint64_t id;
+        uint8_t *ptr;
+        size_t len = calls[i].in ? calls[i].in_len : calls[i].op.len;
+        if (calls[i].lent) {
+            CHECK("alloc", ratio_buf_alloc(d, len, &id, &ptr), 0);
+            if (calls[i].in) memcpy(ptr, calls[i].in, len);
+        }
+        int r = calls[i].lent ? ratio_driver_push_buf(d, &calls[i].op, id, len) : ratio_driver_push(d, &calls[i].op, calls[i].in, calls[i].in_len);
+        CHECK("push", r, 0);
     }
     for (int left = n; left > 0;) {
         ratio_driver_wait(d, 1);
         struct ratio_done done[16];
         int got = ratio_driver_reap(d, done, 16);
         for (int i = 0; i < got; i++) {
-            uint64_t k = done[i].user - 1;
+            uint64_t k = done[i].user - 1, id;
+            uint8_t *ptr;
+            size_t size;
             results[k] = done[i].result;
-            taken[k] = ratio_driver_take_msg(d, done[i].user, calls[k].out, calls[k].out_len, calls[k].msg, sizeof *calls[k].msg);
+            if (!calls[k].lent) {
+                taken[k] = ratio_driver_take_msg(d, done[i].user, calls[k].out, calls[k].out_len, calls[k].msg, sizeof *calls[k].msg);
+                continue;
+            }
+            taken[k] = ratio_driver_take_buf_msg(d, done[i].user, &id, &ptr, &size, calls[k].msg, sizeof *calls[k].msg);
+            if (taken[k] < 0) continue;
+            CHECK("take_buf_msg", (size_t)taken[k] <= size, 1);
+            if (calls[k].out) memcpy(calls[k].out, ptr, (size_t)taken[k] < calls[k].out_len ? (size_t)taken[k] : calls[k].out_len);
+            CHECK("free", ratio_buf_free(d, id), 0);
         }
         left -= got;
     }
@@ -114,7 +135,7 @@ static void single_ops(int64_t d) {
     memset(secret, 'S', sizeof secret);
     for (size_t i = 0; i < sizeof SINGLE / sizeof *SINGLE; i++) {
         memset(buffer, 0, sizeof buffer);
-        struct call call = {SINGLE[i].op, SINGLE[i].in, SINGLE[i].in_len, buffer, sizeof buffer, NULL};
+        struct call call = {SINGLE[i].op, SINGLE[i].in, SINGLE[i].in_len, buffer, sizeof buffer, NULL, 0};
         if (call.op.opcode == RATIO_WRITE && call.op.fd == 0) call.op.fd = pipe_fds[1];
         if (call.op.opcode == RATIO_READ && call.op.fd == 0) call.op.fd = pipe_fds[0];
         int32_t result = 1 << 30, taken = 1 << 30;
@@ -479,11 +500,12 @@ static void datagrams(int64_t d) {
         {"udp6", RATIO_AF_INET6, 0},
         {"unix datagram", RATIO_AF_UNIX, -RATIO_EAFNOSUPPORT},
     };
-    enum to { TO_B, CONNECTED, RECV_B, DGRAM_B };
+    enum to { TO_B, CONNECTED, RECV_B, DGRAM_B, LENT_DGRAM_B };
     static const struct {
         const char *name;
         enum to to;       // TO_B: SENDTO a→b; CONNECTED: SEND on a, connected to b; RECV_B: RECVFROM on b;
-                          // DGRAM_B: RECV_DGRAM on b, which names no sender
+                          // DGRAM_B: RECV_DGRAM on b, which names no sender; LENT_DGRAM_B: the same
+                          // into a lent buffer, its flags from take_buf_msg
         const char *bytes; // what a sends
         size_t len;       // the bytes sent, or RECVFROM's len
         int32_t result;   // the op's result, and take's
@@ -507,6 +529,10 @@ static void datagrams(int64_t d) {
         {"recv_dgram: cut, and flagged", DGRAM_B, "0123", 4, 4, RATIO_MSG_TRUNC},
         {"send an empty one", CONNECTED, "", 0, 0, 0},
         {"recv_dgram: zero-length", DGRAM_B, "", 16, 0, 0},
+        {"send for a lent recv_dgram", CONNECTED, "hello world", 11, 11, 0},
+        {"lent recv_dgram: a whole datagram", LENT_DGRAM_B, "hello world", 16, 11, 0},
+        {"send a long one to a lent buffer", CONNECTED, "0123456789", 10, 10, 0},
+        {"lent recv_dgram: cut, and take_buf_msg flags it", LENT_DGRAM_B, "0123", 4, 4, RATIO_MSG_TRUNC},
     };
     for (size_t f = 0; f < sizeof families / sizeof *families; f++) {
         struct ratio_addr at[2] = {address(families[f].family, "dgram-a"), address(families[f].family, "dgram-b")};
@@ -520,12 +546,12 @@ static void datagrams(int64_t d) {
         CHECK(families[f].name, fds[0] >= 0 && fds[1] >= 0, 1);
         for (int k = 0; k < 2; k++) CHECK("bound address", ratio_local_addr(fds[k], &at[k], sizeof at[k]), 0);
         for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
-            int receives = rows[i].to == RECV_B || rows[i].to == DGRAM_B;
+            int receives = rows[i].to == RECV_B || rows[i].to == DGRAM_B || rows[i].to == LENT_DGRAM_B;
             if (receives && rows[i].result < 0) continue; // nothing was sent
             uint8_t in[256], out[32] = {0};
             struct ratio_msg msg;
             memset(&msg, 0xff, sizeof msg);
-            struct call call = {.op = {.fd = fds[receives]}, .out = out, .out_len = sizeof out, .msg = &msg};
+            struct call call = {.op = {.fd = fds[receives]}, .out = out, .out_len = sizeof out, .msg = &msg, .lent = rows[i].to == LENT_DGRAM_B};
             if (receives) {
                 call.op.opcode = rows[i].to == RECV_B ? RATIO_RECVFROM : RATIO_RECV_DGRAM;
                 call.op.len = rows[i].len;
@@ -784,17 +810,32 @@ static void lent_buffers(int64_t d) {
         case TAKE: CHECK(name, ratio_driver_take(d, op.user, NULL, 0), rows[i].want); break;
         }
     }
+    // Close leaves a LENT buffer allocated, its pointer valid (CONTRACT.md §11): written and
+    // read after, under ASan. Nothing frees it but its owner, here free(3) for LeakSanitizer.
+    memcpy(ptrs[OTHER], "kept", 4);
     CHECK("close the other driver", ratio_driver_close(other), 0);
+    CHECK("a lent buffer outlives close", memcmp(ptrs[OTHER], "kept", 4), 0);
+    CHECK("its id with the driver gone", ratio_buf_free(other, ids[OTHER]), -RATIO_EBADF);
+    free(ptrs[OTHER]);
 }
 
 // SEND_ZC over TCP (Linux refuses zero copy on Unix sockets): the completion comes first and
-// counts the bytes; take, or for a lent buffer buf_free, gives -EBUSY until the OS let go of the
-// data ([uring]: the notification), then succeeds, and the peer gets the bytes as sent.
+// counts the bytes; take_msg, or for a lent buffer take_buf_msg, gives -EBUSY until the OS let
+// go of the data ([uring]: the notification), then succeeds, and the peer gets the bytes as
+// sent. With RLIMIT_MEMLOCK at 0 the OS can't pin the pages ([uring]: -ENOMEM): the driver
+// sends a copy instead, and the result is the same but for RATIO_MSG_COPIED, which a backend
+// with no zero copy gives every time.
 static void send_zc(int64_t d) {
     static const struct {
         const char *name;
-        int lent; // pushed from a lent buffer, freed with buf_free; else copied, freed with take
-    } rows[] = {{"send_zc, copied in", 0}, {"send_zc, from a lent buffer", 1}};
+        int lent;    // pushed from a lent buffer, taken back with take_buf_msg; else copied in
+        int memlock; // the soft RLIMIT_MEMLOCK is 0 for the send
+    } rows[] = {
+        {"send_zc, copied in", 0, 0},
+        {"send_zc, from a lent buffer", 1, 0},
+        {"send_zc that can't pin: a copy, flagged", 0, 1},
+        {"send_zc from a lent buffer that can't pin", 1, 1},
+    };
     int listener = ratio_tcp_listen(0x7f000001, 0, 4), client = ratio_tcp_socket();
     struct ratio_addr at;
     CHECK("send_zc's listener", ratio_local_addr(listener, &at, sizeof at), 0);
@@ -807,9 +848,15 @@ static void send_zc(int64_t d) {
     CHECK("send_zc's connection", server >= 0, 1);
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         const char *name = rows[i].name;
+        // A process that may lock memory (CAP_IPC_LOCK, as root has) pins past the limit.
+        if (rows[i].memlock && !t_memlock_zero(1)) {
+            fprintf(stderr, "skip %s: memory locking isn't limited here\n", name);
+            continue;
+        }
         char text[] = "zero copy";
         uint64_t id = 0;
         uint8_t *ptr = (uint8_t *)text;
+        size_t size;
         struct ratio_op op = {.user = 1, .opcode = RATIO_SEND_ZC, .fd = client};
         if (rows[i].lent) {
             CHECK(name, ratio_buf_alloc(d, sizeof text, &id, &ptr), 0);
@@ -825,16 +872,24 @@ static void send_zc(int64_t d) {
             int n = ratio_driver_reap(d, done, 4);
             for (int k = 0; k < n; k++) result = done[k].user == 1 ? done[k].result : result;
         }
+        if (rows[i].memlock) t_memlock_zero(0);
         CHECK(name, result, (int)sizeof text);
         // Until the OS lets go, only -EBUSY; a wait returns when its notification comes.
+        struct ratio_msg msg = {0};
         int r;
-        for (int tries = 0; (r = rows[i].lent ? ratio_buf_free(d, id) : ratio_driver_take(d, 1, NULL, 0)) == -RATIO_EBUSY && tries < 100; tries++) {
+        for (int tries = 0; (r = rows[i].lent ? ratio_driver_take_buf_msg(d, 1, &id, &ptr, &size, &msg, sizeof msg) : ratio_driver_take_msg(d, 1, NULL, 0, &msg, sizeof msg)) == -RATIO_EBUSY && tries < 100; tries++) {
             // reap takes the notification in (it is no completion: none comes back).
             struct ratio_done none[4];
             ratio_driver_wait(d, 1);
             CHECK(name, ratio_driver_reap(d, none, 4), 0);
         }
         CHECK(name, r, 0);
+#ifdef __linux__
+        CHECK(name, msg.flags, rows[i].memlock ? RATIO_MSG_COPIED : 0);
+#else
+        CHECK(name, msg.flags, RATIO_MSG_COPIED);
+#endif
+        if (rows[i].lent) CHECK(name, ratio_buf_free(d, id), 0);
         CHECK(name, ratio_driver_take(d, 1, NULL, 0), -RATIO_ENOENT);
         char got[sizeof text] = {0};
         CHECK(name, t_read(server, got, sizeof got), (int)sizeof got);
@@ -844,69 +899,91 @@ static void send_zc(int64_t d) {
     for (int k = 0; k < 3; k++) CHECK("send_zc's sockets", ratio_close(fds[k]), 0);
 }
 
-// drain (CONTRACT.md §11), each row on a driver of its own, closed after: with ops of every
-// kind pending, a read of the empty pipe copied and lent, a write reaped and not taken and a
-// one-second TIMEOUT, it cancels and takes them all (0), the lent buffer is the caller's again,
-// and nothing is held; on an idle driver it returns 0 at once; with cancels turned off (a
-// test hook) the pending read outlives a 20 ms timeout (-ETIME) and stays held, until a drain
-// that cancels. Under ASan, a close that leaked after a 0 would fail the run.
+// drain and close (CONTRACT.md §11), each row on a driver of its own, closed after: with ops
+// of every kind pending, a read of the empty pipe copied and lent, a write reaped and not taken
+// and a one-second TIMEOUT, it cancels and takes them all (0), the lent buffer is the caller's
+// again, and nothing is held; on an idle driver it returns 0 at once; with cancels turned off
+// (a test hook) the pending read outlives a 20 ms timeout (-ETIME) and stays held, until a drain
+// that cancels; with its own TIMEOUT refused (a test hook) it returns that error at once rather
+// than wait with no deadline. A close with only reaped data, copied and lent, not taken frees
+// it all without a drain. Under ASan, a close that leaked after a 0 would fail the run.
 #ifdef RATIO_TEST_HOOKS
-extern int ratio_test_drain_cancels;
+extern int ratio_test_drain_cancels, ratio_test_drain_timer_fails;
 #endif
 static void drains(void) {
+    enum pending { IDLE, ALL, REAPED };
     static const struct {
         const char *name;
-        int pending; // the ops above are pushed first
-        int cancels; // drain cancels (the test hook)
+        enum pending pending; // ALL: the ops above; REAPED: the write, and a lent one, reaped
+        int cancels;          // drain cancels (a test hook)
+        int timer_fails;      // drain's TIMEOUT is refused (a test hook)
+        int drains;           // drain before the close
         int32_t timeout_ms, want;
     } rows[] = {
-        {"drain with ops pending", 1, 1, -1, 0},
-        {"drain an idle driver", 0, 1, 0, 0},
-        {"drain times out", 1, 0, 20, -RATIO_ETIME},
+        {"drain with ops pending", ALL, 1, 0, 1, -1, 0},
+        {"drain an idle driver", IDLE, 1, 0, 1, 0, 0},
+        {"drain times out", ALL, 0, 0, 1, 20, -RATIO_ETIME},
+        {"drain whose timer is refused", ALL, 1, 1, 1, 1000, -RATIO_ENOMEM},
+        {"close frees reaped data", REAPED, 1, 0, 0, 0, 0},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         const char *name = rows[i].name;
 #ifndef RATIO_TEST_HOOKS
         // Bazel's build has no hooks: drain always cancels there.
-        if (!rows[i].cancels) continue;
+        if (!rows[i].cancels || rows[i].timer_fails) continue;
 #endif
         int64_t d = ratio_driver_open(8);
-        uint64_t id = 0;
+        uint64_t id = 0, wid = 0;
         uint8_t *ptr;
-        if (rows[i].pending) {
+        if (rows[i].pending != IDLE) {
             CHECK(name, ratio_buf_alloc(d, 8, &id, &ptr), 0);
-            struct ratio_op ops[4] = {
+            struct ratio_op ops[5] = {
                 {.user = 1, .opcode = RATIO_READ, .fd = pipe_fds[0], .len = 8, .offset = -1},
                 {.user = 2, .opcode = RATIO_READ, .fd = pipe_fds[0], .offset = -1},
                 {.user = 3, .opcode = RATIO_WRITE, .fd = pipe_fds[1], .offset = -1},
                 {.user = 4, .opcode = RATIO_TIMEOUT},
+                {.user = 5, .opcode = RATIO_WRITE, .fd = pipe_fds[1], .offset = -1},
             };
-            CHECK(name, ratio_driver_push(d, &ops[0], NULL, 0), 0);
-            CHECK(name, ratio_driver_push_buf(d, &ops[1], id, 8), 0);
-            CHECK(name, ratio_driver_push(d, &ops[3], (const uint8_t *)ONE_S, sizeof ONE_S), 0);
-            // The write's byte would feed a read: it goes to a pipe of its own.
+            if (rows[i].pending == ALL) {
+                CHECK(name, ratio_driver_push(d, &ops[0], NULL, 0), 0);
+                CHECK(name, ratio_driver_push_buf(d, &ops[1], id, 8), 0);
+                CHECK(name, ratio_driver_push(d, &ops[3], (const uint8_t *)ONE_S, sizeof ONE_S), 0);
+            }
+            // The writes' bytes would feed a read: they go to a pipe of their own.
             int spare[2];
             CHECK(name, t_pipe(spare), 0);
-            ops[2].fd = spare[1];
+            ops[2].fd = ops[4].fd = spare[1];
             CHECK(name, ratio_driver_push(d, &ops[2], (const uint8_t *)"x", 1), 0);
+            if (rows[i].pending == REAPED) {
+                CHECK(name, ratio_buf_alloc(d, 8, &wid, &ptr), 0);
+                CHECK(name, ratio_driver_push_buf(d, &ops[4], wid, 1), 0);
+            }
             // Reaped, and not taken.
-            for (int written = 0; !written;) {
+            for (int written = 0; written != (rows[i].pending == REAPED ? 3 : 1);) {
                 ratio_driver_wait(d, 1);
                 struct ratio_done done[4];
                 int n = ratio_driver_reap(d, done, 4);
-                for (int k = 0; k < n; k++) written |= done[k].user == 3;
+                for (int k = 0; k < n; k++) written |= (done[k].user == 3) | (done[k].user == 5) << 1;
             }
             t_close(spare[0]);
             t_close(spare[1]);
         }
+        if (!rows[i].drains) {
+            // The unpushed lent buffer is the caller's to free; the reaped data is close's.
+            CHECK(name, ratio_buf_free(d, id), 0);
+            CHECK(name, ratio_driver_close(d), 0);
+            continue;
+        }
 #ifdef RATIO_TEST_HOOKS
         __atomic_store_n(&ratio_test_drain_cancels, rows[i].cancels, __ATOMIC_RELAXED);
+        __atomic_store_n(&ratio_test_drain_timer_fails, rows[i].timer_fails, __ATOMIC_RELAXED);
 #endif
         CHECK(name, ratio_driver_drain(d, rows[i].timeout_ms), rows[i].want);
 #ifdef RATIO_TEST_HOOKS
         __atomic_store_n(&ratio_test_drain_cancels, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&ratio_test_drain_timer_fails, 0, __ATOMIC_RELAXED);
 #endif
-        if (rows[i].want == -RATIO_ETIME) {
+        if (rows[i].want < 0) {
             CHECK(name, ratio_driver_take(d, 1, NULL, 0), -RATIO_EBUSY);
             CHECK(name, ratio_driver_drain(d, -1), 0);
         }

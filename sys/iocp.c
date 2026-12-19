@@ -128,6 +128,9 @@ int error_of(int native) {
 // What an op gives when its handle reports the end (ERROR_HANDLE_EOF, or a pipe whose
 // writer closed, ERROR_BROKEN_PIPE): a read's 0, READABLE's "hung up", or an error.
 #define END_FAILS INT32_MIN
+// SEND_ZC is SEND here: every one is sent from a copy (common.h).
+const int ZC_COPIES = 1;
+
 static const int32_t AT_END[RATIO_OPCODES] = {
     [RATIO_NOP] = END_FAILS,
     [RATIO_READ] = 0,

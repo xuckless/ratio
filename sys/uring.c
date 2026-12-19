@@ -65,6 +65,8 @@ static const uint32_t SETUP_FLAGS[] = {
     0,
 };
 
+const int ZC_COPIES = 0;
+
 // The driver's own fds, in shared.fds: the ring and the notify eventfd.
 enum { RING, EVENT };
 
@@ -213,6 +215,8 @@ void backend_queue(struct shared *shared, const struct ratio_op *op, struct held
     sqe->off = OPS[op->opcode].position ? op->offset : 0;
     sqe->user_data = held ? op->user | DATA_TAG : op->user;
     if (held) sqe->addr = (uint64_t)(uintptr_t)held->bytes;
+    // The fd, for a SEND_ZC that reap may send again as a SEND.
+    if (held) held->op = (uint32_t)op->fd;
     uint32_t len = held ? (uint32_t)held->len : 0, target = (uint32_t)op->addr;
     switch (OPCODES[op->opcode].data) {
     case NO_DATA: break;
@@ -270,6 +274,23 @@ int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
     return rest < 0 ? rest : first + rest;
 }
 
+// Queues SEND_ZC `held` of `user` again as a plain SEND, making room by submitting if the
+// queue is full. Whether it went: if not, its -ENOMEM is the completion.
+static int resend(struct ratio_driver *d, uint64_t user, struct held *held) {
+    if (!free_sqes(d)) submit(d, 0);
+    struct io_uring_sqe *sqe = next_sqe(d);
+    if (!sqe) return 0;
+    sqe->opcode = IORING_OP_SEND;
+    sqe->rw_flags = MSG_NOSIGNAL;
+    sqe->fd = (int32_t)held->op;
+    sqe->addr = (uint64_t)(uintptr_t)held->bytes;
+    sqe->len = (uint32_t)held->len;
+    sqe->user_data = user | DATA_TAG;
+    d->sq_local_tail++;
+    held->flags |= RATIO_MSG_COPIED;
+    return 1;
+}
+
 int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
     struct ratio_driver *d = (struct ratio_driver *)owned(handle);
     if (!d) return -RATIO_EBADF;
@@ -285,15 +306,21 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
         if (cqe->user_data == CUT_USER) continue;
         uint64_t user = TAGGED(cqe->user_data) ? cqe->user_data & ~DATA_TAG : cqe->user_data;
         // A SEND_ZC's notification: the kernel let go of its buffer. No completion of its own;
-        // the held slot is still the op's, since take refused it until now.
+        // the held slot is still the op's, since take refused it until now. It may come
+        // before the CQE that announces it: the count goes below 0 until that one comes.
         if (TAGGED(cqe->user_data) && (cqe->flags & IORING_CQE_F_NOTIF)) {
             struct held *zc = held_of(&d->shared, user);
-            if (zc) zc->phase = FREED;
+            if (zc && --zc->notifs == 0 && zc->phase == NOTIFYING) zc->phase = FREED;
             continue;
         }
         struct held *held = TAGGED(cqe->user_data) ? held_of(&d->shared, user) : NULL;
         int32_t result = cqe->res;
         uint32_t flags = 0;
+        if (held && (cqe->flags & IORING_CQE_F_MORE)) held->notifs++;
+        // A SEND_ZC that couldn't pin its pages (RLIMIT_MEMLOCK) goes again as a SEND from the
+        // same bytes, once: its completion is that SEND's, flagged as copied.
+        if (held && held->opcode == RATIO_SEND_ZC && result == -RATIO_ENOMEM && !(held->flags & RATIO_MSG_COPIED) && resend(d, user, held)) continue;
+        if (held && held->opcode == RATIO_SEND_ZC) flags = held->flags & RATIO_MSG_COPIED;
         // A RECVFROM's sender and truncation, from the msghdr the kernel wrote back.
         if (held && held->opcode == RATIO_RECVFROM) {
             struct head *h = (struct head *)held->bytes;
@@ -308,7 +335,7 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
             result = (int32_t)held->len;
         }
         if (held) reaped(&d->shared, user, result, flags);
-        if (held && (cqe->flags & IORING_CQE_F_MORE)) held->phase = NOTIFYING;
+        if (held && held->notifs > 0) held->phase = NOTIFYING;
         out[n++] = (struct ratio_done){.user = user, .result = result, .flags = cqe->flags};
     }
     __atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE);

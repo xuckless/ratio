@@ -110,7 +110,8 @@ enum ratio_opcode {
     RATIO_RECVFROM = 12, // fd, len (bytes to receive); output, and the sender, for take_msg
     RATIO_SEND_ZC = 13,  // fd, data: SEND, from the driver's buffer without the OS's copy where it can
                          // (io_uring); take frees the data only after the OS's notification. Pays
-                         // off for sends of 64 KB and up (CONTRACT.md §8)
+                         // off for sends of 64 KB and up (CONTRACT.md §8). Where the OS can't pin
+                         // the pages it is a plain SEND, and take_msg says RATIO_MSG_COPIED
     RATIO_RECV_DGRAM = 14, // fd, len: RECV of one datagram on a datagram socket; take_msg says if
                            // it was cut (RATIO_MSG_TRUNC), with no sender. Not for stream sockets
     RATIO_OPCODES = 15,
@@ -140,10 +141,12 @@ struct ratio_addr {
     uint8_t bytes[RATIO_PATH_MAX];
 };
 
-// What take_msg gives of a RECVFROM or RECV_DGRAM besides its bytes.
-#define RATIO_MSG_TRUNC 1u // the datagram was longer than the op's len: the rest is lost
+// What take_msg gives of a RECVFROM, RECV_DGRAM or SEND_ZC besides its bytes.
+#define RATIO_MSG_TRUNC 1u  // the datagram was longer than the op's len: the rest is lost
+#define RATIO_MSG_COPIED 2u // a SEND_ZC the OS sent from a copy: it couldn't pin the pages
+                            // ([uring] -ENOMEM past RLIMIT_MEMLOCK), or has no zero copy
 struct ratio_msg {
-    struct ratio_addr from; // the sender; family RATIO_AF_NONE if unnamed, the op failed, or a RECV_DGRAM
+    struct ratio_addr from; // the sender; family RATIO_AF_NONE if unnamed, the op failed, or not a RECVFROM
     uint32_t flags;         // RATIO_MSG_*
     uint32_t reserved;      // 0
 };
@@ -201,9 +204,9 @@ int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *
 // Returns the number of ops submitted, or -RATIO_E* (-EINTR is harmless).
 int ratio_driver_wait(int64_t driver, uint32_t min_complete);
 
-// take, also giving a RECVFROM's sender and flags: for a RECVFROM or a RECV_DGRAM, if `msg_len`
+// take, also giving a RECVFROM's sender and flags: for a RECVFROM, RECV_DGRAM or SEND_ZC, if `msg_len`
 // is at least sizeof(struct ratio_msg), writes one struct ratio_msg to `msg` (all zero if the op
-// failed; a RECV_DGRAM's names no sender). For any other op `msg` is left alone. take(d, u, out, n) is
+// failed; only a RECVFROM's names a sender). For any other op `msg` is left alone. take(d, u, out, n) is
 // take_msg(d, u, out, n, NULL, 0).
 int ratio_driver_take_msg(int64_t driver, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len);
 
@@ -234,8 +237,9 @@ int ratio_driver_drain(int64_t driver, int32_t timeout_ms);
 // can touch: it lends its own pooled buffers out, takes them back for an op, and never frees
 // one the OS may still use. CONTRACT.md §6, "Lent buffers", has the states and which pointer
 // is valid when. An id is never 0 and names one buffer of one driver: an id freed, made up,
-// or another driver's gives -ENOENT, never another buffer. Closing the driver frees its LENT
-// buffers (their pointers die with it); a HELD one goes as held data does.
+// or another driver's gives -ENOENT, never another buffer. Closing the driver leaves its LENT
+// buffers allocated (their pointers stay valid, on any thread, and are never freed: free them
+// first); a HELD one goes as held data does.
 
 // Lends a buffer of `len` bytes (at most RATIO_MAX_DATA): its id into *id, and its bytes,
 // the caller's to read and write, into *ptr. 0, or -EBADF, -EINVAL (len; id or ptr NULL), -ENOMEM.
@@ -258,6 +262,12 @@ int ratio_driver_push_buf(int64_t driver, const struct ratio_op *op, uint64_t id
 // lends out the driver's buffer under a new id (its size is the op's len). take's errors, then
 // -EINVAL (id, ptr or size NULL; an op whose data is not plain bytes), -ENOMEM.
 int ratio_driver_take_buf(int64_t driver, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size);
+
+// take_buf, also giving the flags as take_msg does: a RECV_DGRAM's RATIO_MSG_TRUNC, a SEND_ZC's
+// RATIO_MSG_COPIED. take_buf(d, u, i, p, s) is take_buf_msg(d, u, i, p, s, NULL, 0).
+int ratio_driver_take_buf_msg(int64_t driver, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size, void *msg,
+                              size_t msg_len);
+
 
 // Blocking socket setup; no backend runs these asynchronously yet. Each socket is
 // close-on-exec and blocking; IPv6 ones are IPV6_V6ONLY. `addr` is a struct ratio_addr of

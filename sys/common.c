@@ -30,7 +30,7 @@ const struct opcode OPCODES[RATIO_OPCODES] = {
     [RATIO_READABLE] = {NO_DATA, 0, 0},
     [RATIO_SENDTO] = {IN_MSG, 0, 0},
     [RATIO_RECVFROM] = {OUT_MSG, 0, 1},
-    [RATIO_SEND_ZC] = {IN_LEN, 0, 0},
+    [RATIO_SEND_ZC] = {IN_LEN, 0, 1},
     [RATIO_RECV_DGRAM] = {OUT_LEN, 0, 1},
 };
 
@@ -121,8 +121,9 @@ static int driver_fd(const struct shared *d, int fd) {
     return fd == d->fds[0] || fd == d->fds[1];
 }
 
-// Frees the spare buffers and the held table, then the backend's part. Held buffers leak,
-// though their list doesn't: the OS may still use them (CONTRACT.md §11).
+// Frees the spare buffers, the held data the OS let go of, and the held table, then the
+// backend's part. Held buffers the OS may still use leak, though their list doesn't
+// (CONTRACT.md §11). LENT buffers leak too: a binding may still hold their pointers.
 static void destroy(struct shared *d) {
     for (unsigned k = 0; k < CLASSES; k++) {
         while (d->spare[k]) {
@@ -131,9 +132,10 @@ static void destroy(struct shared *d) {
             d->spare[k] = next;
         }
     }
-    // A LENT buffer is no op's: no OS has it. A HELD one is in the held table, and leaks with it.
-    for (size_t i = 0; i < d->lent_cap; i++) {
-        if (d->lent[i].phase == LENT) free(d->lent[i].bytes);
+    // Reaped and not taken: no OS has the bytes, and no caller a pointer to them (a HELD lent
+    // buffer's pointer must not be used), so they go, the lent ones' bytes too.
+    for (size_t i = 0; i < d->held_cap; i++) {
+        if (d->held[i].bytes && d->held[i].phase == FREED) free(d->held[i].bytes);
     }
     free(d->lent);
     free(d->held);
@@ -376,12 +378,24 @@ struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t fl
     if (!held) return NULL;
     held->phase = FREED;
     held->result = result;
-    held->flags = flags;
+    held->flags = flags | (ZC_COPIES && held->opcode == RATIO_SEND_ZC ? RATIO_MSG_COPIED : 0);
     return held;
 }
 
 int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_len) {
     return ratio_driver_take_msg(handle, user, out, out_len, NULL, 0);
+}
+
+// Writes op `held`'s struct ratio_msg to `msg`, if it has room and the op reports one.
+static void write_msg(const struct held *held, void *msg, size_t msg_len) {
+    if (!msg || msg_len < sizeof(struct ratio_msg) || !OPCODES[held->opcode].reports) return;
+    // Only of an op that succeeded: a reused head holds another op's sender. Only a RECVFROM
+    // has a head, and names one.
+    struct head *head = held->msg ? (struct head *)held->bytes : NULL;
+    struct ratio_msg m = {0};
+    if (held->result >= 0 && head) from_sockaddr(head->addr, head->addr_len, &m.from);
+    if (held->result >= 0) m.flags = held->flags & (RATIO_MSG_TRUNC | RATIO_MSG_COPIED);
+    memcpy(msg, &m, sizeof m);
 }
 
 int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len) {
@@ -391,21 +405,17 @@ int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t ou
     if (!held) return -RATIO_ENOENT;
     if (held->phase != FREED) return -RATIO_EBUSY;
     size_t n = out_len < arrived(held) ? out_len : arrived(held);
-    struct head *head = held->msg ? (struct head *)held->bytes : NULL;
-    if (n && out) memcpy(out, held->bytes + (head ? sizeof *head : 0), n);
-    if (msg && msg_len >= sizeof(struct ratio_msg) && OPCODES[held->opcode].reports) {
-        // Only of an op that succeeded: a reused head holds another op's sender. A RECV_DGRAM
-        // names none.
-        struct ratio_msg m = {0};
-        if (held->result >= 0 && head) from_sockaddr(head->addr, head->addr_len, &m.from);
-        if (held->result >= 0) m.flags = held->flags & RATIO_MSG_TRUNC;
-        memcpy(msg, &m, sizeof m);
-    }
+    if (n && out) memcpy(out, held->bytes + (held->msg ? sizeof(struct head) : 0), n);
+    write_msg(held, msg, msg_len);
     release(d, held);
     return out ? (int)n : 0;
 }
 
 int ratio_driver_take_buf(int64_t handle, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size) {
+    return ratio_driver_take_buf_msg(handle, user, id, ptr, size, NULL, 0);
+}
+
+int ratio_driver_take_buf_msg(int64_t handle, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size, void *msg, size_t msg_len) {
     struct shared *d = owned(handle);
     if (!d) return -RATIO_EBADF;
     if (!id || !ptr || !size) return -RATIO_EINVAL;
@@ -419,6 +429,7 @@ int ratio_driver_take_buf(int64_t handle, uint64_t user, uint64_t *id, uint8_t *
     if (!lent) return -RATIO_ENOMEM;
     if (held->lent) *id = LENT_ID(d, lent->serial, held->lent - 1);
     int n = (int)arrived(held);
+    write_msg(held, msg, msg_len);
     lent->phase = LENT;
     *ptr = lent->bytes;
     *size = lent->size;
@@ -461,8 +472,12 @@ int ratio_buf_free(int64_t handle, uint64_t id) {
 // never completes shows its timeout.
 int ratio_test_drain_cancels = 1;
 #define DRAIN_CANCELS() __atomic_load_n(&ratio_test_drain_cancels, __ATOMIC_RELAXED)
+// And 1 makes drain's own TIMEOUT refused, as when memory is out.
+int ratio_test_drain_timer_fails = 0;
+#define DRAIN_TIMER_FAILS() __atomic_load_n(&ratio_test_drain_timer_fails, __ATOMIC_RELAXED)
 #else
 #define DRAIN_CANCELS() 1
+#define DRAIN_TIMER_FAILS() 0
 #endif
 
 // Pushes `op` (without data, or a TIMEOUT's), submitting the queue while it is full.
@@ -505,9 +520,11 @@ int ratio_driver_drain(int64_t handle, int32_t timeout_ms) {
         if (expired) return -RATIO_ETIME;
         struct ratio_op op = {.user = timer, .opcode = left ? RATIO_TIMEOUT : RATIO_CANCEL, .addr = timer};
         int r = 0;
-        if (left && !timing && timeout_ms >= 0) r = push_now(handle, d, &op, span, sizeof span), timing = r == 0;
+        if (left && !timing && timeout_ms >= 0) r = DRAIN_TIMER_FAILS() ? -RATIO_ENOMEM : push_now(handle, d, &op, span, sizeof span), timing = r == 0;
         if (!left && !cutting) r = push_now(handle, d, &op, NULL, 0), cutting = r == 0;
-        if (r && !left) return r;
+        // Either refused: without its timer drain would wait past its deadline, without its
+        // cancel for a timer that may never fire.
+        if (r) return r;
         ratio_driver_wait(handle, 1);
         struct ratio_done done[64];
         while (ratio_driver_reap(handle, done, 64) == 64) {}

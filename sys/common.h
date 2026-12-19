@@ -88,6 +88,9 @@ struct held {
     uint32_t lent;  // the bytes are lent buffer `lent - 1` (push_buf), or 0: the driver's own
     uint32_t opcode;
     uint32_t flags; // RATIO_MSG_* of an op that reports them, from reaped
+    // [uring] a SEND_ZC's notifications still to come: +1 for each CQE with IORING_CQE_F_MORE,
+    // -1 for each notification, whichever comes first, so the bytes are freed only at 0.
+    int32_t notifs;
 };
 
 // A lent buffer's life (CONTRACT.md §6, "Lent buffers"): UNLENT entries are free and linked
@@ -158,6 +161,9 @@ int error_of(int e);
 
 // Whether the OS's sockets are ready to use: [iocp] Winsock started; elsewhere always.
 int sockets_ready(void);
+// Whether the backend's SEND_ZC always copies (kqueue, iocp: it is SEND), so reaped flags
+// every one RATIO_MSG_COPIED. [uring]: 0; reap flags those it sent again as a SEND.
+extern const int ZC_COPIES;
 
 // Under `table_lock`: a new driver for at least `entries` queued ops with its fds in
 // fds[], zeroed but for its own fields, or NULL with -RATIO_E* in *err.

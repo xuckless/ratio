@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -152,6 +153,12 @@ static inline int t_null(void) {
     return h == INVALID_HANDLE_VALUE ? -1 : (int)(intptr_t)h;
 }
 
+// Windows has no memory-lock limit: its SEND_ZC copies anyway.
+static inline int t_memlock_zero(int on) {
+    (void)on;
+    return 1;
+}
+
 #else
 #define T_FD_STEP 1
 #define T_FD_END 1024
@@ -210,6 +217,16 @@ static inline void t_path(char *out, size_t n, const char *tag) {
 
 static inline void t_unlink(const char *path) {
     unlink(path);
+}
+
+// on: sets the soft RLIMIT_MEMLOCK to 0, and says whether it binds this process (not root,
+// which may lock past it); off: puts the limit back.
+static inline int t_memlock_zero(int on) {
+    static struct rlimit saved;
+    if (!on) return setrlimit(RLIMIT_MEMLOCK, &saved) == 0;
+    if (geteuid() == 0 || getrlimit(RLIMIT_MEMLOCK, &saved)) return 0;
+    struct rlimit zero = {0, saved.rlim_max};
+    return setrlimit(RLIMIT_MEMLOCK, &zero) == 0;
 }
 
 static inline int t_udp_self(void) {

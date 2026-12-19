@@ -25,6 +25,9 @@
 
 // What an op waits for when its first try would block: its fd's filter, or a timer. Ops
 // without a row never wait.
+// SEND_ZC is SEND here: every one is sent from a copy (common.h).
+const int ZC_COPIES = 1;
+
 static const short FILTER[RATIO_OPCODES] = {
     [RATIO_READ] = EVFILT_READ,
     [RATIO_WRITE] = EVFILT_WRITE,

@@ -42,7 +42,7 @@ Errors are negative `RATIO_E*` values from `driver.h`, the same numbers on every
 |---|---|
 | 1.0 | First version. |
 | 2.0 | CONNECT's data is a `struct ratio_addr`, not a `sockaddr` ([§3](#3-types)): no OS address layout reaches a binding. New: SENDTO and RECVFROM ([§8](#8-opcodes-and-their-data)), `take_msg`, the socket helpers for every family (IPv4, IPv6, Unix; stream and datagram), `RATIO_MAX_DATAGRAM`. A 1.x binding that never pushes CONNECT runs unchanged. |
-| 2.1 | Lent buffers ([§6](#lent-buffers)): `ratio_buf_alloc`, `ratio_buf_free`, `ratio_driver_push_buf`, `ratio_driver_take_buf`, zero copy without giving up the driver's ownership. `RATIO_SEND_ZC` ([§8](#8-opcodes-and-their-data)): a send the OS makes from the driver's buffer, whose data take frees only after the OS's notification. `ratio_driver_drain` ([§11](#11-close)): close without a leak. `RATIO_RECV_DGRAM` ([§8](#8-opcodes-and-their-data)): one datagram with its truncation flag and no sender, for a connected socket. Nothing a 2.0 binding calls changes. |
+| 2.1 | Lent buffers ([§6](#lent-buffers)): `ratio_buf_alloc`, `ratio_buf_free`, `ratio_driver_push_buf`, `ratio_driver_take_buf`, zero copy without giving up the driver's ownership. `RATIO_SEND_ZC` ([§8](#8-opcodes-and-their-data)): a send the OS makes from the driver's buffer, whose data take frees only after the OS's notification. `ratio_driver_drain` ([§11](#11-close)): close without a leak. `RATIO_RECV_DGRAM` ([§8](#8-opcodes-and-their-data)): one datagram with its truncation flag and no sender, for a connected socket. `ratio_driver_take_buf_msg`: take_buf with take_msg's flags. A SEND_ZC the OS can't pin goes as a copy, flagged `RATIO_MSG_COPIED`. Close frees reaped data it held and leaves LENT buffers allocated. Nothing a 2.0 binding calls changes. |
 | 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). Errors are the `RATIO_E*` constants, Linux's numbers on every OS ([Errors](#errors)); on Linux nothing changes. |
 
 ## 3. Types
@@ -66,8 +66,8 @@ All integers are fixed-width, in the host's byte order. Layouts are C's, and bin
 | | `scope` | u32 | INET6: the scope id (an interface index). |
 | | `len` | u32 | UNIX: the path's length, no NUL; 0 is unnamed. At most 108 (Linux, Windows) or 104 (the BSDs); a longer one gives -EINVAL. Linux's abstract names begin with a 0 byte. |
 | | `bytes` | u8[108] | INET: the address in its first 4 bytes, network order as written; INET6: its first 16; UNIX: the path. |
-| `struct ratio_msg` (128 bytes) | `from` | `ratio_addr` | A RECVFROM's sender, from `take_msg`; family NONE if unnamed, the op failed, or a RECV_DGRAM. |
-| | `flags` | u32 | `RATIO_MSG_TRUNC` (1): the datagram was longer than the op's `len`; the rest is lost. |
+| `struct ratio_msg` (128 bytes) | `from` | `ratio_addr` | A RECVFROM's sender, from `take_msg`; family NONE if unnamed, the op failed, or another op. |
+| | `flags` | u32 | `RATIO_MSG_TRUNC` (1): the datagram was longer than the op's `len`; the rest is lost. `RATIO_MSG_COPIED` (2): a SEND_ZC sent from a copy ([§8](#8-opcodes-and-their-data)). |
 | | `reserved` | u32 | 0. |
 
 A driver handle is an `int64_t`. An address crosses the ABI as bytes with their length (push's `data`, the helpers' `addr, addr_len`), and is read only if that length is exactly 120 (CONNECT and the helpers) or at least 120 (SENDTO), so a binding can't hand a short one. The driver converts it to and from the OS's `sockaddr` (`socket.c`, every backend's), so a binding never builds one.
@@ -142,6 +142,7 @@ Every transition, refused ones included (driver_test's `lent_buffers` walks them
 | InFlight | `ratio_driver_take_buf(d, user, ...)` or `take` | InFlight | -EBUSY |
 | Reaped | `take_buf(d, user, &id, &ptr, &size)` | Lent | the bytes that arrived, as take counts them; the same id and `ptr` |
 | Reaped | `take` or `take_msg` | Lent | as take: arrived bytes copied out, the buffer the caller's again |
+| Reaped | `ratio_driver_take_buf_msg(d, user, &id, &ptr, &size, &msg, n)` | Lent | as take_buf, and `msg` as take_msg writes it: a RECV_DGRAM's `RATIO_MSG_TRUNC`, a SEND_ZC's `RATIO_MSG_COPIED` (driver_test's `datagrams`, the lent RECV_DGRAM rows; `send_zc`) |
 | Reaped | `ratio_buf_free` | Free | 0; its op's held data goes too, so a later take gives -ENOENT |
 | Reaped | `push_buf` again | Reaped | -EBUSY: take it first |
 | Lent | `take_buf` or `take` again (taken twice) | Lent | -ENOENT: no data held under the user |
@@ -149,8 +150,9 @@ Every transition, refused ones included (driver_test's `lent_buffers` walks them
 | any | any call with another driver's id | unchanged | -ENOENT |
 | (none) | `take_buf` of a reaped READ, WRITE, RECV or SEND pushed with plain `push` | Lent, under a new id | the bytes that arrived; the op's own buffer, its size the op's len: zero copy for receives the driver allocated |
 | (none) | `take_buf` of an op whose data isn't plain bytes (CONNECT, TIMEOUT, SENDTO, RECVFROM) | - | -EINVAL; take it with take |
-| Lent | `ratio_driver_close(d)` | gone | freed: every pointer to it is invalid |
-| InFlight, Reaped | `ratio_driver_close(d)` | gone | as held data ([§11](#11-close)): leaked, or [iocp] freed by the router once the OS lets go. `ratio_driver_drain` first leaks nothing |
+| Lent | `ratio_driver_close(d)` | gone | left allocated: its pointer stays valid for `size` bytes, on any thread, and nothing frees it (2.1; free it first). So a binding may keep a pointer for as long as it holds the buffer, whatever closes the driver meanwhile (Rattle's leases rest on this: [Leases](#leases)). driver_test's `lent_buffers`, the other driver's buffer |
+| InFlight | `ratio_driver_close(d)` | gone | as held data ([§11](#11-close)): leaked, or [iocp] freed by the router once the OS lets go. `ratio_driver_drain` first leaks nothing |
+| Reaped | `ratio_driver_close(d)` | gone | freed with the held data the OS let go of ([§11](#11-close)) |
 
 A lent buffer is held data like any op's while it is InFlight or Reaped: the held slot of its op's user is busy, and §7's rules on users apply unchanged.
 
@@ -191,8 +193,8 @@ A backend that needs no tag must still refuse the same users, so that a binding 
 | `READABLE` (10) | fd | none | > 0 once the fd has data, a connection waiting, or a hang-up | `IORING_OP_POLL_ADD`, `POLLIN`, one-shot; the result is the poll mask | `EVFILT_READ`, `EV_ONESHOT`; the result is `POLLIN`, with `POLLHUP` at end of stream | `IOCTL_AFD_POLL` on a socket, a zero-byte read on another handle; the result is AFD's event mask, or 1; see [below](#iocp) |
 | `SENDTO` (11) | fd | input: the datagram's bytes, then a `struct ratio_addr`, its destination (`data_len` ≥ 120) | bytes sent (the whole datagram, or an error) | `IORING_OP_SENDMSG`, `MSG_NOSIGNAL`, a `msghdr` in the head | `sendmsg` like SEND | `WSASendTo`, overlapped |
 | `RECVFROM` (12) | fd, len | output, `len` bytes; the sender, for `take_msg` | bytes received, at most `len`; a longer datagram's rest is lost and its `ratio_msg` says `RATIO_MSG_TRUNC` | `IORING_OP_RECVMSG`, flags 0; reap copies the `msghdr`'s `msg_namelen` and `MSG_TRUNC` into the head | `recvmsg(MSG_DONTWAIT)` like RECV, its `msg_flags` read at once | `WSARecvFrom`, overlapped; truncation is the completion's `STATUS_BUFFER_OVERFLOW` |
-| `SEND_ZC` (13) | fd | input | bytes sent, as SEND; its completion may come before the OS is done with the data, and take gives -EBUSY until it is | `IORING_OP_SEND_ZC`, `MSG_NOSIGNAL`: a first CQE with the result (`IORING_CQE_F_MORE` when a notification follows) is the completion; the notification CQE (`IORING_CQE_F_NOTIF`), which reap swallows, frees the data for take. On a socket the kernel can't send zero copy from (any but TCP and UDP) the result is -EOPNOTSUPP, and -ENOMEM once the pages it pins pass the process's `RLIMIT_MEMLOCK` (8 MB by default: 32 connections with 128 KB each in flight fit, 512 don't): use SEND for either | `send` as SEND | `WSASend` as SEND |
-| `RECV_DGRAM` (14) | fd, len | output, `len` bytes; the flags, for `take_msg` | bytes received, at most `len`, of one datagram; a longer one's rest is lost and its `ratio_msg` says `RATIO_MSG_TRUNC`, with no sender. `take_buf` of a lent one gives its bytes, not the flag. On a stream socket: the backend's (Linux drops the bytes it counts), so don't | `IORING_OP_RECV`, `MSG_TRUNC`: the result is the datagram's whole length, which reap cuts to `len` and flags | `recvmsg(MSG_DONTWAIT)` with no name, its `msg_flags` read at once | `WSARecv`, overlapped; truncation as RECVFROM's |
+| `SEND_ZC` (13) | fd | input | bytes sent, as SEND; its completion may come before the OS is done with the data, and take gives -EBUSY until it is | `IORING_OP_SEND_ZC`, `MSG_NOSIGNAL`: a first CQE with the result (`IORING_CQE_F_MORE` when a notification follows) is the completion; the notification CQE (`IORING_CQE_F_NOTIF`), which reap swallows, frees the data for take. On a socket the kernel can't send zero copy from (any but TCP and UDP) the result is -EOPNOTSUPP: use SEND there. Past the process's `RLIMIT_MEMLOCK` (8 MB by default: 32 connections with 128 KB each in flight fit, 512 don't) the kernel can't pin the pages and gives -ENOMEM: reap swallows that CQE and queues the op again as `IORING_OP_SEND` from the same bytes, once, so its completion is that SEND's, and `take_msg` flags it `RATIO_MSG_COPIED`; any notification the failed one announced is still waited for (`held.notifs`). A queue too full to take it, even after a submit, leaves -ENOMEM as the result. A notification that came before the CQE announcing it is counted too, so the data is freed whichever comes first. driver_test's `send_zc`, with the soft limit at 0 | `send` as SEND; `RATIO_MSG_COPIED` always | `WSASend` as SEND; `RATIO_MSG_COPIED` always |
+| `RECV_DGRAM` (14) | fd, len | output, `len` bytes; the flags, for `take_msg` | bytes received, at most `len`, of one datagram; a longer one's rest is lost and its `ratio_msg` says `RATIO_MSG_TRUNC`, with no sender. `take_buf_msg` of a lent one gives its bytes and the flag. On a stream socket: the backend's (Linux drops the bytes it counts), so don't | `IORING_OP_RECV`, `MSG_TRUNC`: the result is the datagram's whole length, which reap cuts to `len` and flags | `recvmsg(MSG_DONTWAIT)` with no name, its `msg_flags` read at once | `WSARecv`, overlapped; truncation as RECVFROM's |
 
 Notes:
 
@@ -280,7 +282,7 @@ Owner only. `out` must be valid for `out_len` bytes, or NULL. Frees the held dat
 
 ### `int ratio_driver_take_msg(int64_t driver, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len)`
 
-`take`, which also gives a RECVFROM's sender and flags: for a RECVFROM or a RECV_DGRAM, if `msg_len` ≥ 128, it writes one `struct ratio_msg` to `msg` (all zero if the op failed or was cancelled; a RECV_DGRAM's names no sender). For any other op, or a shorter `msg_len`, `msg` is left alone. `take(d, u, out, n)` is `take_msg(d, u, out, n, NULL, 0)`. `msg` must be valid for `msg_len` bytes, or NULL; it is written only during the call, like `out`.
+`take`, which also gives a RECVFROM's sender and flags: for a RECVFROM, RECV_DGRAM or SEND_ZC, if `msg_len` ≥ 128, it writes one `struct ratio_msg` to `msg` (all zero if the op failed or was cancelled; only a RECVFROM's names a sender). For any other op, or a shorter `msg_len`, `msg` is left alone. `take(d, u, out, n)` is `take_msg(d, u, out, n, NULL, 0)`. `msg` must be valid for `msg_len` bytes, or NULL; it is written only during the call, like `out`.
 
 Taking is how data is freed. A binding takes after every reaped completion whose op had data, including failed and cancelled ones; `take` on a user that holds nothing is a cheap -ENOENT, so ratio takes after any completion it has no op for.
 
@@ -294,6 +296,7 @@ Owner only, all four; the states are [§6's](#lent-buffers). Pointer arguments (
 | `int ratio_buf_free(int64_t d, uint64_t id)` | 0; -EBADF; -ENOENT (no lent buffer of this driver has `id`); -EBUSY (its op isn't reaped, or is a SEND_ZC the OS hasn't let go of) |
 | `int ratio_driver_push_buf(int64_t d, const struct ratio_op *op, uint64_t id, size_t len)` | push's results, in push's order, with -EINVAL also for an opcode whose data isn't plain bytes; then -ENOENT (no such buffer; id 0); -EBUSY (an op has it); -EINVAL (`len` above its size); then push's -EBUSY (queue full) and -ENOMEM. An input op sends the buffer's first `len` bytes, an output op receives up to `len` into it; `op->len` is ignored |
 | `int ratio_driver_take_buf(int64_t d, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size)` | the bytes that arrived; -EBADF; -EINVAL (a NULL pointer); -ENOENT, -EBUSY as take; -EINVAL (data that isn't plain bytes); -ENOMEM (no room to lend). Writes `*id`, `*ptr`, `*size` only on success |
+| `int ratio_driver_take_buf_msg(int64_t d, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size, void *msg, size_t msg_len)` | take_buf's results; on success also writes `msg` as `take_msg` does. `take_buf(d, u, i, p, s)` is `take_buf_msg(d, u, i, p, s, NULL, 0)` |
 
 ### `int ratio_driver_notify(int64_t driver)`
 
@@ -331,9 +334,9 @@ Blocking setup, on any thread; no backend runs these asynchronously. `addr` is a
 1. Retires the handle: from now on every call on it, `notify` included, gives -EBADF, and its slot may be reopened under a new generation.
 2. Unmarks the driver's fds in the bitmap and closes them.
 3. Abandons every op: queued ones never start, and in-flight ones are cancelled by the OS. No completion of them is ever delivered.
-4. Frees the driver's own memory, but **leaks the held data of every op still in flight**: the OS may still read or write it after the close returns, so freeing it would be a use-after-free. [uring]: closing the ring fd cancels its requests asynchronously; the kernel lets go of the buffers at some later point that userspace can't observe. A caller that wants no leak calls `ratio_driver_drain` first (below).
+4. Frees the driver's own memory and the held data of ops reaped and not taken (no OS has those bytes, and no caller a valid pointer to them, a lent one's included), but **leaks the held data of every op still in flight**: the OS may still read or write it after the close returns, so freeing it would be a use-after-free. [uring] A SEND_ZC reaped but still waiting for its notification counts as in flight. LENT buffers are left allocated ([§6](#lent-buffers)). driver_test's `drains`, "close frees reaped data", under LeakSanitizer. [uring]: closing the ring fd cancels its requests asynchronously; the kernel lets go of the buffers at some later point that userspace can't observe. A caller that wants no leak calls `ratio_driver_drain` first (below).
 
-[kqueue]: a readiness backend has done no syscall into a held buffer while the op waits, so it may free held data at close. It may, not must: a binding can't tell. `kqueue.c` leaks it as io_uring does, since `common.c`'s close is every backend's. [iocp]: closing a port does not cancel overlapped I/O, and the ops are on the shared port anyway ([IOCP](#iocp)). Close calls `CancelIoEx` on every op in flight and leaves its record, `OVERLAPPED` and buffer to the router thread, which frees them when the op's completion comes; so `iocp.c` frees in-flight held data once the OS lets go of it, and leaks the held data of ops that weren't in flight (queued, or completed and not taken), as `common.c`'s close does for every backend.
+[kqueue]: a readiness backend has done no syscall into a held buffer while the op waits, so it may free held data at close. It may, not must: a binding can't tell. `kqueue.c` leaks it as io_uring does, since `common.c`'s close is every backend's. [iocp]: closing a port does not cancel overlapped I/O, and the ops are on the shared port anyway ([IOCP](#iocp)). Close calls `CancelIoEx` on every op in flight and leaves its record, `OVERLAPPED` and buffer to the router thread, which frees them when the op's completion comes; so `iocp.c` frees in-flight held data once the OS lets go of it, leaks the held data of ops that were queued and not started, and frees that of ops completed and not taken, as `common.c`'s close does for every backend.
 
 ### `int ratio_driver_drain(int64_t driver, int32_t timeout_ms)`
 
@@ -345,12 +348,12 @@ Owner only (2.1). Makes the following `close` leak nothing, for a process that o
 
 | Result | When |
 |---|---|
-| 0 | nothing is held: `close` now frees every byte the driver has, LENT buffers included |
+| 0 | nothing is held: `close` now frees every byte the driver has but LENT buffers, which stay the caller's |
 | -ETIME | `timeout_ms` (≥ 0) passed first; what is still held stays held, and close leaks it as above. Call again to go on |
 | -EBADF | stale, made-up or foreign handle |
-| -ENOMEM | out of memory for a cancel |
+| -ENOMEM | out of memory for a cancel or for drain's own TIMEOUT. A refused TIMEOUT ends drain at once with its error, rather than wait with no deadline; what is held stays held |
 
-`timeout_ms` < 0 waits as long as the OS takes: an op no cancel stops (a file read on [uring], already running) still ends. Ops without data are neither cancelled nor waited for: they hold no driver memory, and `close` abandons them as before. Call it after the last push: an op pushed by another path meanwhile isn't cancelled. driver_test's `drains`: ops pending, an idle driver, a timeout (with a test hook that turns the cancels off).
+`timeout_ms` < 0 waits as long as the OS takes: an op no cancel stops (a file read on [uring], already running) still ends. Ops without data are neither cancelled nor waited for: they hold no driver memory, and `close` abandons them as before. Call it after the last push: an op pushed by another path meanwhile isn't cancelled. driver_test's `drains`: ops pending, an idle driver, a timeout (with a test hook that turns the cancels off), a refused TIMEOUT (a test hook).
 
 ## 12. The driver's fds
 

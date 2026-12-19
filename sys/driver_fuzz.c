@@ -131,6 +131,15 @@ static void untake(int u) {
     for (int k = 0; k < NBUFS; k++) if (bufs[k].id && bufs[k].held_by == u) bufs[k].held_by = -1;
 }
 
+// Close leaves LENT buffers allocated (CONTRACT.md §11): the fuzzer frees its own first, and
+// those of reaped ops (a drain made them LENT again); one an op still has goes as held data.
+static void free_lent(int64_t d) {
+    for (int k = 0; k < NBUFS; k++) {
+        int r = bufs[k].id ? ratio_buf_free(d, bufs[k].id) : 0;
+        EXPECT(r == 0 || (r == -RATIO_EBUSY && bufs[k].held_by >= 0));
+    }
+}
+
 // Bytes that closes with data in flight leaked; past a limit, close drains first.
 static size_t leaked;
 
@@ -345,7 +354,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             size_t msg_len = next(&in, 1) % 3 ? 0 : next(&in, 1) % 2 ? sizeof msg : sizeof msg - 1;
             int r = ratio_driver_take_msg(d, USERS[u].user, next(&in, 1) % 4 ? out : NULL, out_len, msg_len ? &msg : NULL, msg_len);
             EXPECT(r == -RATIO_ENOENT || r == -RATIO_EBUSY || (r >= 0 && (size_t)r <= out_len));
-            EXPECT(r < 0 || msg_len < sizeof msg || (msg.from.family <= RATIO_AF_UNIX && msg.from.len <= RATIO_PATH_MAX && !(msg.flags & ~RATIO_MSG_TRUNC)));
+            EXPECT(r < 0 || msg_len < sizeof msg || (msg.from.family <= RATIO_AF_UNIX && msg.from.len <= RATIO_PATH_MAX && !(msg.flags & ~(RATIO_MSG_TRUNC | RATIO_MSG_COPIED))));
             if (r >= 0) {
                 EXPECT(model[u].data != NONE);
                 model[u].data = NONE;
@@ -442,7 +451,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             uint64_t id;
             uint8_t *ptr;
             size_t size;
-            int r = ratio_driver_take_buf(d, USERS[u].user, &id, &ptr, &size);
+            // take_buf_msg now and then: a msg only for an op that reports one, flags it knows.
+            struct ratio_msg msg;
+            memset(&msg, 0xee, sizeof msg);
+            int with_msg = (int)(next(&in, 1) % 2);
+            int r = with_msg ? ratio_driver_take_buf_msg(d, USERS[u].user, &id, &ptr, &size, &msg, sizeof msg)
+                             : ratio_driver_take_buf(d, USERS[u].user, &id, &ptr, &size);
+            EXPECT(r < 0 || !with_msg || msg.reserved == 0xeeeeeeee || (msg.from.family == RATIO_AF_NONE && !(msg.flags & ~(RATIO_MSG_TRUNC | RATIO_MSG_COPIED))));
             EXPECT((r == -RATIO_ENOENT) == (model[u].data == NONE));
             EXPECT(r != -RATIO_EBUSY || model[u].data == IN_FLIGHT || model[u].zc);
             EXPECT(model[u].data == NONE || r == -RATIO_EBUSY || (r == -RATIO_EINVAL) == !model[u].plain);
@@ -478,6 +493,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (next(&in, 1) % 2) EXPECT(ratio_driver_drain(d, 5000) == 0);
             else if (leaked + held > (1u << 30)) drain(d, fds);
             else leaked += held;
+            free_lent(d);
             EXPECT(ratio_driver_close(d) == 0);
             EXPECT(ratio_driver_close(d) == -RATIO_EBADF);
             stale = d;
@@ -493,10 +509,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
     }
     drain(d, fds);
+    free_lent(d);
     EXPECT(ratio_driver_close(d) == 0);
     // Every op on the other driver's fds has completed, so a notify is still there to wake it.
     EXPECT(ratio_driver_notify(other) == 0);
     EXPECT(ratio_driver_wait(other, 1) >= 0);
+    EXPECT(ratio_buf_free(other, foreign) == 0);
     EXPECT(ratio_driver_close(other) == 0);
     for (int i = 0; i < 5; i++) t_close(fds[i]);
     t_close(fds[12]);
