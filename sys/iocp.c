@@ -194,6 +194,8 @@ struct io {
     size_t len;
     int64_t deadline;   // TIMEOUT: when it fires, in QueryPerformanceCounter ns
     int afd;            // READABLE went to AFD (a socket), not a zero-byte read
+    int32_t fd;         // the op's fd
+    int cut;            // a CLOSE on this driver closed `fd`: an error is the cut, -ECANCELED
     WSABUF buf;
     DWORD flags;
     struct afd_poll poll;
@@ -641,7 +643,7 @@ static int32_t overlap(struct io *io, int32_t fd, uint64_t offset) {
 // The result of an op whose packet came, from its status and byte count.
 static int32_t outcome(struct io *io, DWORD bytes) {
     NTSTATUS status = (NTSTATUS)io->ov.Internal;
-    if (NT_ERROR(status)) return failed(io->opcode, RtlNtStatusToDosError(status));
+    if (NT_ERROR(status)) return io->cut ? -RATIO_ECANCELED : failed(io->opcode, RtlNtStatusToDosError(status));
     switch (io->opcode) {
     case RATIO_READABLE:
         // AFD's events that mean readable; a poll that only a local close ended was cut off
@@ -738,9 +740,14 @@ static void start(struct ratio_driver *d, const struct queued *q) {
     case RATIO_NOP:
         complete(d, op->user, 0, held);
         return;
-    case RATIO_CLOSE:
-        complete(d, op->user, close_fd(op->fd), held);
+    case RATIO_CLOSE: {
+        // The OS aborts the handle's I/O, each op with an error of its own (a socket's recv:
+        // STATUS_CONNECTION_ABORTED): this driver's are cut off, -ECANCELED (CONTRACT.md §10).
+        int32_t r = close_fd(op->fd);
+        for (struct link *l = d->ios.next; l != &d->ios && r == 0; l = l->next) io_of(l)->cut |= io_of(l)->fd == op->fd;
+        complete(d, op->user, r, held);
         return;
+    }
     case RATIO_ACCEPT:
         complete(d, op->user, accept_now(op->fd), held);
         return;
@@ -753,7 +760,7 @@ static void start(struct ratio_driver *d, const struct queued *q) {
         complete(d, op->user, -RATIO_ENOMEM, held);
         return;
     }
-    *io = (struct io){.index = d->index, .serial = d->serial, .user = op->user, .opcode = op->opcode, .bytes = q->bytes, .len = q->len};
+    *io = (struct io){.index = d->index, .serial = d->serial, .user = op->user, .opcode = op->opcode, .bytes = q->bytes, .len = q->len, .fd = op->fd};
     if (op->opcode == RATIO_TIMEOUT) {
         int64_t when[2];
         memcpy(when, q->bytes, sizeof when);
