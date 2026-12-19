@@ -18,7 +18,7 @@ ratio::run(workers, async {
 
 | Layer | File | What it does |
 |---|---|---|
-| Driver ABI | `sys/driver.h` | Completion-based: `push` an op with its input bytes, `wait`, `reap` completions, `take` an op's output, `notify` from any thread. The driver owns all memory the kernel touches, drivers are integer handles, and every call is safe at any arguments on any thread, so Rattle can take these functions as true axioms. The only seam a new OS backend touches. |
+| Driver ABI | `sys/driver.h` | Completion-based: `push` an op with its input bytes, `wait`, `reap` completions, `take` an op's output, `notify` from any thread. The driver owns all memory the kernel touches, drivers are integer handles, and every call is safe at any arguments on any thread, so Rattle can take these functions as true axioms. The only seam a new OS backend touches, specified in [sys/CONTRACT.md](sys/CONTRACT.md). |
 | io_uring | `sys/uring.c` | The ABI on raw syscalls (no liburing). Opcodes map by table. An eventfd read in the ring lets other threads wake a parked worker. |
 | Ops | `src/op.rt`, `src/lifecycle.rt` | An op is a future over its own bytes: input copied to the driver at submit, or room for output copied back after. The submitting worker's slab (`src/slab.rt`) keeps it alive under a key with a generation, and that key is the kernel's `user_data`. So dropping the future mid-flight marks it `Abandoned` and the memory lives until the completion arrives, and a stale completion finds nothing. A cancel goes to the ring that submitted it. |
 | Tasks | `src/task.rt`, `src/lifecycle.rt` | A task's lifecycle is one `State` behind a lock, moved only by the proved `lifecycle::next` (`Idle`, `Scheduled`, `Running`, `Notified`, `Done`). Entering `SCHEDULED` is the only way into a queue, so a task is polled by one thread at a time. |
@@ -46,13 +46,32 @@ bazel test //:ratio_test              # the runtime
 bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007
 ```
 
+## The driver as a standalone library
+
+`sys/` is also `libratio_driver`, a C library with no Rattle in it, for async runtimes in any language: a completion-based API (`push`, `wait`, `reap`, `take`, `notify`) where the driver owns every byte the kernel touches, so a binding never has to keep a buffer alive under the kernel.
+
+- [sys/CONTRACT.md](sys/CONTRACT.md) is its specification: preconditions, thread rules, buffer ownership, handles, reserved users, opcodes and their data, every errno, completion, cancel and close, and what kqueue and IOCP backends must emulate.
+- `sys/driver.h` is the API; `RATIO_DRIVER_VERSION_MAJOR`/`MINOR` and `ratio_driver_version()` let a binding check the library it loads.
+- The backend is chosen by OS: `uring.c` on Linux. `kqueue.c` and `iocp.c` have slots in both builds and are not written yet.
+- `sys/driver_test.c` tests the contract, with io_uring's own choices in a marked section, and `sys/driver_fuzz.c` fuzzes it; both are meant to run unchanged on every backend. CI runs them on Linux (`.github/workflows/driver.yml`).
+
+Build it without Bazel (GNU make and a C11 compiler):
+
+```sh
+make -C sys                  # sys/build/libratio_driver.a and libratio_driver.so
+make -C sys test             # driver_test
+make -C sys fuzz FUZZ_TIME=60   # libFuzzer, ASan and UBSan; needs clang
+```
+
+or with Bazel: `bazel build //sys:ratio_driver //sys:ratio_driver_shared` (in `bazel-bin/sys/`), and `//sys:driver` to link it into a Bazel C target.
+
 ## Status
 
 - Works: all tests pass at 1, 2 and 8 workers, and the echo server returned 500 concurrent clients' 200 KB each, byte for byte, across 28 workers.
 - Proved, except for panics. `bazel build //:ratio` proves the task lifecycle (no lost wakeups, Done is final, one poller per queue entry), the op lifecycle (only the kernel's completion releases an op's memory; a dropped op waits for it), the steal arithmetic (in range, never self, no overflow), and slab keys. Every module is now proved, `runtime` and `task` included, over the C driver's contracts, which `driver_test.c` checks: memory safety, no undefined behaviour, and every stated clause. Task and op transitions are proved never to panic: whoever acts on a task or an op holds a ghost turn that shows its state. The runtime around them refuses an op off a worker or on a busy worker instead of panicking, its slab, its queue functions and the driver's `push`, `wait`, `reap`, `take` and `notify` and `wake_one` (on axioms that C can't panic) are proved never to panic, and `run` gets the root's output by construction; the rest of it isn't proved yet (stage 4 of [the plan](docs/VERIFICATION.md)). The futures state what they give: an op's output has as many bytes as it was made with, so `read` and `write` give back a buffer of the length they took with an `Ok` count at most that, `write_all` gives its buffer back whole, `Ok` or not, and ends a zero write with an error (`net::unsent`), and `timeout` gives `Some` only of an output its own future reached, dropping that future when it is dropped. A `JoinHandle` promises nothing yet (ISSUES.md 14). What is left waits on Rattle: a `Waker`'s wake, clone and drop carry no contract a caller can see, a thread local can't be read without panicking outside a `#![never_panics]` crate, and dropping the `Rc` of a worker's state may panic, since nothing can show another owner holds it (stage 5, ISSUES.md 12 and 13).
 - Performance: slower than a plain C epoll echo server. One worker moves 38–56% of its bytes per second at 16 KB and 200 KB messages; 28 workers move 40–56% while using about 2.6× the CPU, and now beat one worker (64 connections at 16 KB: 4996 against 2156 MB/s). See [bench/README.md](bench/README.md).
 - Deliberate costs: every speed given up for safety, correctness or proofs, with the one change that takes each back, is in [docs/THROUGHPUT_NERFS.md](docs/THROUGHPUT_NERFS.md).
-- io_uring only. kqueue and IOCP would implement `sys/driver.h`, and are deferred.
+- io_uring only. kqueue and IOCP backends will implement [sys/CONTRACT.md](sys/CONTRACT.md); their build and CI slots are ready.
 - When `run` returns, each worker's state is freed, but the driver's buffers for ops still in flight leak rather than be freed under the kernel. The ring's close cancels them.
 
 The verification plan is in [docs/VERIFICATION.md](docs/VERIFICATION.md), and Rattle problems met along the way are in [ISSUES.md](ISSUES.md).
