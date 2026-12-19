@@ -199,22 +199,32 @@ kill %1
 
 ## vs tokio and monoio
 
-`tokio_echo/` (tokio 1.54, multi-thread runtime, a task per connection) and `monoio_echo/` (monoio 0.2, io_uring, one runtime and one `SO_REUSEPORT` listener per thread) are minimal echo servers taking `PORT WORKERS`. Build each with `cargo build --release` in its folder. Each reads into a **16 KB** buffer and `write_all`s it back; ratio and epoll read **4 KB** at a time, so the Rust servers make a quarter of the system calls at 16 KB and up. That alone may explain much of the gap below. monoio doesn't steal work: a connection stays on the thread whose listener accepted it. ratio and tokio steal.
+`tokio_echo/` (tokio 1.54, multi-thread runtime, a task per connection) and `monoio_echo/` (monoio 0.2, io_uring, one runtime and one `SO_REUSEPORT` listener per thread) are minimal echo servers taking `PORT WORKERS`. Build each with `cargo build --release` in its folder. Each reads into a **16 KB** buffer and `write_all`s it back. monoio doesn't steal work: a connection stays on the thread whose listener accepted it. ratio and tokio steal.
 
-Only tokio and monoio were run here, twice each, with `echo_load` and the same placement and windows as above, one server at a time (every run is in `results-vs-tokio.csv`). The ratio and epoll columns are the latest numbers above, not re-run: throughput from the lock-cut table (ratio at 7f90772, epoll from the same runs), latency from the main tables (the scheduler fix, 13bac6e). Throughput in MB/s; latency is the ping-pong workload, p50 / p99 in µs. The tokio and monoio cells give run 1, run 2.
+`examples/echo` and `epoll_echo.c` read 4 KB at a time up to 2b15d82; every table above this section was measured at 4 KB. They now read **16 KB**, like the Rust servers, and the ratio and epoll columns here were re-run at 16 KB (ratio at 2b15d82, built with `-c opt`; no runtime or driver code changed since ceacc68, only the example's buffer size).
 
-| workers | point | ratio | epoll | tokio (2 runs) | monoio (2 runs) |
-|---:|---|---:|---:|---:|---:|
-| 1 | 64 × 16 KB MB/s | 2518 | 4101 | 5120, 4970 | 3613, 3579 |
-| 1 | 512 × 200 KB MB/s | 1534 | 3692 | 4326, 4209 | 2211, 2221 |
-| 1 | 64 × 16 KB p50 / p99 | 980 / 1107 | 386 / 806 | 322 / 374, 325 / 382 | 272 / 314, 280 / 326 |
-| 1 | 512 × 200 KB p50 / p99 | 126288 / 129946 | 33102 / 34166 | 11875 / 88349, 11919 / 88445 | 54665 / 58054, 56996 / 60361 |
-| 28 | 64 × 16 KB MB/s | 4873 | 9647 | 16777, 15069 | 16618, 9875 |
-| 28 | 512 × 200 KB MB/s | 5265 | 10823 | 15025, 11037 | 14159, 10822 |
-| 28 | 64 × 16 KB p50 / p99 | 254 / 948 | 155 / 514 | 112 / 333, 150 / 375 | 170 / 418, 170 / 415 |
-| 28 | 512 × 200 KB p50 / p99 | 23415 / 55055 | 10187 / 13846 | 5274 / 11159, 8103 / 16026 | 11206 / 14625, 11162 / 14822 |
+All four servers were run twice each with `echo_load` and the same placement and windows as above, one server at a time, nothing else running (every run is in `results-vs-tokio.csv`; the 16 KB ratio and epoll rows are `ratio-16k` and `epoll-16k`). Throughput in MB/s; latency is the ping-pong workload, p50 / p99 in µs. Each cell gives run 1, run 2. The last column is ratio's old single number at 4 KB, from the earlier tables.
 
-- **tokio wins nearly everywhere**: 2–3× ratio's throughput at every point, and lower p50 and p99, except its one-worker p99 at 512 × 200 KB (88 ms against a 12 ms p50: one worker serves some connections far less often than others).
-- **monoio** beats ratio everywhere and ties tokio at 28 workers on throughput, but with one worker it moves 30–50% less than tokio. Its latency is the most even (p99 close to p50).
-- **ratio is last at every point.** The 4 KB reads explain part of the gap to the Rust servers (they also beat epoll, which reads 4 KB too); the rest is ratio's per-op cost, described above.
-- At 28 workers the machine's fast and slow states (see "Caveat at 28 workers") show here too: the second tokio and monoio runs are up to 40% below the first. The ratio and epoll numbers above are from the slow state, so the 28-worker comparison favours tokio and monoio.
+| workers | point | ratio 16 KB | epoll 16 KB | tokio | monoio | ratio 4 KB (old) |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | 64 × 16 KB MB/s | 3244, 3149 | 5389, 5425 | 5120, 4970 | 3613, 3579 | 2518 |
+| 1 | 512 × 200 KB MB/s | 2022, 2014 | 4916, 4941 | 4326, 4209 | 2211, 2221 | 1534 |
+| 1 | 64 × 16 KB p50 / p99 | 339 / 404, 338 / 416 | 282 / 577, 283 / 577 | 322 / 374, 325 / 382 | 272 / 314, 280 / 326 | 980 / 1107 |
+| 1 | 512 × 200 KB p50 / p99 | 56837 / 59170, 57105 / 58914 | 26594 / 30207, 26612 / 27517 | 11875 / 88349, 11919 / 88445 | 54665 / 58054, 56996 / 60361 | 126288 / 129946 |
+| 28 | 64 × 16 KB MB/s | 15050, 14942 | 18329, 16670 | 16777, 15069 | 16618, 9875 | 4873 |
+| 28 | 512 × 200 KB MB/s | 14891, 14770 | 14574, 12033 | 15025, 11037 | 14159, 10822 | 5265 |
+| 28 | 64 × 16 KB p50 / p99 | 109 / 265, 171 / 402 | 158 / 381, 158 / 376 | 112 / 333, 150 / 375 | 170 / 418, 170 / 415 | 254 / 948 |
+| 28 | 512 × 200 KB p50 / p99 | 8557 / 10110, 12616 / 17892 | 6941 / 14248, 7781 / 13980 | 5274 / 11159, 8103 / 16026 | 11206 / 14625, 11162 / 14822 | 23415 / 55055 |
+
+How much of the gap to tokio closed (ratio's throughput as a share of tokio's mean):
+
+| workers | point | ratio 4 KB | ratio 16 KB |
+|---:|---|---:|---:|
+| 1 | 64 × 16 KB | 50% | 63% |
+| 1 | 512 × 200 KB | 36% | 47% |
+| 28 | 64 × 16 KB | 31% | 94% |
+| 28 | 512 × 200 KB | 40% | 114% |
+
+- **With one worker, 16 KB reads closed about a quarter of the gap.** ratio moves 27–32% more than at 4 KB, but still about 40% less than tokio and epoll; it now ties monoio on throughput, and its 64 × 16 KB latency (p99 ~410 µs) is close to tokio's and monoio's instead of 3× theirs. The rest is ratio's per-op cost (see `PROFILE.md`).
+- **With 28 workers ratio now ties tokio**: 94% of it at 64 × 16 KB and level or ahead at 512 × 200 KB, with tokio's run-to-run spread larger than the difference; p99 latency is in the same range. Don't credit all of the 3× jump to the read size: epoll also went from 9647 to ~17500 MB/s, and the old ratio and epoll numbers were from the machine's slow state (see "Caveat at 28 workers"). The read size and the machine state can't be separated at 28 workers from these runs. The second ratio latency run at 28 workers is ~40% slower than the first, the same fast/slow swing the tokio and monoio runs show.
+- **One worker at 512 × 200 KB** remains ratio's weakest point: 57 ms p50, level with monoio but 2× epoll; tokio's p50 is 12 ms but its p99 is 88 ms.

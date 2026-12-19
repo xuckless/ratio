@@ -1,6 +1,6 @@
 // Baseline echo server: one thread per worker, each with its own SO_REUSEPORT
 // listener and its own level-triggered epoll loop. Nonblocking sockets.
-// Like examples/echo, each connection reads at most 4096 bytes and writes them
+// Like examples/echo, each connection reads at most 16384 bytes and writes them
 // all back before it reads again.
 //
 //   cc -O2 -pthread -o epoll_echo epoll_echo.c && ./epoll_echo PORT THREADS
@@ -18,7 +18,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define BUF 4096
+#define BUF 16384
 
 typedef struct {
     int fd;

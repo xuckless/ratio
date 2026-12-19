@@ -3,7 +3,7 @@
 use ratio::net::{TcpListener, TcpStream};
 
 async fn echo(stream: TcpStream) {
-    let mut buffer = vec![0u8; 4096];
+    let mut buffer = vec![0u8; 16384];
     loop {
         let (read, filled) = stream.read(buffer).await;
         let Ok(count) = read else { return };
@@ -17,7 +17,7 @@ async fn echo(stream: TcpStream) {
             return;
         }
         // Ownership came back with the result, so the same allocation serves the next read.
-        sent.resize(4096, 0);
+        sent.resize(16384, 0);
         buffer = sent;
     }
 }
