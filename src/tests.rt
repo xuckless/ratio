@@ -134,6 +134,30 @@ fn wakes_across_workers_are_never_lost() {
 }
 
 #[test]
+fn a_task_queued_behind_a_long_poll_is_stolen() {
+    // (workers, children): the root spawns children that count themselves done, then spins
+    // on the count without yielding. They wait on the root's queue, the last of them as its
+    // only task, so they run only if other workers take them from behind the spin.
+    for (workers, children) in [(2usize, 1usize), (2, 3), (8, 1), (8, 16)] {
+        let done = run(workers, async move {
+            let count = Arc::new(AtomicUsize::new(0));
+            for _ in 0..children {
+                let count = count.clone();
+                drop(spawn(async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }));
+            }
+            let start = Instant::now();
+            while count.load(Ordering::SeqCst) < children && start.elapsed() < ms(5000) {
+                core::hint::spin_loop();
+            }
+            count.load(Ordering::SeqCst)
+        });
+        assert_eq!(done, children, "workers {} children {}", workers, children);
+    }
+}
+
+#[test]
 fn timeout_gives_the_output_of_a_fast_future() {
     for workers in WORKER_COUNTS {
         assert_eq!(run(workers, timeout(ms(1000), async { 7u8 })), Some(7), "workers {}", workers);
@@ -295,9 +319,22 @@ fn stealing_visits_every_other_worker_once() {
             }
         }
     }
-    // (len, kept): the thief takes the back half, rounded down, so never the last task.
-    for (len, want) in [(0usize, 0usize), (1, 1), (2, 1), (3, 2), (8, 4)] {
-        assert_eq!(kept(len), want, "len {}", len);
+    // (len, busy, kept): the thief takes the back half, rounded down, so never the last task,
+    // unless the owner is busy polling: then rounded up, so even the last.
+    let rows = [
+        (0usize, false, 0usize),
+        (1, false, 1),
+        (2, false, 1),
+        (3, false, 2),
+        (8, false, 4),
+        (0, true, 0),
+        (1, true, 0),
+        (2, true, 1),
+        (3, true, 1),
+        (8, true, 4),
+    ];
+    for (len, busy, want) in rows {
+        assert_eq!(kept(len, busy), want, "len {} busy {}", len, busy);
     }
 }
 

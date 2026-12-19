@@ -111,6 +111,19 @@ Another job shared the machine during these runs, so the absolute numbers sit be
 
 So the driver is not where ratio's 2× CPU per byte goes. What's left is in the runtime: a task wake-up through the run queue per 4 KB read or write, and `write_all`'s `Vec` drain and the example's resize.
 
+## Liveness fix: a busy worker's last task can be stolen (costs 16–18% at 28 workers)
+
+The scheduler fix above never stole a queue's last task, so a task that spun or blocked left the one task queued behind it unrun forever (2 workers: a root that spins on a flag its spawned child sets never finishes). Now `Remote::activity` says whether a worker is polling, a thief may take even a queue's only task while its owner polls (`steal::kept(len, busy)`), and a worker that starts polling with tasks queued, or queues one while polling, wakes a sleeper. `wake_one` also no longer picks the worker calling it (which left other sleepers asleep when completions inside `park` queued two tasks).
+
+That costs throughput at 28 workers: thieves now take the last task of polls that would have ended in microseconds. ratio before and after, from the same driver, alternating, throughput only, 5 runs, medians:
+
+| 28 workers | before MB/s | before cores | after MB/s | after cores |
+|---|---:|---:|---:|---:|
+| 64 × 16 KB | 5069 | 18.13 | 4267 (−16%) | 19.51 |
+| 512 × 200 KB | 4553 | 18.58 | 3720 (−18%) | 19.59 |
+
+One worker is unchanged (64 × 16 KB: 2208 then 2277 MB/s). Tried and not kept: stealing a last task only when its owner is in the same poll as at the thief's previous visit (a per-worker poll generation), with parked workers coming back after 1 ms while a task waits behind a poll. It cost about the same (512 × 200 KB: 4553 → 3750), and stealing only the last task instead of half rounded up didn't help either. With that variant's steals turned off the cost stayed, so most of it is in the extra wakes and their `Idle` lock, not in the moved tasks; a lock-free check before `wake_one` is the next thing to try.
+
 ## Notes
 
 - **Nagle and delayed ACK.** Without `TCP_QUICKACK` on the client, the latency workload at 16 KB takes about 41 ms per round trip on *both* servers (p50 41.0 ms on each, 64 connections, 1 worker): the server writes back in 4096-byte pieces without `TCP_NODELAY`, Nagle holds the second piece until the first is ACKed, and the client delays that ACK by 40 ms. That measures the timer, not the servers, so the latency runs set `ECHO_QUICKACK=1`. The throughput runs don't (more ACKs cost CPU on both sides). A quick check with quick ACKs in the throughput workload too dropped ratio from 1967 to 867 MB/s and epoll only from 3596 to 3560 MB/s (64 connections, 16 KB, 1 worker), so ratio is far more sensitive to extra packets, which fits a per-wake-up cost; that was one run each, not part of the tables.

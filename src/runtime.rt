@@ -2,31 +2,43 @@
 //! their ring's wait, and work that another worker could take wakes one through its eventfd.
 //!
 //! Waking, after tokio's scheduler:
-//! - A task queued on the running worker's own queue, behind nothing, is that worker's to
-//!   run: nobody is woken, and nobody may steal a queue's last task. Only *stealable* work
-//!   wakes a parked worker: a second task on a queue, or a task on the injector.
-//! - At most one woken worker searches at a time. `wake_one` pops a sleeper only when
+//! - A worker is `LOOKING` in its loop and `POLLING` while it polls a task (`Remote::activity`).
+//!   A thief may take what a queue can spare (`steal::kept`): any task beyond the first, and
+//!   while the owner is `POLLING` the first too, so a task never waits out a long poll. A
+//!   `LOOKING` owner is about to pop its first task, so nobody steals that one.
+//! - Only stealable work wakes a parked worker. A worker that queues a task its queue can
+//!   spare wakes one, and so does a worker that starts polling with tasks still queued. A
+//!   task on the injector always wakes one. `wake_one` never picks the worker calling it,
+//!   which is a sleeper only while it handles its own completions in `park`.
+//! - This costs 16–18% of throughput at 28 workers against never stealing a last task
+//!   (`bench/README.md`): liveness first. Most of it seems to be the extra wakes.
+//! - At most one woken worker searches at a time. `wake_one` takes a sleeper only when
 //!   `Idle::searching` is 0, and counts it. The woken worker stops counting when it next
-//!   looks for a task: if it found one and stealable work is left, it wakes the next one;
-//!   if not, it parks again.
+//!   starts a task (and wakes the next one if stealable work is left), or when it parks.
 //! - A worker out of tasks first submits and reaps without blocking, and without the `Idle`
 //!   lock. Only if that gives it nothing does it park: it blocks in its ring until its own
 //!   I/O completes or it is notified, unless it sees stealable work, its own remote
 //!   submissions, or the runtime stopping.
 //!
 //! No wake is lost. Every change to `Idle` happens under its lock, and so does every
-//! notify. A queue's length is stored under the queue's lock and loaded without it, so a
-//! load that comes after the store through the `Idle` lock sees it. A queue's last task has
-//! its owner awake: only the owner pushes on its queue (`schedule` from its thread, or
-//! `steal` into its own), and it parks only with that queue empty. For stealable work W,
-//! queued before its waker takes the `Idle` lock:
-//! - if the waker pops a sleeper, that sleeper's eventfd keeps the notify even if it comes
+//! notify. A queue's length and its owner's activity are stored without the `Idle` lock and
+//! loaded without it, so a load that comes after the store through the `Idle` lock sees it.
+//! Work becomes stealable only when it is queued (a spare task or an injected one) or when
+//! its owner starts polling, and the worker that did either then calls `wake_one`. Work
+//! that stops being stealable is with an awake worker: a thief took it, or its owner went
+//! back to `LOOKING` and pops it next. A queue's first task has its owner awake: only the
+//! owner pushes on its queue (`schedule` from its thread, or `steal` into its own), and it
+//! parks only with that queue empty. So for stealable work W, made stealable before its
+//! waker takes the `Idle` lock:
+//! - if the waker takes a sleeper, that sleeper's eventfd keeps the notify even if it comes
 //!   before the sleeper's wait, and the sleeper looks for work after it;
-//! - if there was no sleeper, every worker was awake when the waker held the lock, and any
-//!   that parks later registers after W was queued, so its `has_work` sees W;
+//! - if there was no sleeper but the waker, every other worker was awake when the waker held
+//!   the lock, and any that parks later registers after W was made stealable, so its
+//!   `has_work` sees W; the waker, a sleeper only inside `park`, is awake and looks for a
+//!   task once `park` returns;
 //! - if a worker was searching, it stops counting under the lock after the waker did, so
-//!   after W was queued: it either parks, and its `has_work` sees W, or it found a task and
-//!   its `stealable` check sees W and wakes another.
+//!   after W was made stealable: it either parks, and its `has_work` sees W, or it starts a
+//!   task and its `stealable` check sees W and wakes another.
 
 use core::cell::{Cell, RefCell};
 use core::future::Future;
@@ -52,6 +64,10 @@ const FAIRNESS_INTERVAL: u32 = 61;
 const RUNNING: u8 = 0;
 const STOPPING: u8 = 1; // the root future finished: workers leave their loops
 
+// What a worker is doing, in `Remote::activity`. Only the worker itself moves it.
+const LOOKING: u8 = 0; // in its loop: it pops its queue's first task next
+const POLLING: u8 = 1; // polling a task: its queued tasks wait unless stolen
+
 /// A run queue whose length can be read without its lock, so that looking for work
 /// doesn't take every worker's lock.
 #[derive(Drop)]
@@ -66,15 +82,13 @@ impl Queue {
         Queue { tasks: Mutex::new(VecDeque::new()), len: AtomicUsize::new(0) }
     }
 
-    /// Queues `task` at the back and gives the new length.
-    fn push(&self, task: Queued) -> usize
+    /// Queues `task` at the back.
+    fn push(&self, task: Queued)
         panics_only_if { ⊥ }
     {
         let mut tasks = self.tasks.lock();
         tasks.push_back(task);
-        let len = tasks.len();
-        self.len.store(len, Ordering::Release);
-        len
+        self.len.store(tasks.len(), Ordering::Release);
     }
 
     fn pop(&self) -> Option<Queued>
@@ -103,6 +117,18 @@ struct Remote {
     /// Ops that must go on this worker's ring but were made elsewhere (cancels).
     submissions: Mutex<Vec<sys::Op>>,
     notifier: OnceLock<Notifier>,
+    /// `LOOKING` or `POLLING`.
+    activity: AtomicU8,
+}
+
+impl Remote {
+    /// How many of this worker's queued tasks a thief may take now (`steal::kept`).
+    fn spare(&self) -> usize
+        panics_only_if { ⊥ }
+    {
+        let len = self.queue.len();
+        len - steal::kept(len, self.activity.load(Ordering::Acquire) == POLLING)
+    }
 }
 
 #[derive(Drop)]
@@ -172,28 +198,41 @@ impl Shared {
     pub fn schedule(&self, task: Queued) {
         let current = try_current();
         let own = match &current {
-            Some(local) if core::ptr::eq(&*local.shared, self) => Some(&local.own),
+            Some(local) if core::ptr::eq(&*local.shared, self) => Some(&**local),
             _ => None,
         };
-        // Stealable: a task behind another on our queue, or any task on the injector.
+        // Stealable: a task our queue can spare, or any task on the injector.
         let stealable = match own {
-            Some(worker) => worker.queue.push(task) > 1,
-            None => self.injector.push(task) > 0,
+            Some(local) => {
+                local.own.queue.push(task);
+                local.own.spare() > 0
+            }
+            None => {
+                self.injector.push(task);
+                true
+            }
         };
         if stealable {
-            self.wake_one();
+            self.wake_one(own.map(|local| local.index));
         }
     }
 
-    /// Notifies a sleeper, unless a worker is already searching.
-    fn wake_one(&self)
+    /// Notifies a sleeper other than `caller`, unless a worker is already searching.
+    fn wake_one(&self, caller: Option<usize>)
         panics_only_if { ⊥ }
     {
         let mut idle = self.idle.lock();
         if idle.searching > 0 {
             return;
         }
-        let Some(index) = idle.sleepers.pop() else { return };
+        // A worker is a sleeper at most once. The caller is one while it parks, and is awake.
+        let picked = match idle.sleepers.last() {
+            Some(&last) if Some(last) == caller => idle.sleepers.len().checked_sub(2),
+            Some(_) => idle.sleepers.len().checked_sub(1),
+            None => None,
+        };
+        let Some(at) = picked else { return };
+        let index = idle.sleepers.swap_remove(at);
         idle.searching = idle.searching.saturating_add(1);
         // Only `park` pushes here, with its own index, after its driver opened.
         if let Some(notifier) = self.workers.get(index).and_then(|worker| panics_only_if { ⊥ } { worker.notifier.get() }) {
@@ -201,11 +240,11 @@ impl Shared {
         }
     }
 
-    /// Whether another worker could take a task: one on the injector, or a queue's second.
+    /// Whether another worker could take a task: one on the injector, or one a queue can spare.
     fn stealable(&self) -> bool
         panics_only_if { ⊥ }
     {
-        self.injector.len() > 0 || self.workers.iter().any(|worker| panics_only_if { ⊥ } { worker.queue.len() > 1 })
+        self.injector.len() > 0 || self.workers.iter().any(|worker| panics_only_if { ⊥ } { worker.spare() > 0 })
     }
 }
 
@@ -245,7 +284,7 @@ impl Local {
         }
     }
 
-    /// Takes the back half of the first queue after ours with two tasks or more, and runs from it.
+    /// Takes what the first queue after ours can spare, and runs from it.
     fn steal(&self) -> Option<Queued>
         panics_only_if { ⊥ }
     {
@@ -255,12 +294,12 @@ impl Local {
         }
         for k in 1..count {
             let Some(victim) = self.shared.workers.get(steal::victim(self.index, k, count)) else { continue };
-            if victim.queue.len() < 2 {
+            if victim.spare() == 0 {
                 continue;
             }
             let mut stolen = {
                 let mut queue = victim.queue.tasks.lock();
-                let keep = steal::kept(queue.len());
+                let keep = steal::kept(queue.len(), victim.activity.load(Ordering::Acquire) == POLLING);
                 let stolen = queue.split_off(keep);
                 victim.queue.len.store(queue.len(), Ordering::Release);
                 stolen
@@ -295,7 +334,7 @@ impl Local {
             idle.searching = idle.searching.saturating_sub(1);
         }
         if self.shared.stealable() {
-            self.shared.wake_one();
+            self.shared.wake_one(Some(self.index));
         }
     }
 
@@ -348,15 +387,20 @@ where
         if fair {
             local.poll_io(0);
         }
-        match (local.next_task(fair), search) {
-            (Some(task), Search::Counted) => {
-                search = Search::Uncounted;
-                local.found();
-                task.run();
-            }
-            (Some(task), Search::Uncounted) => task.run(),
-            (None, _) => search = local.park(search),
+        let Some(task) = local.next_task(fair) else {
+            search = local.park(search);
+            continue;
+        };
+        // From here our queued tasks are stealable: wake a thief for them, or pass the search on.
+        local.own.activity.store(POLLING, Ordering::Release);
+        match search {
+            Search::Counted => local.found(),
+            Search::Uncounted if local.own.spare() > 0 => local.shared.wake_one(Some(local.index)),
+            Search::Uncounted => {}
         }
+        search = Search::Uncounted;
+        task.run();
+        local.own.activity.store(LOOKING, Ordering::Release);
     };
     set_current(Weak::new());
     // Only this thread can close its ring. Nothing borrows the driver between polls; were it
@@ -380,7 +424,12 @@ where
         phase: AtomicU8::new(RUNNING),
         injector: Queue::new(),
         workers: (0..workers)
-            .map(|_| Arc::new(Remote { queue: Queue::new(), submissions: Mutex::new(Vec::new()), notifier: OnceLock::new() }))
+            .map(|_| Arc::new(Remote {
+                    queue: Queue::new(),
+                    submissions: Mutex::new(Vec::new()),
+                    notifier: OnceLock::new(),
+                    activity: AtomicU8::new(LOOKING),
+                }))
             .collect(),
         idle: Mutex::new(Idle { sleepers: Vec::new(), searching: 0 }),
     });
