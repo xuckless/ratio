@@ -531,7 +531,12 @@ where
             std::thread::spawn(move || work(index, own, shared, |shared: &Shared| (shared.phase.load(Ordering::Acquire) != RUNNING).then_some(())))
         })
         .collect();
-    let output = work(0, first, shared.clone(), |_: &Shared| output.lock().take());
+    // The phase moves on only after the output is in, so a running phase means no output
+    // yet, without taking its lock on every turn of the loop.
+    let output = work(0, first, shared.clone(), |shared: &Shared| match shared.phase.load(Ordering::Acquire) {
+        RUNNING => None,
+        _ => output.lock().take(),
+    });
     for thread in threads {
         thread.join();
     }
