@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -328,6 +329,55 @@ static void handles(int64_t d) {
     CHECK("close reopened", ratio_driver_close(again), 0);
 }
 
+// The fds a driver opens for itself (found as those open after ratio_driver_open that
+// weren't before): every op on one, and ratio_close, must refuse, or notify could
+// write into whatever socket reuses the number. Then the driver still works, and
+// closing an fd of the caller's still works.
+static void own_fds(void) {
+    static const struct {
+        const char *name;
+        struct ratio_op op;
+    } rows[] = {
+        {"close own fd", {.opcode = RATIO_CLOSE}},
+        {"read own fd", {.opcode = RATIO_READ, .len = 8, .offset = -1}},
+        {"readable own fd", {.opcode = RATIO_READABLE}},
+        {"nop naming own fd", {.opcode = RATIO_NOP}},
+    };
+    int open_before[64];
+    for (int fd = 0; fd < 64; fd++) open_before[fd] = fcntl(fd, F_GETFD) >= 0;
+    int64_t d = ratio_driver_open(8);
+    CHECK("open for own fds", d >= 0, 1);
+    int own[4], owned = 0;
+    for (int fd = 0; fd < 64 && owned < 4; fd++) {
+        if (!open_before[fd] && fcntl(fd, F_GETFD) >= 0) own[owned++] = fd;
+    }
+    CHECK("driver holds fds", owned > 0, 1);
+    for (int k = 0; k < owned; k++) {
+        for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+            struct ratio_op op = rows[i].op;
+            op.fd = own[k];
+            CHECK(rows[i].name, ratio_driver_push(d, &op, NULL, 0), -EBADF);
+        }
+        CHECK("ratio_close own fd", ratio_close(own[k]), -EBADF);
+        CHECK("own fd still open", fcntl(own[k], F_GETFD) >= 0, 1);
+    }
+    CHECK("notify after", ratio_driver_notify(d), 0);
+    int r = ratio_driver_wait(d, 1);
+    CHECK("notify still wakes", r >= 0 || r == -EINTR, 1);
+    struct call nop = {.op = {.opcode = RATIO_NOP}};
+    int32_t result = 1, taken;
+    run(d, &nop, 1, &result, &taken);
+    CHECK("ring still runs", result, 0);
+    int spare = dup(pipe_fds[0]);
+    struct call close_op = {.op = {.opcode = RATIO_CLOSE, .fd = spare}};
+    run(d, &close_op, 1, &result, &taken);
+    CHECK("close op on a caller's fd", result, 0);
+    spare = dup(pipe_fds[0]);
+    CHECK("ratio_close on a caller's fd", ratio_close(spare), 0);
+    CHECK("ratio_close twice", ratio_close(spare), -EBADF);
+    CHECK("close own-fd driver", ratio_driver_close(d), 0);
+}
+
 // notify racing close, many at once: owner threads each open, use and close drivers in a
 // loop, publishing each handle, while hammer threads notify every published handle. Run
 // under TSan too: clang -fsanitize=thread -pthread sys/uring.c sys/driver_test.c.
@@ -383,6 +433,7 @@ int main(void) {
     tcp_round_trip(d);
     notify_wakes_wait(d);
     handles(d);
+    own_fds();
     notify_races_close();
     CHECK("close", ratio_driver_close(d), 0);
     puts(failures ? "driver_test: FAILED" : "driver_test: ok");

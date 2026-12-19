@@ -11,7 +11,8 @@
 // Not a test target: it runs until stopped. Besides the sanitizers it checks a model:
 // a completion names only an op in flight, never the driver's own; take frees only a
 // reaped op with data and never refuses one whose every op has completed; and every op
-// in flight completes once the input ends and the rest are cancelled.
+// in flight completes once the input ends and the rest are cancelled; push and
+// ratio_close refuse the driver's own fds.
 
 #define _GNU_SOURCE
 #include "driver.h"
@@ -55,6 +56,20 @@ static const uint64_t LENS[] = {0, 1, 7, 16, 4096, 65536, RATIO_MAX_DATA, RATIO_
 
 // Input bytes for any input op, and room for the largest.
 static uint8_t big[RATIO_MAX_DATA + 16];
+
+// The driver's own fds, ring and eventfd, into fds[8] and fds[9]: the fuzzer's eventfd
+// (fds[4]) aside, the only io_uring and eventfd open, as one driver is live at a time.
+static void driver_fds(int *fds) {
+    static const char *const kinds[2] = {"anon_inode:[io_uring]", "anon_inode:[eventfd]"};
+    fds[8] = fds[9] = -1;
+    for (int fd = 0; fd < 1024; fd++) {
+        char path[32], link[64] = {0};
+        snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+        if (fd == fds[4] || readlink(path, link, sizeof link - 1) < 0) continue;
+        for (int k = 0; k < 2; k++) if (!strcmp(link, kinds[k])) fds[8 + k] = fd;
+    }
+    EXPECT(fds[8] >= 0 && fds[9] >= 0);
+}
 
 // The handle the notifier thread hammers.
 static int64_t current = -1;
@@ -178,12 +193,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     __atomic_store_n(&current, d, __ATOMIC_RELAXED);
     int64_t stale = d;
 
-    // fds: pipe read, pipe write, socketpair ends, eventfd; then bad numbers.
-    int fds[8] = {-1, -1, -1, -1, -1, -1, 9999, 0x7fffffff};
+    // fds: pipe read, pipe write, socketpair ends, eventfd; then bad numbers; then the
+    // driver's own, which push must refuse for any op.
+    int fds[10] = {-1, -1, -1, -1, -1, -1, 9999, 0x7fffffff, -1, -1};
     EXPECT(pipe2(fds, O_NONBLOCK) == 0);
     EXPECT(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds + 2) == 0);
     fds[4] = eventfd(0, EFD_NONBLOCK);
     EXPECT(fds[4] >= 0);
+    driver_fds(fds);
 
     while (in.left) {
         switch (next(&in, 1) % 9) {
@@ -196,7 +213,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 .addr = USERS[next(&in, 1) % NUSERS].user,
                 .len = LENS[next(&in, 1) % (sizeof LENS / sizeof *LENS)],
                 .offset = next(&in, 1) % 2 ? UINT64_MAX : next(&in, 1),
-                .fd = fds[next(&in, 1) % 8],
+                .fd = fds[next(&in, 1) % 10],
                 .opcode = opcode,
             };
             size_t data_len = (size_t)LENS[next(&in, 1) % (sizeof LENS / sizeof *LENS)];
@@ -205,9 +222,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             // A timeout of up to a millisecond, unless the input leaves garbage.
             int64_t when[2] = {0, (int64_t)(next(&in, 2) * 16)};
             memcpy(big, when, sizeof when);
-            // CLOSE closes only a copy of the pipe's read end, or a bad fd.
+            // CLOSE closes only a copy of the pipe's read end, or tries a bad fd or the driver's.
             int spare = -1;
-            if (opcode == RATIO_CLOSE) op.fd = next(&in, 1) % 4 ? (spare = dup(fds[0])) : fds[6 + next(&in, 1) % 2];
+            if (opcode == RATIO_CLOSE) op.fd = next(&in, 1) % 4 ? (spare = dup(fds[0])) : fds[6 + next(&in, 1) % 4];
             const uint8_t *bytes = next(&in, 1) % 8 ? big : NULL;
             int r = ratio_driver_push(d, &op, bytes, data_len);
             if (r != 0 && spare >= 0) close(spare);
@@ -217,8 +234,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                       ((input || output) && USERS[u].takes == NO_DATA) ||
                       (input && (data_len > RATIO_MAX_DATA || (data_len && !bytes))) ||
                       (opcode == RATIO_TIMEOUT && data_len != 16) || (output && op.len > RATIO_MAX_DATA);
-            EXPECT((r == -EINVAL) == bad);
-            EXPECT(r == 0 || r == -EBUSY || r == -EEXIST || r == -EINVAL);
+            int own = op.fd == fds[8] || op.fd == fds[9];
+            EXPECT((r == -EBADF) == own);
+            EXPECT(own || (r == -EINVAL) == bad);
+            EXPECT(r == 0 || r == -EBUSY || r == -EEXIST || r == -EINVAL || r == -EBADF);
             if (r == 0) {
                 model[u].in_flight++;
                 if (input || output) {
@@ -257,8 +276,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (model[u].data == REAPED) EXPECT(r >= 0);
             break;
         }
-        case 5:
+        case 5: // notify, and ratio_close, which must refuse the driver's fds
             EXPECT(ratio_driver_notify(d) == 0);
+            EXPECT(ratio_close(fds[8 + next(&in, 1) % 2]) == -EBADF);
             break;
         case 6: { // stale and made-up handles
             int64_t handles[] = {stale, -1, (int64_t)next(&in, 8), d + (1ll << 32), d + 1};
@@ -295,6 +315,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             cancels_in_flight = 0;
             d = ratio_driver_open((uint32_t)next(&in, 1) % 64 + 1);
             EXPECT(d >= 0 && d != stale);
+            driver_fds(fds);
             __atomic_store_n(&current, d, __ATOMIC_RELAXED);
             break;
         }

@@ -14,7 +14,7 @@ struct Fd(i32);
 
 impl Drop for Fd {
     fn drop(&mut self) {
-        sys::close(self.0);
+        sys::ratio_close(self.0);
     }
 }
 

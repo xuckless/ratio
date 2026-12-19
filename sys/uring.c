@@ -136,6 +136,12 @@ static struct ratio_driver *owned(int64_t handle) {
     return table[slot].driver;
 }
 
+// Whether `fd` is one the driver needs: an op or close on it would break wait or notify,
+// or let notify write into whatever socket reuses the number.
+static int driver_fd(const struct ratio_driver *d, int fd) {
+    return fd == d->ring_fd || fd == d->event_fd;
+}
+
 static int sys_setup(uint32_t entries, struct io_uring_params *params) {
     long fd = syscall(__NR_io_uring_setup, entries, params);
     return fd < 0 ? -errno : (int)fd;
@@ -288,6 +294,8 @@ static struct held *held_slot(struct ratio_driver *d, uint64_t user) {
 int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *data, size_t data_len) {
     struct ratio_driver *d = owned(handle);
     if (!d) return -EBADF;
+    // axiom: no op touches the driver's own fds.
+    if (driver_fd(d, op->fd)) return -EBADF;
     if (op->opcode >= RATIO_OPCODES) return -EINVAL;
     enum data kind = OPS[op->opcode].data;
     int input = kind == IN_LEN || kind == IN_OFF || kind == IN_TIME;
@@ -401,6 +409,18 @@ int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_le
     free(held->bytes);
     *held = (struct held){0};
     return out ? (int)n : 0;
+}
+
+int ratio_close(int32_t fd) {
+    pthread_mutex_lock(&table_lock);
+    int result = 0;
+    for (uint32_t slot = 0; slot < DRIVERS && !result; slot++) {
+        if (table[slot].driver && driver_fd(table[slot].driver, fd)) result = -EBADF;
+    }
+    // Under the lock, so no driver closes and hands the number on between check and close.
+    if (!result) result = close(fd) < 0 ? -errno : 0;
+    pthread_mutex_unlock(&table_lock);
+    return result;
 }
 
 int ratio_tcp_socket(void) {

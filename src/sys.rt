@@ -86,7 +86,7 @@ unsafe extern "C" {
     pub safe fn ratio_tcp_listen(ip: u32, port: u16, backlog: i32) -> i32;
     pub safe fn ratio_tcp_socket() -> i32;
     pub safe fn ratio_local_port(fd: i32) -> i32;
-    pub safe fn close(fd: i32) -> i32;
+    pub safe fn ratio_close(fd: i32) -> i32;
 }
 
 /// A syscall's `got`: a count or fd, or `-errno`, which becomes the error.

@@ -77,7 +77,8 @@ int ratio_driver_close(int64_t driver);
 // Queues one op, copying `data` (input ops) or allocating `op->len` bytes
 // (output ops). Returns 0, -EBUSY when the queue is full (call wait, then
 // retry), -EEXIST if an op with data already holds this user's slot, or
-// -EINVAL for an unknown opcode, bad sizes or a user the driver keeps.
+// -EINVAL for an unknown opcode, bad sizes or a user the driver keeps. -EBADF if
+// op->fd is one of the driver's own (its ring or its notify eventfd), for any opcode.
 int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *data, size_t data_len);
 
 // Submits queued ops and blocks until at least `min_complete` completions
@@ -104,5 +105,7 @@ int ratio_tcp_listen(uint32_t ip, uint16_t port, int32_t backlog);
 int ratio_tcp_socket(void);
 // The port a socket is bound to, or -errno.
 int ratio_local_port(int32_t fd);
+// close(2), except it refuses with -EBADF an fd that a live driver owns. Returns 0 or -errno.
+int ratio_close(int32_t fd);
 
 #endif
