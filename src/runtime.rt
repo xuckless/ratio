@@ -215,6 +215,8 @@ struct Local {
     /// once with one lock and at most one `wake_one`.
     reaping: Cell<bool>,
     woken: RefCell<VecDeque<Queued>>,
+    /// Where `poll_io` reaps completions: kept, so a reap doesn't zero 1 KB first.
+    done: RefCell<[sys::Done; REAP_BATCH]>,
     /// Whether ops were pushed since the ring last took them.
     pushed: Cell<bool>,
 }
@@ -322,13 +324,13 @@ impl Local {
         // the completions wait in the ring for the next call.
         let Ok(mut ops) = self.ops.try_borrow_mut() else { return };
         let Ok(mut driver) = self.driver.try_borrow_mut() else { return };
+        let Ok(mut done) = self.done.try_borrow_mut() else { return };
         for op in self.own.submissions.drain() {
             driver.push(&op, &[]);
         }
         driver.wait(min_complete);
         self.pushed.set(false);
-        let mut done = [sys::Done { user: 0, result: 0, flags: 0 }; REAP_BATCH];
-        let reaped = driver.reap(&mut done);
+        let reaped = driver.reap(&mut *done);
         self.reaping.set(true);
         for completion in &done[..reaped] {
             match ops.take(completion.user) {
@@ -467,6 +469,7 @@ where
         ops: RefCell::new(Slab::new()),
         reaping: Cell::new(false),
         woken: RefCell::new(VecDeque::new()),
+        done: RefCell::new([sys::Done { user: 0, result: 0, flags: 0 }; REAP_BATCH]),
         pushed: Cell::new(false),
     });
     set_current(Rc::downgrade(&local));
