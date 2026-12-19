@@ -1,11 +1,11 @@
 # The ratio driver contract
 
-This is what every backend of `driver.h` must do and what every binding may rely on, in any language. It is derived from `driver.h`, `uring.c` (the io_uring backend, the only one so far), `driver_test.c`, `driver_fuzz.c` and the history of those files. Where `uring.c` is the only definition, this file says what it does, and a new backend does the same.
+This is what every backend of `driver.h` must do and what every binding may rely on, in any language. It is derived from `driver.h`, `uring.c` (the io_uring backend, the first), `driver_test.c`, `driver_fuzz.c` and the history of those files. Where `uring.c` was the only definition, this file says what it does, and every other backend does the same. `common.c` holds what every backend shares (handles, held data, buffers, push's checks, take) and `posix.c` what the POSIX backends share (errors, `ratio_close`, the socket helpers); `kqueue.c` is the macOS and FreeBSD backend.
 
 Marks used below:
 
 - **[uring]** how the io_uring backend meets a rule, or a detail only it has. A binding must not rely on it.
-- **[kqueue]**, **[iocp]** what a readiness backend (kqueue) or an IOCP backend must do to emulate the rule.
+- **[kqueue]**, **[iocp]** how a readiness backend (kqueue, `kqueue.c`) meets the rule, or what an IOCP backend must do to emulate it.
 
 `driver_test.c` checks this contract and `driver_fuzz.c` checks it at random; both must pass unchanged on every backend (the io_uring section of `driver_test.c` excepted). See [Conformance](#13-conformance).
 
@@ -63,7 +63,7 @@ A driver handle is an `int64_t`.
 
 ## 4. Handles and generations
 
-- A handle is `generation << 32 | slot`, with `slot` below 1024 (`DRIVERS` in `uring.c`) and `generation` in 1 ..= 2^31 - 1, so a live handle is at least 2^32 and never negative. A binding may use any negative value, or 0, as "no driver".
+- A handle is `generation << 32 | slot`, with `slot` below 1024 (`DRIVERS` in `common.c`) and `generation` in 1 ..= 2^31 - 1, so a live handle is at least 2^32 and never negative. A binding may use any negative value, or 0, as "no driver".
 - Each open of a slot moves its generation on by one (wrapping from 2^31 - 1 to 1). A handle whose slot was closed, or closed and reopened, is stale: every call on it gives -EBADF, `notify` included. A made-up handle gives -EBADF too. A stale handle becomes valid again only after its slot is reopened 2^31 - 1 more times.
 - At most 1024 drivers are open at once, process-wide; open gives -EMFILE past that.
 - The handle table, its lock and the fd bitmap ([§12](#12-the-drivers-fds)) are process-wide, shared by all drivers of the library in the process. Two copies of the library in one process (say, a static and a shared one) don't see each other's drivers.
@@ -98,7 +98,7 @@ The driver owns all memory the OS reads or writes for an op ("held data"). The c
   A new output opcode adds its row here; one whose OS call writes a length separately from its result (an ACCEPT that returns the peer's sockaddr, say) counts that length, not the result.
 - `RATIO_MAX_DATA` (64 MiB) is the most bytes one op carries in or out; more gives -EINVAL. Zero is allowed.
 - Held data of ops still in flight at `close` is leaked, never freed under the OS ([§11](#11-close)).
-- [uring]: buffers come in power-of-two size classes from 64 bytes to 64 MiB; `take` keeps up to 4 MiB of freed ones per driver for `push` to reuse, without zeroing them: `take`'s bound on arrived bytes is what keeps their old bytes in. reap records each op's result for `take`.
+- Every backend (`common.c`): buffers come in power-of-two size classes from 64 bytes to 64 MiB; `take` keeps up to 4 MiB of freed ones per driver for `push` to reuse, without zeroing them: `take`'s bound on arrived bytes is what keeps their old bytes in. reap records each op's result for `take`.
 
 ## 7. Users
 
@@ -125,22 +125,22 @@ A backend that needs no tag must still refuse the same users, so that a binding 
 | Opcode | Reads | Data | Result | [uring] | [kqueue] | [iocp] |
 |---|---|---|---|---|---|---|
 | `NOP` (0) | - | none | 0 | `IORING_OP_NOP` | complete at the next wait | post a completion to the port |
-| `READ` (1) | fd, len, offset | output, `len` bytes | bytes read, 0 at end of file | `IORING_OP_READ` | `EVFILT_READ`, then `pread`/`read` into the held buffer | `ReadFile` with `OVERLAPPED` into the held buffer |
-| `WRITE` (2) | fd, offset | input | bytes written | `IORING_OP_WRITE` | `EVFILT_WRITE`, then `pwrite`/`write` | `WriteFile` |
-| `ACCEPT` (3) | fd (a listener) | none | a new fd, close-on-exec, blocking; -EAGAIN at once if no connection waits | `IORING_OP_ACCEPT`, `SOCK_CLOEXEC`, `IORING_ACCEPT_DONTWAIT` (Linux 6.10+) | `accept` without waiting; it must not block | `AcceptEx` must be finished at once or emulated; see [below](#iocp) |
-| `CONNECT` (4) | fd | input: a `sockaddr` of `data_len` bytes | 0 | `IORING_OP_CONNECT`, the length in `off` | non-blocking `connect`, `EVFILT_WRITE`, then `SO_ERROR` | `ConnectEx` |
-| `RECV` (5) | fd, len | output, `len` bytes | bytes received, 0 at end of stream | `IORING_OP_RECV`, flags 0 | `EVFILT_READ`, then `recv(MSG_DONTWAIT)` | `WSARecv` |
-| `SEND` (6) | fd | input | bytes sent; -EPIPE, never `SIGPIPE`, on a closed peer | `IORING_OP_SEND`, `MSG_NOSIGNAL` | `EVFILT_WRITE`, then `send`; `SO_NOSIGPIPE` on macOS | `WSASend` |
-| `CLOSE` (7) | fd | none | 0; -EBADF for any live driver's fd ([§12](#12-the-drivers-fds)) | `IORING_OP_CLOSE` | `close` at the next wait | `closesocket`/`CloseHandle` |
-| `TIMEOUT` (8) | - | input, exactly 16 bytes: `int64_t seconds, nanoseconds` | -ETIME when it fires | `IORING_OP_TIMEOUT`, relative, `CLOCK_MONOTONIC`, count 0 | `EVFILT_TIMER` (or the `kevent` timeout of a timer heap) | a waitable timer or a timer heap |
-| `CANCEL` (9) | addr | none | 0 found and cancelled; -ENOENT none; -EALREADY found but already running ([§10](#10-completion-and-cancel)) | `IORING_OP_ASYNC_CANCEL` by user_data | remove the target's filter and complete it with -ECANCELED | `CancelIoEx` on the target's `OVERLAPPED` |
-| `READABLE` (10) | fd | none | > 0 once the fd has data, a connection waiting, or a hang-up | `IORING_OP_POLL_ADD`, `POLLIN`, one-shot; the result is the poll mask | `EVFILT_READ`, `EV_ONESHOT` | a zero-byte `WSARecv`, or `AFD_POLL`; see [below](#iocp) |
+| `READ` (1) | fd, len, offset | output, `len` bytes | bytes read, 0 at end of file | `IORING_OP_READ` | `pread`/`read` into the held buffer at once, with `O_NONBLOCK`; on `EAGAIN`, again at each `EVFILT_READ` | `ReadFile` with `OVERLAPPED` into the held buffer |
+| `WRITE` (2) | fd, offset | input | bytes written | `IORING_OP_WRITE` | `pwrite`/`write` at once, with `O_NONBLOCK`; on `EAGAIN`, again at each `EVFILT_WRITE` | `WriteFile` |
+| `ACCEPT` (3) | fd (a listener) | none | a new fd, close-on-exec, blocking; -EAGAIN at once if no connection waits | `IORING_OP_ACCEPT`, `SOCK_CLOEXEC`, `IORING_ACCEPT_DONTWAIT` (Linux 6.10+) | `accept` on the listener, made `O_NONBLOCK` | `AcceptEx` must be finished at once or emulated; see [below](#iocp) |
+| `CONNECT` (4) | fd | input: a `sockaddr` of `data_len` bytes | 0 | `IORING_OP_CONNECT`, the length in `off` | `connect` with `O_NONBLOCK` for the call; on `EINPROGRESS`, `SO_ERROR` at `EVFILT_WRITE` | `ConnectEx` |
+| `RECV` (5) | fd, len | output, `len` bytes | bytes received, 0 at end of stream | `IORING_OP_RECV`, flags 0 | `recv(MSG_DONTWAIT)` at once; on `EAGAIN`, again at each `EVFILT_READ` | `WSARecv` |
+| `SEND` (6) | fd | input | bytes sent; -EPIPE, never `SIGPIPE`, on a closed peer | `IORING_OP_SEND`, `MSG_NOSIGNAL` | `send(MSG_DONTWAIT)` like RECV; `MSG_NOSIGNAL` on FreeBSD, `SO_NOSIGPIPE` on macOS | `WSASend` |
+| `CLOSE` (7) | fd | none | 0; -EBADF for any live driver's fd ([§12](#12-the-drivers-fds)) | `IORING_OP_CLOSE` | `close` at the next wait; the fd's waiting ops complete with -EBADF | `closesocket`/`CloseHandle` |
+| `TIMEOUT` (8) | - | input, exactly 16 bytes: `int64_t seconds, nanoseconds` | -ETIME when it fires | `IORING_OP_TIMEOUT`, relative, `CLOCK_MONOTONIC`, count 0 | `EVFILT_TIMER`, `NOTE_NSECONDS`, one-shot | a waitable timer or a timer heap |
+| `CANCEL` (9) | addr | none | 0 found and cancelled; -ENOENT none; -EALREADY found but already running ([§10](#10-completion-and-cancel)) | `IORING_OP_ASYNC_CANCEL` by user_data | take the target off its fd's list or delete its timer; complete it with -ECANCELED | `CancelIoEx` on the target's `OVERLAPPED` |
+| `READABLE` (10) | fd | none | > 0 once the fd has data, a connection waiting, or a hang-up | `IORING_OP_POLL_ADD`, `POLLIN`, one-shot; the result is the poll mask | `EVFILT_READ`, `EV_ONESHOT`; the result is `POLLIN`, with `POLLHUP` at end of stream | a zero-byte `WSARecv`, or `AFD_POLL`; see [below](#iocp) |
 
 Notes:
 
-- **Every op's syscall is the backend's to run.** A blocking fd given to READ, RECV, WRITE, SEND or CONNECT must never block the owner thread. [uring]: the kernel handles it. [kqueue]: wait for readiness, then make the call non-blocking (`MSG_DONTWAIT` for sockets; for pipes and files there is no per-call flag, see [§14](#14-writing-a-backend)).
+- **Every op's syscall is the backend's to run.** A blocking fd given to READ, RECV, WRITE, SEND or CONNECT must never block the owner thread. [uring]: the kernel handles it. [kqueue]: the call is non-blocking (`MSG_DONTWAIT` for sockets; pipes and files have no per-call flag, see [kqueue](#kqueue)), and waits for readiness when it would block.
 - **ACCEPT never waits.** Callers wait with READABLE, then ACCEPT. Every READABLE waiter wakes, so cancelling one can't strand another (ISSUES.md, kernel 1; driver_test: "other waiter wakes").
-- **TIMEOUT** is relative to the time its `wait` submitted it. A pushed TIMEOUT that is never waited on never starts.
+- **TIMEOUT** is relative to the time its `wait` submitted it. A pushed TIMEOUT that is never waited on never starts. Negative seconds or nanoseconds give -EINVAL.
 - **offset** is read only by READ and WRITE, and **addr** only by CANCEL: no caller integer becomes an address (driver_test: "send ignores offset", "read ignores addr").
 - A new opcode is one row in `driver.h`'s enum, one in each backend's table, and one here.
 
@@ -154,10 +154,10 @@ Opens a driver owned by the calling thread with room for at least `entries` queu
 
 | Error | When |
 |---|---|
-| -EINVAL | `entries` out of range ([uring]: 0, or above the kernel's 32768) |
+| -EINVAL | `entries` out of range ([uring]: 0, or above the kernel's 32768; [kqueue]: 0, or above 32768, the same) |
 | -EMFILE | 1024 drivers open, or the driver's fds would land at or above 2^20 ([§12](#12-the-drivers-fds)), or out of fds |
 | -ENOMEM | out of memory |
-| -ENOSYS, -EPERM | the OS has no usable backend ([uring]: no `IORING_FEAT_SINGLE_MMAP`, io_uring compiled out, or disabled by `kernel.io_uring_disabled`) |
+| -ENOSYS, -EPERM | the OS has no usable backend ([uring]: no `IORING_FEAT_SINGLE_MMAP`, io_uring compiled out, or disabled by `kernel.io_uring_disabled`; [kqueue]: never) |
 
 ### `int ratio_driver_close(int64_t driver)`
 
@@ -182,13 +182,13 @@ Queues the op; it reaches the OS at the next `wait`. Returns 0 (the op will comp
 | -EBUSY | the queue is full: call `wait` (which submits), then push again |
 | -ENOMEM | out of memory for the op's buffer |
 
-A refused push changes nothing. The queue holds at least `entries` ops; push gives -EBUSY only once that many are queued and not yet submitted. [uring]: the submission queue's size, `entries` rounded up to a power of two.
+A refused push changes nothing. The queue holds at least `entries` ops; push gives -EBUSY only once that many are queued and not yet submitted. [uring]: the submission queue's size, `entries` rounded up to a power of two. [kqueue]: exactly `entries`.
 
 ### `int ratio_driver_wait(int64_t driver, uint32_t min_complete)`
 
 Owner only. Submits every queued op, then blocks until at least `min_complete` completions are ready to reap or a notify arrives. A notify counts as one of the `min_complete` but is never reaped, so with `min_complete` above 1 it ends the wait only alongside `min_complete - 1` others. `min_complete = 0` never blocks. A notify that arrives while no wait runs ends the next wait that blocks: wakes are never lost, and several may coalesce into one.
 
-Returns a count ≥ 0 or -`RATIO_E*`. The count's meaning is backend-specific ([uring]: ops handed to the kernel, the driver's own notify read included); bindings use only its sign. Errors end the wait early and are harmless: reap what is ready and go on.
+Returns a count ≥ 0 or -`RATIO_E*`. The count's meaning is backend-specific ([uring]: ops handed to the kernel, the driver's own notify read included; [kqueue]: ops started); bindings use only its sign. Errors end the wait early and are harmless: reap what is ready and go on.
 
 | Error | When |
 |---|---|
@@ -218,7 +218,7 @@ Taking is how data is freed. A binding takes after every reaped completion whose
 
 ### `int ratio_driver_notify(int64_t driver)`
 
-Any thread. Ends the owner's current or next `wait` ([`wait`](#int-ratio_driver_waitint64_t-driver-uint32_t-min_complete)). Returns 0 on a live handle (also when a wake is already pending), or -EBADF once closed, stale or made up. Never blocks on the owner. [uring]: an 8-byte write to the driver's eventfd, under the table lock; the driver keeps one read of it in the ring, re-armed by `wait` after each wake.
+Any thread. Ends the owner's current or next `wait` ([`wait`](#int-ratio_driver_waitint64_t-driver-uint32_t-min_complete)). Returns 0 on a live handle (also when a wake is already pending), or -EBADF once closed, stale or made up. Never blocks on the owner. [uring]: an 8-byte write to the driver's eventfd, under the table lock; the driver keeps one read of it in the ring, re-armed by `wait` after each wake. [kqueue]: `NOTE_TRIGGER` on the kqueue's `EVFILT_USER`, under the table lock.
 
 ### Socket helpers
 
@@ -238,7 +238,7 @@ Blocking setup, on any thread; no backend runs these asynchronously. `ip` and `p
 - **Order.** None promised, even among ops on one fd. A caller that needs order pushes the second op after reaping the first.
 - **Cancel.** A CANCEL with `addr = u` targets one op of this driver with user `u`: the op with data under `u` if there is one, else the first in flight with user `u`. The CANCEL completes under its own user, with 0 (found; the target completes with -ECANCELED), -ENOENT (no such op in flight) or -EALREADY (the target is running and can't be stopped: it completes with its own result, soon). A target that finished before the cancel reached it completes with its own result and the cancel gives -ENOENT. Both completions come; the order between them is not promised. A cancel reaches only the driver it is pushed on: ratio sends each cancel to the ring that submitted the op.
 - **Held data of a cancelled op** is taken like any other, after its completion.
-- [kqueue]: the backend keeps the in-flight list itself; a cancel finds the target there, deletes its filter, and posts both completions at once (-ECANCELED and 0). Nothing is ever "running" in kqueue, so -EALREADY doesn't occur. [iocp]: `CancelIoEx` makes the target complete with `ERROR_OPERATION_ABORTED`, which the backend reports as -ECANCELED; the cancel's own completion is posted by the backend.
+- [kqueue]: the backend keeps the in-flight list itself; a cancel finds the target there, takes it off its fd's list or deletes its timer, and posts both completions at once (-ECANCELED and 0). Nothing is ever "running" in kqueue, so -EALREADY doesn't occur. [iocp]: `CancelIoEx` makes the target complete with `ERROR_OPERATION_ABORTED`, which the backend reports as -ECANCELED; the cancel's own completion is posted by the backend.
 
 ## 11. Close
 
@@ -249,7 +249,7 @@ Blocking setup, on any thread; no backend runs these asynchronously. `ip` and `p
 3. Abandons every op: queued ones never start, and in-flight ones are cancelled by the OS. No completion of them is ever delivered.
 4. Frees the driver's own memory, but **leaks the held data of every op still in flight**: the OS may still read or write it after the close returns, so freeing it would be a use-after-free. [uring]: closing the ring fd cancels its requests asynchronously; the kernel lets go of the buffers at some later point that userspace can't observe. A caller that wants no leak drains first: cancel everything, wait and reap until every op has completed, take each, then close (driver_fuzz's `drain`).
 
-[kqueue]: a readiness backend has done no syscall into a held buffer while the op waits, so it may free held data at close. It may, not must: a binding can't tell. [iocp]: closing the port does not cancel overlapped I/O; the backend must `CancelIoEx` every op and either wait for each completion or leak its buffer and `OVERLAPPED`.
+[kqueue]: a readiness backend has done no syscall into a held buffer while the op waits, so it may free held data at close. It may, not must: a binding can't tell. `kqueue.c` leaks it as io_uring does, since `common.c`'s close is every backend's. [iocp]: closing the port does not cancel overlapped I/O; the backend must `CancelIoEx` every op and either wait for each completion or leak its buffer and `OVERLAPPED`.
 
 ## 12. The driver's fds
 
@@ -264,33 +264,38 @@ A driver opens fds for itself ([uring]: the ring and a notify eventfd). Ops on t
 
 Bindings close every fd ratio may have seen through `ratio_close` or a pushed CLOSE, never `close(2)` directly.
 
-[kqueue]: the kqueue fd (and a pipe, if notify uses one instead of `EVFILT_USER`) go in the bitmap. [iocp]: the port is a `HANDLE`, not an fd; no CRT fd can name it, so the bitmap is empty, but CLOSE and `ratio_close` must still refuse the port's handle if sockets are passed as handles.
+[kqueue]: the kqueue is the driver's only fd (notify is `EVFILT_USER`), and goes in the bitmap. [iocp]: the port is a `HANDLE`, not an fd; no CRT fd can name it, so the bitmap is empty, but CLOSE and `ratio_close` must still refuse the port's handle if sockets are passed as handles.
 
 ## 13. Conformance
 
 - `driver_test.c` is the contract as tests. Everything above its `io_uring only` section must pass on every backend; that section runs only on Linux and checks the io_uring backend's own choices (queue rounding, wait's count).
 - `driver_fuzz.c` drives random call sequences with a model of this contract: completions name only ops in flight; take frees only reaped data and never refuses data whose every op completed; every op completes once the rest are cancelled; the driver's fds are refused; notify always wakes. Run it under ASan and UBSan with leak checks off (close leaks by design).
-- Both build with `sys/Makefile` (`make test`, `make fuzz`) and with Bazel (`//sys:driver_test`). CI (`.github/workflows/driver.yml`) runs both on Linux, with jobs ready for macOS, FreeBSD and Windows.
+- Both build with `sys/Makefile` (`make test`, `make fuzz`) and with Bazel (`//sys:driver_test`). CI (`.github/workflows/driver.yml`) runs both on Linux (io_uring), macOS and FreeBSD (kqueue), with a job ready for Windows.
 - Both are POSIX C (pipes, socketpairs, pthreads, `fcntl`). An IOCP backend needs a Windows port of their fixtures.
 
 ## 14. Writing a backend
 
-1. Add `sys/kqueue.c` or `sys/iocp.c` implementing every function in `driver.h`, except `ratio_driver_version`, which `version.c` gives all backends.
-2. Select it by OS: the `select` in `sys/BUILD.bazel` and the `BACKEND_*` line in `sys/Makefile` already name the files.
-3. Reuse what `uring.c` does that is not io_uring (copied, or first moved into a file the backends share): the handle table with generations and owner tags, the fd bitmap, the held table keyed by the low 32 bits with the reserved users, the size-class buffers, and the socket helpers. They are the contract's memory and thread rules; only the ring code differs.
+1. Add `sys/iocp.c` (or another) implementing `ratio_driver_wait`, `ratio_driver_reap` and the five hooks at the bottom of `common.h`: `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`. `common.c` gives the rest: open, close, notify, push and take over the handle table with generations and owner threads, the fd bitmap, the held table keyed by the low 32 bits with the reserved users, and the size-class buffers. They are the contract's memory and thread rules; only the OS code differs. `version.c` gives `ratio_driver_version`, and `posix.c` errors, `ratio_close` and the socket helpers to a POSIX backend.
+2. Begin the backend's `struct ratio_driver` with `struct shared`. Its reap calls `reaped` for each op with data's own completion, which lets take free its bytes.
+3. Select it by OS: the `select` in `sys/BUILD.bazel` and the `BACKEND_*` line in `sys/Makefile` already name the files.
 4. Make `driver_test` and `driver_fuzz` pass unchanged, then enable the backend's CI job.
 
 ### kqueue
 
-A readiness backend emulates completions:
+`kqueue.c`, on macOS and FreeBSD, emulates completions on a readiness API:
 
-- `push` appends the op to the driver's queue. `wait` registers each queued op (`kevent` changes: `EVFILT_READ`/`EVFILT_WRITE` for I/O ops, `EVFILT_TIMER` for TIMEOUT), runs NOP, CLOSE, ACCEPT and CANCEL at once, then blocks in `kevent` for `min_complete` (counting a notify, `EVFILT_USER`). For each ready event it does the syscall itself into the held buffer and queues a completion; `reap` hands those out.
-- Two ops waiting on one fd and filter share one knote (kqueue keys filters by ident and filter). The backend must multiplex several ops per fd itself, e.g. with `udata` naming a per-fd list.
-- An fd may be blocking. Sockets take `MSG_DONTWAIT`; pipes and files have no per-call flag, so the backend sets `O_NONBLOCK` on them, which changes the open file for every holder, or does regular-file I/O synchronously (kqueue reports files always readable).
-- CONNECT on a blocking socket must not block: set `O_NONBLOCK` before `connect`, wait for `EVFILT_WRITE`, read `SO_ERROR`.
-- macOS has no `MSG_NOSIGNAL`: set `SO_NOSIGPIPE` on the socket before SEND.
-- ACCEPT gives a blocking, close-on-exec fd: `accept` then `fcntl(FD_CLOEXEC)` (macOS has no `accept4`), and clear `O_NONBLOCK`, which a BSD `accept` inherits from the listener.
-- FreeBSD's `<errno.h>` has no `ETIME`: a fired TIMEOUT gives -`RATIO_ETIME` all the same.
+- `push` appends the op to the driver's queue (exactly `entries` long). `wait` starts each queued op in push order: NOP, CLOSE, ACCEPT and CANCEL run at once; an I/O op tries its syscall at once, into or from the held buffer; TIMEOUT adds an `EVFILT_TIMER` (`NOTE_NSECONDS`, one-shot). An op whose try would block (`EAGAIN`; `EINPROGRESS` for CONNECT) and every READABLE joins its fd's list for `EVFILT_READ` or `EVFILT_WRITE`. Then `wait` calls `kevent` with the changes, blocking until `min_complete` completions are ready (counting a notify, `EVFILT_USER`), and on each event tries the list's ops again. `reap` hands out the completions.
+- Two ops waiting on one fd and filter share one knote, since kqueue keys filters by ident and filter: the backend keeps a list per fd and filter, in push order, and arms the filter `EV_ONESHOT` whenever the list is not empty. Every READABLE on the list completes when it fires (POLLIN, with POLLHUP at end of stream), so cancelling one waiter never strands another.
+- **Blocking fds.** RECV and SEND take `MSG_DONTWAIT`, so a blocking socket stays blocking. READ and WRITE have no per-call flag: they set `O_NONBLOCK` on the fd, which changes the open file for every holder. ACCEPT sets it on the listener. CONNECT sets it for the `connect` call alone and restores the caller's flags.
+- **Regular files** (the review's question): kqueue can't wait for a file, and reports one at end of file never readable. READ and WRITE on a file do the `pread`/`pwrite` synchronously at the `wait` that starts them, which never sees `EAGAIN`, and complete at once: a slow disk blocks the owner thread for that call. A READABLE on a file waits for `EVFILT_READ`, which at end of file never fires; use READ.
+- **Offsets.** `offset` other than -1 is `pread`/`pwrite`; on a pipe or socket, which has no position, the op falls back to `read`/`write`, as io_uring ignores the offset there.
+- **CLOSE** of an fd with ops waiting on it completes them with -EBADF: kqueue drops the fd's filters at `close`, so they would wait forever or run on whatever file reuses the number. An fd closed any other way (`ratio_close`, another driver's CLOSE, `close(2)`) leaves its ops waiting until cancelled, and a reused number may wake them: close an fd only after its ops completed.
+- **fds at or above 2^20** can't wait (the lists are indexed by fd, as the bitmap is): an op that would wait on one completes with -EBADF.
+- **CANCEL** finds an op with data through its held slot at once; one without data by a scan of the driver's ops in flight.
+- macOS has no `MSG_NOSIGNAL`: SEND sets `SO_NOSIGPIPE` on the socket first, a syscall per SEND. FreeBSD uses `MSG_NOSIGNAL`.
+- ACCEPT gives a blocking, close-on-exec fd: `accept` then `fcntl(FD_CLOEXEC)` (macOS has no `accept4`), and clears `O_NONBLOCK`, which a BSD `accept` inherits from the listener.
+- FreeBSD's `<errno.h>` has no `ETIME`: a fired TIMEOUT gives -`RATIO_ETIME` all the same. Native errors map to `RATIO_E*` by `posix.c`'s table.
+- A wake that a `wait` with `min_complete` 0 sees is kept, and ends the next wait that would block.
 
 ### IOCP
 
