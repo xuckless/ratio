@@ -43,20 +43,24 @@ jobs:
         if: steps.kernel.outputs.ok == 'true'
         run: make -C sys fuzz FUZZ_TIME=60
 
-  # Ready for the backends: turn each on once its file exists (sys/CONTRACT.md, "Writing a backend").
+  # The kqueue backend (sys/kqueue.c).
   macos:
-    if: false # until sys/kqueue.c exists
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
-      - run: make -C sys CC=clang
-      - run: make -C sys test CC=clang
-      - run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+      - name: Build the libraries
+        run: make -C sys CC=clang
+      - name: driver_test
+        run: make -C sys test CC=clang
+      - name: driver_test (ASan + UBSan)
+        run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+      - name: driver_test (TSan)
+        run: make -C sys test OUT=build/tsan CC=clang CFLAGS='-O1 -g -fsanitize=thread'
       # Apple's clang has no libFuzzer; Homebrew's llvm does.
-      - run: brew install llvm && make -C sys fuzz FUZZ_CC="$(brew --prefix llvm)/bin/clang" FUZZ_TIME=60
+      - name: Fuzz for 60 s (ASan + UBSan)
+        run: brew install llvm && make -C sys fuzz FUZZ_CC="$(brew --prefix llvm)/bin/clang" FUZZ_TIME=60
 
   freebsd:
-    if: false # until sys/kqueue.c exists
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -64,10 +68,13 @@ jobs:
         with:
           prepare: pkg install -y gmake
           run: |
+            set -e
             gmake -C sys CC=clang
             gmake -C sys test CC=clang
+            gmake -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
             gmake -C sys fuzz FUZZ_CC=clang FUZZ_TIME=60
 
+  # Ready for the IOCP backend: turn it on once its file exists (sys/CONTRACT.md, "Writing a backend").
   windows:
     if: false # until sys/iocp.c exists, and driver_test's fixtures are ported (sys/CONTRACT.md, "Conformance")
     runs-on: windows-latest
