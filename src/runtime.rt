@@ -6,6 +6,7 @@ use core::future::Future;
 use core::marker::Unconditional;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
+use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::op;
@@ -55,26 +56,36 @@ struct Local {
 }
 
 std::thread_local! {
-    // A leaked reference, not an Rc: a thread local's drop at thread exit must be proved not
-    // to panic, and a worker's state reaches wakers, whose drops nothing promises about yet
-    // (VERIFICATION.md, stage 5). So each worker leaks its state, once per `run`.
-    static CURRENT: Cell<Option<&'static Local>> = const { Cell::new(None) };
+    // A Weak, not an Rc: a thread local's drop at thread exit must be proved not to panic,
+    // and a worker's state reaches wakers, whose drops nothing promises about yet
+    // (VERIFICATION.md, stage 5). A Weak's drop is total whatever it points to, and `work`
+    // holds the only Rc, so the state is freed when the worker returns.
+    static CURRENT: Cell<Weak<Local>> = const { Cell::new(Weak::new()) };
 }
 
 /// This thread's worker, if it is one: `work` sets it for the worker's whole life.
-fn try_current() -> Option<&'static Local> {
-    CURRENT.try_with(|current| panics_only_if { ⊥ } { current.get() }).ok().flatten()
+fn try_current() -> Option<Rc<Local>> {
+    CURRENT
+        .try_with(|current| panics_only_if { ⊥ } {
+            let worker = current.replace(Weak::new());
+            let local = worker.upgrade();
+            current.set(worker);
+            local
+        })
+        .ok()
+        .flatten()
 }
 
 /// Makes `worker` this thread's worker.
-fn set_current(worker: Option<&'static Local>) {
+fn set_current(worker: Weak<Local>) {
     CURRENT.with(|current| current.set(worker));
 }
 
 impl Shared {
     /// Queues a task: on this thread's worker if it is one of ours, or else on the injector.
     pub fn schedule(&self, task: Queued) {
-        let own = match try_current() {
+        let current = try_current();
+        let own = match &current {
             Some(local) if core::ptr::eq(&*local.shared, self) => Some(&local.own),
             _ => None,
         };
@@ -184,8 +195,8 @@ where
 {
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
     own.notifier.set(driver.notifier()).ok();
-    let local: &'static Local = Box::leak(Box::new(Local { index, own, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) }));
-    set_current(Some(local));
+    let local = Rc::new(Local { index, own, shared, driver: RefCell::new(driver), ops: RefCell::new(Slab::new()) });
+    set_current(Rc::downgrade(&local));
     let mut ticks: u32 = 0;
     let output = loop {
         if let Some(output) = stopped(&local.shared) {
@@ -201,9 +212,10 @@ where
             None => local.park(),
         }
     };
-    set_current(None);
+    set_current(Weak::new());
     // Only this thread can close its ring. Nothing borrows the driver between polls; were it
-    // borrowed, the ring would stay open, leaked with the rest of the worker's state.
+    // borrowed, the ring would stay open. The state is freed below, with the ops still in
+    // flight: the kernel sees only the driver's buffers, which the close leaks.
     if let Ok(mut driver) = local.driver.try_borrow_mut() {
         driver.close();
     }
@@ -211,9 +223,8 @@ where
 }
 
 /// Runs `future` on `workers` threads (the caller's among them) and returns its output once
-/// it is done. Tasks still running then are dropped. Each worker's state leaks, with the
-/// ops still in flight and their driver data: closing a ring doesn't wait for the kernel
-/// to let go of them, and the leak keeps the thread local's exit provably safe.
+/// it is done. Tasks still running then are dropped, and so is each worker's state, with
+/// the ops still in flight.
 pub fn run<T, F>(workers: usize, future: F) -> T
 where
     F: Future<Output = T> + Send + Drop + 'static,
