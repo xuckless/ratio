@@ -21,7 +21,7 @@ Main with the run-again cap (5fe50a0, `FRONT_RUNS` 4) and the reap-buffer fix (9
 | bare ring, depth-first, ratio's copies (`ec`) | 0.049 | 0.683 | 0.72 | 0.043 | 0.600 | 0.64 |
 | epoll | 0.007 | 0.624 | 0.63 | 0.006 | 0.512 | 0.52 |
 
-- The kernel time ratio pays beyond a bare depth-first ring is the cap (#20: 0.10 ms/MB at 64 × 16 KB, 0.26 at 512 × 200 KB) and the copies' cache footprint (#3: 0.012 and 0.046). What's left is under the noise.
+- The kernel time ratio pays beyond a bare depth-first ring is the cap (#23: 0.10 ms/MB at 64 × 16 KB, 0.26 at 512 × 200 KB) and the copies' cache footprint (#3: 0.012 and 0.046). What's left is under the noise.
 - A bare ring served depth-first is within 8% of epoll's kernel time per byte (64 × 16 KB) and below it at 512 × 200 KB in a quieter block (0.129 against 0.168, below); served FIFO it is 1.2–2× epoll's. So io_uring's own kernel cost is not higher than epoll's here; its order was.
 
 **Kernel-side features on the bare ring** (`uring_proto.c`, new flags `b` and `z`, `-DSZ=65536` for 64 KB reads; one block, the machine quiet; MB/s and kernel ms/MB):
@@ -42,7 +42,7 @@ Main with the run-again cap (5fe50a0, `FRONT_RUNS` 4) and the reap-buffer fix (9
 And in a second quiet block (same method): epoll 0.161 / 0.168, ring FIFO 0.202 / 0.329, ring depth-first 0.150 / 0.129, ring with ratio's copies 0.193 / 0.387 kernel ms/MB (64 × 16 KB / 512 × 200 KB).
 
 - **Registered buffers: no gain.** Within noise at 64 connections, 4–7% worse at 512 and with 64 KB reads. Pinning per op is not where the kernel's time goes on sockets.
-- **Zero-copy send: large kernel saving, only for large sends.** With 64 KB reads, −35% and −53% kernel CPU per MB, but −13% MB/s at 64 connections (a buffer waits for its notification) and +21% at 512. With 16 KB reads it collapses: a 16 KB send is under one loopback MSS, so the client delays its ACK, and the notification waits for the ACK. With `ECHO_QUICKACK=1` (an immediate ACK per read) the same server moves 2400 MB/s instead of 150. On loopback the copy saved is the sender's; the receiver still copies. Listed as `THROUGHPUT_NERFS.md` #23, not landed: it is io_uring only (no kqueue or IOCP equivalent), it would hold driver buffers until a peer's ACK, and it loses at the sizes the benchmarks read.
+- **Zero-copy send: large kernel saving, only for large sends.** With 64 KB reads, −35% and −53% kernel CPU per MB, but −13% MB/s at 64 connections (a buffer waits for its notification) and +21% at 512. With 16 KB reads it collapses: a 16 KB send is under one loopback MSS, so the client delays its ACK, and the notification waits for the ACK. With `ECHO_QUICKACK=1` (an immediate ACK per read) the same server moves 2400 MB/s instead of 150. On loopback the copy saved is the sender's; the receiver still copies. Listed as `THROUGHPUT_NERFS.md` #26, not landed: it is io_uring only (no kqueue or IOCP equivalent), it would hold driver buffers until a peer's ACK, and it loses at the sizes the benchmarks read.
 - **64 KB reads: 3–10% less kernel time per MB** on both epoll and the ring. That is the program's read size, not ratio's.
 - Under each zero-copy row at 16 KB the server was mostly idle, so its CPU per MB means nothing.
 
