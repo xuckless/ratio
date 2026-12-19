@@ -13,6 +13,7 @@ A profile of `examples/echo` with one worker, under `echo_load` at 64 connection
   - refused: `perf record -e cycles`, `perf record -g ...` without `--user-callchains`
 - DWARF unwinding stops at most Rattle frames (the lock functions and many `ratio::` frames show no callers), so callers were counted with `gdb` breakpoints instead, under a 1-connection load.
 - The server runs on CPU 2 (a P-core), so the event is `cpu_core/...`.
+- Every Rattle build of the echo has the same GNU build ID, so `perf report` on a second binary can resolve its symbols from the first one's copy in perf's build-ID cache, and print nonsense. Run `perf buildid-cache -r BINARY` before reporting on another build.
 
 ## Commands
 
@@ -113,6 +114,38 @@ Wins are in user cycles; multiply by about 0.27 for total CPU. None is applied: 
 Doing 1, 3, 4 and 5 would cut ratio's user time by roughly half, about 13% of its total CPU at this point. That doesn't close the gap on its own, because of the kernel side:
 
 **The kernel side is the larger lever, and is unprofiled.** ratio's system time per byte is 1.45× epoll's (0.205 against 0.141 ticks/MB) and is 73% of its CPU. Kernel samples need `perf_event_paranoid` ≤ 1 (the owner's `sudo sysctl kernel.perf_event_paranoid=1`). The likeliest cause to test first: ratio submits each `recv` before data has arrived, so io_uring tries it, arms an internal poll, and retries it when data comes, about twice the work of epoll's read of a socket it already knows is ready. Candidates: `IORING_RECVSEND_POLL_FIRST` on recv, or a multishot recv over a provided-buffer ring (which also removes fix 3's copy for reads). Measure by system ticks per MB with `measure.sh`.
+
+## After the lock work (7f90772)
+
+Six commits (`README.md`, "Fewer locks per op") applied parts of fixes 1, 4 and 5 below. Same commands, same point, the binaries from before (d734153) and after, run back to back.
+
+Per MB echoed (`perf stat`, 3 runs each alternating, medians): user cycles 0.858 M → 0.696 M (−19%), user instructions 1.59 M → 1.30 M (−19%), user ticks 0.0135 → 0.0105, system ticks 0.0225 → 0.0219. epoll: 0.062 M cycles, 0.025 M instructions, 0.0012 user and 0.0185 system ticks. So ratio's user cycles per byte are still about 11× epoll's, and its total CPU per byte about 1.6×.
+
+Lock pairs per op (gdb, 1 connection, 1005 ops):
+
+| caller | before | after |
+|---|---:|---:|
+| `Queued::run` | 3 | 2 (`life` to start and to pend; the future moved into `Lifecycle`) |
+| `Op::poll` (one poll to submit, one to collect) | 2 | 2 |
+| `park` (`Idle` to register and to leave) | 2 | 2 |
+| `Queue::pop` | 1 | 1 |
+| queue push | 1 (`schedule`) | 1 (`poll_io`, once per reap) |
+| `wake_by_ref` | 1 | 1 |
+| `op::complete` | 1 | 1 |
+| `Drop for Op` | 1 | 1 |
+| `submissions` in `poll_io` and `has_work` | 1 | 0 |
+| total | 13.0 | 11.0 |
+
+At one connection the worker parks after every op and each reap wakes one task, so batching and the lock-free `wake_one` check save nothing here; at 64 connections they do, and at 28 workers they are most of the gain.
+
+Top of the flat profile after (21k samples): `word::give` 20.2%, `acquire` 15.8%, `memmove` 10.4%, `TaskRef::waker` 6.3%, `Arc` drop 5.5% + 1.5%, `wake_by_ref` 3.5%, the echo future 3.3%, `Queued::run` 3.2%, `Inner::poll` 2.7%, `transfer`'s poll 2.5%, `complete` 2.5%, `Drop for Op` 2.1%, `wake_one` 1.8%. Locks are still 37% of a smaller total: about 0.26 M cycles per MB against 0.33 M. The zero fill (`rattle_copy`, `slots::fill`, `resize`) fell from 3.8% to 0.2%.
+
+What is left of the ideas:
+
+- **The waker clone stays at one per op.** `will_wake` only helps a later pending poll of the same op; an op's only pending poll in the echo is the one that submits it, which has no waker yet. Removing it needs a waker an op can keep without a clone, or `Queued::run` handing out one waker per task rather than one per run.
+- **`Drop for Op` (1 pair).** An `Op` that has given its output could skip `discard`: take its turn out on Ready, so the drop finds none. That leaves `(Finished, Discard)` and `(Finished, Poll)` unused by `Op`, a lifecycle change for the lead to decide.
+- **`park` with one worker (2 pairs).** Registering in `Idle` is useless when no other worker could notify; skipping it is a special case for one worker.
+- Fixes 2, 3 and 6 below are untouched (lead's calls).
 
 ## Limits
 

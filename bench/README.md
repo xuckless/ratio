@@ -124,6 +124,27 @@ That costs throughput at 28 workers: thieves now take the last task of polls tha
 
 One worker is unchanged (64 × 16 KB: 2208 then 2277 MB/s). Tried and not kept: stealing a last task only when its owner is in the same poll as at the thief's previous visit (a per-worker poll generation), with parked workers coming back after 1 ms while a task waits behind a poll. It cost about the same (512 × 200 KB: 4553 → 3750), and stealing only the last task instead of half rounded up didn't help either. With that variant's steals turned off the cost stayed, so most of it is in the extra wakes and their `Idle` lock, not in the moved tasks; a lock-free check before `wake_one` is the next thing to try.
 
+## Fewer locks per op: 13 → 11 at one connection, +5–8% with 1 worker, +15–41% with 28
+
+The profile in `PROFILE.md` found about 13 uncontended lock pairs per read or write, a third of ratio's user cycles. Six commits cut them and a few other per-op costs, keeping every proof. ratio at each commit, the same driver for all, alternating, throughput only, 5 runs, medians (MB/s):
+
+| commit | change | 1 w, 64 × 16 KB | 1 w, 512 × 200 KB | 28 w, 64 × 16 KB | 28 w, 512 × 200 KB |
+|---|---|---:|---:|---:|---:|
+| d734153 | before | 2320 | 1461 | 4242 | 3727 |
+| 14365bc | `Op`: keep the waker if `will_wake`, clone the cell's `Arc` only to submit | 2346 | 1472 | 4288 | 3764 |
+| e60e592 | the task's future lives in its `Lifecycle` lock: a run takes 2 locks, not 3 | 2369 | 1475 | 4276 | 3788 |
+| 3aa2867 | remote `submissions` are a `Queue` with an atomic length: no lock when empty | 2358 | 1477 | 4455 | 3786 |
+| ce99e7b | `wake_one` reads an atomic sleeper count (with a SeqCst fence on both sides) before taking the `Idle` lock | 2390 | 1482 | 4654 | 4835 |
+| 577ad83 | the tasks one reap wakes go on the queue together, with one lock and at most one `wake_one` | 2455 | 1498 | 4862 | 5277 |
+| 7f90772 | `write_all` gives the buffer back whole, so the example's `resize` no longer zero-fills it | 2518 | 1534 | 4873 | 5265 |
+| | epoll, same runs | 4101 | 3692 | 9647 | 10823 |
+
+- With 1 worker: +8% and +5%, at the same CPU (0.80–0.83 cores). Per MB echoed at 64 × 16 KB (`perf stat`, 3 runs each, medians): user cycles 0.858 M → 0.696 M (−19%), user instructions 1.59 M → 1.30 M (−19%), system ticks −3%. ratio still moves 42–61% of epoll's bytes.
+- With 28 workers: +15% and +41%, with about one core less (19.8 → 18.9 and 20.2 → 18.4 cores). Most of it is `wake_one`'s lock, which every poll that started with tasks queued took, and the per-completion pushes, both contended across workers here. The first round of the 28-worker runs caught the machine in its fast state for the first three binaries (8300–8400 MB/s); the medians are from the slow state, like the rest.
+- Locks per op at one connection (gdb, as in `PROFILE.md`): 13.0 before, 11.0 after. Gone: the task's future mutex (1) and the `submissions` lock in `poll_io` and `has_work` (about 1). The per-completion push became one per reap, which at one connection is the same one lock; at 64 connections a reap wakes several tasks and takes one.
+- The waker change saves no clone in the echo: each op has exactly one pending poll, the one that submits it, and that one has no waker stored yet. It saves a clone on every later pending poll of the same op.
+- `write_all`'s clause changed from "an `Ok` gives back an empty buffer" to "the buffer comes back at the length it was given, `Ok` or not". After a short write the rest is sent from a copy; a test sends 8 MB to take that path.
+
 ## Notes
 
 - **Nagle and delayed ACK.** Without `TCP_QUICKACK` on the client, the latency workload at 16 KB takes about 41 ms per round trip on *both* servers (p50 41.0 ms on each, 64 connections, 1 worker): the server writes back in 4096-byte pieces without `TCP_NODELAY`, Nagle holds the second piece until the first is ACKed, and the client delays that ACK by 40 ms. That measures the timer, not the servers, so the latency runs set `ECHO_QUICKACK=1`. The throughput runs don't (more ACKs cost CPU on both sides). A quick check with quick ACKs in the throughput workload too dropped ratio from 1967 to 867 MB/s and epoll only from 3596 to 3560 MB/s (64 connections, 16 KB, 1 worker), so ratio is far more sensitive to extra packets, which fits a per-wake-up cost; that was one run each, not part of the tables.
