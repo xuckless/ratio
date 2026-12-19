@@ -102,6 +102,38 @@ fn sleeps_overlap() {
 }
 
 #[test]
+fn wakes_across_workers_are_never_lost() {
+    // (tasks, rounds): each round a task spawns a child that sleeps 0-2 ms and awaits it, so
+    // children wake parents on other workers, often as a queue's only task while its owner
+    // waits in its ring. A lost wake hangs, or shows as a run far over its sleeps.
+    for (tasks, rounds) in [(1usize, 200usize), (8, 50), (64, 20)] {
+        for workers in WORKER_COUNTS {
+            let start = Instant::now();
+            let done = run(workers, async move {
+                let handles: Vec<_> = (0..tasks)
+                    .map(|t| {
+                        spawn(async move {
+                            for r in 0..rounds {
+                                spawn(sleep(ms(((t + r) % 3) as u64))).await;
+                            }
+                            rounds
+                        })
+                    })
+                    .collect();
+                let mut done = 0;
+                for handle in handles {
+                    done += handle.await;
+                }
+                done
+            });
+            let elapsed = start.elapsed();
+            assert_eq!(done, tasks * rounds, "tasks {} workers {}", tasks, workers);
+            assert!(elapsed < ms(5000), "tasks {} workers {}: {:?}", tasks, workers, elapsed);
+        }
+    }
+}
+
+#[test]
 fn timeout_gives_the_output_of_a_fast_future() {
     for workers in WORKER_COUNTS {
         assert_eq!(run(workers, timeout(ms(1000), async { 7u8 })), Some(7), "workers {}", workers);
