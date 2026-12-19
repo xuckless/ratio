@@ -329,53 +329,75 @@ static void handles(int64_t d) {
     CHECK("close reopened", ratio_driver_close(again), 0);
 }
 
-// The fds a driver opens for itself (found as those open after ratio_driver_open that
-// weren't before): every op on one, and ratio_close, must refuse, or notify could
-// write into whatever socket reuses the number. Then the driver still works, and
+// Opens a driver into `d` and finds the fds it opened for itself: those among the first
+// 64 open after the open that weren't before. Returns their count, at most 4.
+static int open_with_fds(int64_t *d, int *fds) {
+    int open_before[64], n = 0;
+    for (int fd = 0; fd < 64; fd++) open_before[fd] = fcntl(fd, F_GETFD) >= 0;
+    *d = ratio_driver_open(8);
+    CHECK("open for driver fds", *d >= 0, 1);
+    for (int fd = 0; fd < 64 && n < 4; fd++) {
+        if (!open_before[fd] && fcntl(fd, F_GETFD) >= 0) fds[n++] = fd;
+    }
+    CHECK("driver holds fds", n > 0, 1);
+    return n;
+}
+
+// The fds two drivers open for themselves. An op on its own driver's fd, any op, and a
+// CLOSE pushed on the other driver, and ratio_close, must refuse, or notify could write
+// into whatever socket reuses the number. (`across` marks the rows the other driver
+// refuses too: the rest only read the fd.) Then both drivers still wake and run, and
 // closing an fd of the caller's still works.
-static void own_fds(void) {
+static void driver_fds(void) {
     static const struct {
         const char *name;
         struct ratio_op op;
+        int across;
     } rows[] = {
-        {"close own fd", {.opcode = RATIO_CLOSE}},
-        {"read own fd", {.opcode = RATIO_READ, .len = 8, .offset = -1}},
-        {"readable own fd", {.opcode = RATIO_READABLE}},
-        {"nop naming own fd", {.opcode = RATIO_NOP}},
+        {"close driver fd", {.opcode = RATIO_CLOSE}, 1},
+        {"read driver fd", {.opcode = RATIO_READ, .len = 8, .offset = -1}, 0},
+        {"readable driver fd", {.opcode = RATIO_READABLE}, 0},
+        {"nop naming driver fd", {.opcode = RATIO_NOP}, 0},
     };
-    int open_before[64];
-    for (int fd = 0; fd < 64; fd++) open_before[fd] = fcntl(fd, F_GETFD) >= 0;
-    int64_t d = ratio_driver_open(8);
-    CHECK("open for own fds", d >= 0, 1);
-    int own[4], owned = 0;
-    for (int fd = 0; fd < 64 && owned < 4; fd++) {
-        if (!open_before[fd] && fcntl(fd, F_GETFD) >= 0) own[owned++] = fd;
-    }
-    CHECK("driver holds fds", owned > 0, 1);
-    for (int k = 0; k < owned; k++) {
-        for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
-            struct ratio_op op = rows[i].op;
-            op.fd = own[k];
-            CHECK(rows[i].name, ratio_driver_push(d, &op, NULL, 0), -EBADF);
+    int64_t d[2];
+    int fds[2][4], n[2];
+    for (int k = 0; k < 2; k++) n[k] = open_with_fds(&d[k], fds[k]);
+    for (int pusher = 0; pusher < 2; pusher++) {
+        for (int k = 0; k < 2; k++) {
+            for (int f = 0; f < n[k]; f++) {
+                for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+                    if (pusher != k && !rows[i].across) continue;
+                    char name[64];
+                    snprintf(name, sizeof name, "%s, %s", rows[i].name, pusher == k ? "own" : "other's");
+                    struct ratio_op op = rows[i].op;
+                    op.fd = fds[k][f];
+                    CHECK(name, ratio_driver_push(d[pusher], &op, NULL, 0), -EBADF);
+                }
+            }
         }
-        CHECK("ratio_close own fd", ratio_close(own[k]), -EBADF);
-        CHECK("own fd still open", fcntl(own[k], F_GETFD) >= 0, 1);
     }
-    CHECK("notify after", ratio_driver_notify(d), 0);
-    int r = ratio_driver_wait(d, 1);
-    CHECK("notify still wakes", r >= 0 || r == -EINTR, 1);
-    struct call nop = {.op = {.opcode = RATIO_NOP}};
+    for (int k = 0; k < 2; k++) {
+        for (int f = 0; f < n[k]; f++) {
+            CHECK("ratio_close driver fd", ratio_close(fds[k][f]), -EBADF);
+            CHECK("driver fd still open", fcntl(fds[k][f], F_GETFD) >= 0, 1);
+        }
+        CHECK("notify after", ratio_driver_notify(d[k]), 0);
+        int r = ratio_driver_wait(d[k], 1);
+        CHECK("notify still wakes", r >= 0 || r == -EINTR, 1);
+        struct call nop = {.op = {.opcode = RATIO_NOP}};
+        int32_t result = 1, taken;
+        run(d[k], &nop, 1, &result, &taken);
+        CHECK("ring still runs", result, 0);
+    }
     int32_t result = 1, taken;
-    run(d, &nop, 1, &result, &taken);
-    CHECK("ring still runs", result, 0);
     int spare = dup(pipe_fds[0]);
     struct call close_op = {.op = {.opcode = RATIO_CLOSE, .fd = spare}};
-    run(d, &close_op, 1, &result, &taken);
+    run(d[0], &close_op, 1, &result, &taken);
     CHECK("close op on a caller's fd", result, 0);
     spare = dup(pipe_fds[0]);
     CHECK("ratio_close on a caller's fd", ratio_close(spare), 0);
     CHECK("ratio_close twice", ratio_close(spare), -EBADF);
-    CHECK("close own-fd driver", ratio_driver_close(d), 0);
+    for (int k = 0; k < 2; k++) CHECK("close driver-fd driver", ratio_driver_close(d[k]), 0);
 }
 
 // notify racing close, many at once: owner threads each open, use and close drivers in a
@@ -433,7 +455,7 @@ int main(void) {
     tcp_round_trip(d);
     notify_wakes_wait(d);
     handles(d);
-    own_fds();
+    driver_fds();
     notify_races_close();
     CHECK("close", ratio_driver_close(d), 0);
     puts(failures ? "driver_test: FAILED" : "driver_test: ok");

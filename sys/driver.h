@@ -68,7 +68,8 @@ struct ratio_done {
 };
 
 // Opens a driver for this thread with room for `entries` queued submissions.
-// Returns its handle (>= 0) or -errno.
+// Returns its handle (>= 0) or -errno; -EMFILE also when its fds would land at or
+// above 2^20, the kernel's default fd ceiling.
 int64_t ratio_driver_open(uint32_t entries);
 
 // Closes the ring, which cancels everything in flight. Returns 0 or -EBADF.
@@ -78,7 +79,8 @@ int ratio_driver_close(int64_t driver);
 // (output ops). Returns 0, -EBUSY when the queue is full (call wait, then
 // retry), -EEXIST if an op with data already holds this user's slot, or
 // -EINVAL for an unknown opcode, bad sizes or a user the driver keeps. -EBADF if
-// op->fd is one of the driver's own (its ring or its notify eventfd), for any opcode.
+// op->fd is one of the driver's own (its ring or its notify eventfd), for any opcode,
+// or for CLOSE, one of any live driver's.
 int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *data, size_t data_len);
 
 // Submits queued ops and blocks until at least `min_complete` completions

@@ -40,7 +40,7 @@ enum data {
 };
 
 // ratio opcode -> io_uring opcode, its per-op flags, its ioprio flags, where its
-// bytes go, and whether op->offset is a file position. Every other SQE field is
+// bytes go, whether op->offset is a file position, and whether the op closes op->fd. Every other SQE field is
 // 0 or the driver's own: axiom: no integer from the caller becomes an address,
 // so `off` (ACCEPT's and SEND's addr2) passes only for READ and WRITE.
 // A new opcode is one row here and one in driver.h.
@@ -50,6 +50,7 @@ static const struct {
     uint16_t ioprio;
     enum data data;
     int position;
+    int closes;
 } OPS[RATIO_OPCODES] = {
     [RATIO_NOP] = {IORING_OP_NOP, 0, 0, NO_DATA, 0},
     [RATIO_READ] = {IORING_OP_READ, 0, 0, OUT_LEN, 1},
@@ -58,7 +59,7 @@ static const struct {
     [RATIO_CONNECT] = {IORING_OP_CONNECT, 0, 0, IN_OFF, 0},
     [RATIO_RECV] = {IORING_OP_RECV, 0, 0, OUT_LEN, 0},
     [RATIO_SEND] = {IORING_OP_SEND, MSG_NOSIGNAL, 0, IN_LEN, 0},
-    [RATIO_CLOSE] = {IORING_OP_CLOSE, 0, 0, NO_DATA, 0},
+    [RATIO_CLOSE] = {IORING_OP_CLOSE, 0, 0, NO_DATA, 0, 1},
     [RATIO_TIMEOUT] = {IORING_OP_TIMEOUT, 0, 0, IN_TIME, 0},
     [RATIO_CANCEL] = {IORING_OP_ASYNC_CANCEL, 0, 0, KEY, 0},
     // ACCEPT never waits; READABLE waits instead. ACCEPT's own wait is exclusive, and a
@@ -122,6 +123,23 @@ static struct {
     const void *owner;
 } table[DRIVERS];
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The fds of every live driver, one bit per fd number, set and cleared under `table_lock`
+// together with the fds' opening and closing, so a check under the lock is never stale.
+// The kernel's default fd ceiling (nr_open); open refuses a driver whose fds land above.
+#define DRIVER_FDS (1u << 20)
+static uint64_t driver_fds[DRIVER_FDS / 64];
+
+// Under `table_lock`: whether `fd` belongs to a live driver.
+static int any_driver_fd(int fd) {
+    return fd >= 0 && (unsigned)fd < DRIVER_FDS && (driver_fds[fd / 64] >> (fd % 64) & 1);
+}
+
+// Under `table_lock`: flips the bits of a driver's fds, as it opens or closes.
+static void flip_driver_fds(const struct ratio_driver *d) {
+    driver_fds[d->ring_fd / 64] ^= UINT64_C(1) << (d->ring_fd % 64);
+    driver_fds[d->event_fd / 64] ^= UINT64_C(1) << (d->event_fd % 64);
+}
 
 // A tag unique among live threads: the address of a thread-local.
 static _Thread_local char thread_tag;
@@ -194,8 +212,9 @@ static struct ratio_driver *create(uint32_t entries, int *err) {
     d->ring = mmap(NULL, d->ring_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
     d->sqes = mmap(NULL, d->sqes_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
     d->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (d->ring == MAP_FAILED || d->sqes == MAP_FAILED || d->event_fd < 0) {
-        *err = -errno;
+    int too_high = d->ring_fd >= (int)DRIVER_FDS || d->event_fd >= (int)DRIVER_FDS;
+    if (d->ring == MAP_FAILED || d->sqes == MAP_FAILED || d->event_fd < 0 || too_high) {
+        *err = too_high ? -EMFILE : -errno;
         destroy(d);
         return NULL;
     }
@@ -217,14 +236,16 @@ static struct ratio_driver *create(uint32_t entries, int *err) {
     return d;
 }
 
+// Open and close make and drop the fds under `table_lock`, so ratio_close and a pushed
+// CLOSE never see a driver's fd unmarked while it is the driver's.
 int64_t ratio_driver_open(uint32_t entries) {
     int err = 0;
-    struct ratio_driver *d = create(entries, &err);
-    if (!d) return err;
     pthread_mutex_lock(&table_lock);
-    int64_t handle = -EMFILE;
-    for (uint32_t slot = 0; slot < DRIVERS; slot++) {
+    struct ratio_driver *d = create(entries, &err);
+    int64_t handle = d ? -EMFILE : err;
+    for (uint32_t slot = 0; d && slot < DRIVERS; slot++) {
         if (table[slot].driver) continue;
+        flip_driver_fds(d);
         table[slot].driver = d;
         // 1 ..= INT32_MAX, so the handle stays non-negative.
         table[slot].generation = table[slot].generation % INT32_MAX + 1;
@@ -232,8 +253,8 @@ int64_t ratio_driver_open(uint32_t entries) {
         handle = (int64_t)((uint64_t)table[slot].generation << 32 | slot);
         break;
     }
+    if (d && handle < 0) destroy(d);
     pthread_mutex_unlock(&table_lock);
-    if (handle < 0) destroy(d);
     return handle;
 }
 
@@ -244,9 +265,9 @@ int ratio_driver_close(int64_t handle) {
     uint32_t slot = (uint32_t)handle;
     __atomic_store_n(&table[slot].owner, NULL, __ATOMIC_RELEASE);
     table[slot].driver = NULL;
-    pthread_mutex_unlock(&table_lock);
-    // No notify can be using it now: notify holds the lock while it does.
+    flip_driver_fds(d);
     destroy(d);
+    pthread_mutex_unlock(&table_lock);
     return 0;
 }
 
@@ -294,9 +315,17 @@ static struct held *held_slot(struct ratio_driver *d, uint64_t user) {
 int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *data, size_t data_len) {
     struct ratio_driver *d = owned(handle);
     if (!d) return -EBADF;
-    // axiom: no op touches the driver's own fds.
+    // axiom: no op touches the driver's own fds, and none closes any live driver's. An op
+    // that only reads another driver's eventfd steals a wake at worst, so the cheap own
+    // check does for those; closes, which are rare, take the lock for the full one.
     if (driver_fd(d, op->fd)) return -EBADF;
     if (op->opcode >= RATIO_OPCODES) return -EINVAL;
+    if (OPS[op->opcode].closes) {
+        pthread_mutex_lock(&table_lock);
+        int theirs = any_driver_fd(op->fd);
+        pthread_mutex_unlock(&table_lock);
+        if (theirs) return -EBADF;
+    }
     enum data kind = OPS[op->opcode].data;
     int input = kind == IN_LEN || kind == IN_OFF || kind == IN_TIME;
     size_t len = input ? data_len : kind == OUT_LEN ? op->len : 0;
@@ -413,12 +442,8 @@ int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_le
 
 int ratio_close(int32_t fd) {
     pthread_mutex_lock(&table_lock);
-    int result = 0;
-    for (uint32_t slot = 0; slot < DRIVERS && !result; slot++) {
-        if (table[slot].driver && driver_fd(table[slot].driver, fd)) result = -EBADF;
-    }
-    // Under the lock, so no driver closes and hands the number on between check and close.
-    if (!result) result = close(fd) < 0 ? -errno : 0;
+    // Under the lock, so no driver opens or closes the number between check and close.
+    int result = any_driver_fd(fd) ? -EBADF : close(fd) < 0 ? -errno : 0;
     pthread_mutex_unlock(&table_lock);
     return result;
 }
