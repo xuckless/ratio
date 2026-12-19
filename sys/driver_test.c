@@ -1,5 +1,6 @@
-// Tests of the driver ABI, including each promise that Rattle takes as an axiom.
-// Backend-neutral: kqueue and IOCP backends run the same file.
+// Tests of the driver contract (CONTRACT.md), including each promise that Rattle takes
+// as an axiom. Everything above the io_uring section is backend-neutral: kqueue and IOCP
+// backends run it unchanged. The io_uring section checks that backend's own choices.
 
 #define _GNU_SOURCE
 #include "driver.h"
@@ -118,15 +119,20 @@ static void rejects(int64_t d) {
         CHECK(rows[i].name, ratio_driver_push(d, &rows[i].op, rows[i].in, rows[i].in_len), rows[i].want);
     }
 
-    // Fill the queue without submitting; the next push must refuse, then all complete after wait.
+    // Fill the queue without submitting: it holds at least its entries (8), a full one
+    // refuses with EBUSY (a backend may also never fill), and all complete after wait.
     struct ratio_op nop = {.opcode = RATIO_NOP};
-    int pushed = 0;
-    while (ratio_driver_push(d, &nop, NULL, 0) == 0) pushed++;
-    CHECK("queue full gives EBUSY", ratio_driver_push(d, &nop, NULL, 0), -EBUSY);
-    CHECK("queue holds its entries", pushed, 8);
-    ratio_driver_wait(d, (uint32_t)pushed);
+    int pushed = 0, r;
+    while ((r = ratio_driver_push(d, &nop, NULL, 0)) == 0 && pushed < 4096) pushed++;
+    CHECK("queue full gives EBUSY", r == -EBUSY || pushed == 4096, 1);
+    CHECK("queue holds its entries", pushed >= 8, 1);
     struct ratio_done done[16];
-    CHECK("all queued ops complete", ratio_driver_reap(d, done, 16), pushed);
+    for (int left = pushed; left > 0;) {
+        ratio_driver_wait(d, 1);
+        int got = ratio_driver_reap(d, done, 16);
+        CHECK("all queued ops complete", got >= 0, 1);
+        left -= got > 0 ? got : left;
+    }
 }
 
 // The driver owns all data: input is copied at push, and nothing is freed before its
@@ -452,7 +458,7 @@ static void driver_fds(void) {
 
 // notify racing close, many at once: owner threads each open, use and close drivers in a
 // loop, publishing each handle, while hammer threads notify every published handle. Run
-// under TSan too: clang -fsanitize=thread -pthread sys/uring.c sys/driver_test.c.
+// under TSan too: make -C sys test OUT=build/tsan CC=clang CFLAGS='-g -O1 -fsanitize=thread'.
 #define OWNERS 8
 #define HAMMERS 4
 static int64_t published[OWNERS];
@@ -495,7 +501,44 @@ static void notify_races_close(void) {
     for (int i = 0; i < HAMMERS; i++) pthread_join(hammers[i], NULL);
 }
 
+// ---- io_uring only -------------------------------------------------------------------
+// How the Linux backend meets the contract, not the contract itself: a binding may not
+// rely on these, and other backends skip them.
+#ifdef __linux__
+// Each row opens a driver with `entries`, fills its queue until push refuses, and waits
+// once with nothing to wait for: the queue is the submission ring, `entries` rounded up to
+// a power of two, and wait counts the ops it handed the kernel, the notify read included.
+static void uring_only(void) {
+    static const struct {
+        const char *name;
+        uint32_t entries;
+        int queued, submitted;
+    } rows[] = {
+        {"one entry", 1, 1, 2},
+        {"five round up to eight", 5, 8, 9},
+        {"eight", 8, 8, 9},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        int64_t d = ratio_driver_open(rows[i].entries);
+        struct ratio_op nop = {.opcode = RATIO_NOP};
+        int queued = 0;
+        while (queued < 64 && ratio_driver_push(d, &nop, NULL, 0) == 0) queued++;
+        CHECK(rows[i].name, queued, rows[i].queued);
+        CHECK(rows[i].name, ratio_driver_wait(d, 0), rows[i].submitted);
+        struct ratio_done done[64];
+        for (int left = queued; left > 0;) {
+            ratio_driver_wait(d, 1);
+            left -= ratio_driver_reap(d, done, 64);
+        }
+        CHECK(rows[i].name, ratio_driver_close(d), 0);
+    }
+}
+#else
+static void uring_only(void) {}
+#endif
+
 int main(void) {
+    CHECK("version", ratio_driver_version(), RATIO_DRIVER_VERSION_MAJOR << 16 | RATIO_DRIVER_VERSION_MINOR);
     int64_t d = ratio_driver_open(8);
     CHECK("open", d >= 0, 1);
     CHECK("pipe", pipe(pipe_fds), 0);
@@ -508,6 +551,7 @@ int main(void) {
     handles(d);
     driver_fds();
     notify_races_close();
+    uring_only();
     CHECK("close", ratio_driver_close(d), 0);
     puts(failures ? "driver_test: FAILED" : "driver_test: ok");
     return failures != 0;

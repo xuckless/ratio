@@ -1,12 +1,10 @@
-// libFuzzer harness for the driver ABI: each input is a sequence of calls, with any
-// opcodes, fds, sizes, users and handles, including stale ones, while another thread
-// notifies whatever handle is current. Run under ASan and UBSan:
+// libFuzzer harness for the driver contract (CONTRACT.md): each input is a sequence of
+// calls, with any opcodes, fds, sizes, users and handles, including stale ones, while
+// another thread notifies whatever handle is current. Backend-neutral POSIX C. Run under
+// ASan and UBSan, with leak checks off (close leaks the data of ops still in flight, by
+// design):
 //
-//   clang -std=c11 -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
-//       -pthread sys/uring.c sys/driver_fuzz.c -o driver_fuzz
-//   mkdir -p corpus && ASAN_OPTIONS=detect_leaks=0 ./driver_fuzz -max_total_time=600 -rss_limit_mb=4096 corpus
-//
-// (close leaks the data of ops still in flight, by design, so leak checks are off.)
+//   make -C sys fuzz FUZZ_TIME=600
 //
 // Not a test target: it runs until stopped. Besides the sanitizers it checks a model:
 // a completion names only an op in flight, never the driver's own; take frees only a
@@ -25,7 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -60,20 +57,23 @@ static const uint64_t LENS[] = {0, 1, 7, 16, 4096, 65536, RATIO_MAX_DATA, RATIO_
 static uint8_t big[RATIO_MAX_DATA + 16];
 
 #define NFDS 12
-// A driver's fds, ring and eventfd, into fds[at] and fds[at + 1]: the only io_uring and
-// eventfd open that fds doesn't hold already (the fuzzer's eventfd, the other driver's).
-static void driver_fds(int *fds, int at) {
-    static const char *const kinds[2] = {"anon_inode:[io_uring]", "anon_inode:[eventfd]"};
-    fds[at] = fds[at + 1] = -1;
+// Opens a driver and puts the fds it opened for itself, those open after the open that
+// weren't before, into fds[at] and fds[at + 1]. A backend with one fd fills both slots
+// with it; one with more than two fails here.
+static int64_t open_driver(uint32_t entries, int *fds, int at) {
+    static char before[1024];
+    for (int fd = 0; fd < 1024; fd++) before[fd] = fcntl(fd, F_GETFD) >= 0;
+    int64_t d = ratio_driver_open(entries);
+    EXPECT(d >= 0);
+    int n = 0;
     for (int fd = 0; fd < 1024; fd++) {
-        char path[32], link[64] = {0};
-        int known = 0;
-        for (int i = 0; i < NFDS; i++) known |= fds[i] == fd;
-        snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-        if (known || readlink(path, link, sizeof link - 1) < 0) continue;
-        for (int k = 0; k < 2; k++) if (!strcmp(link, kinds[k])) fds[at + k] = fd;
+        if (before[fd] || fcntl(fd, F_GETFD) < 0) continue;
+        EXPECT(n < 2);
+        fds[at + n++] = fd;
     }
-    EXPECT(fds[at] >= 0 && fds[at + 1] >= 0);
+    EXPECT(n > 0);
+    if (n == 1) fds[at + 1] = fds[at];
+    return d;
 }
 
 // The handle the notifier thread hammers.
@@ -146,11 +146,7 @@ static int reap(int64_t d, size_t cap, int take_all) {
 
 // Unblocks what the fds can, cancels the rest, and waits until every op has completed.
 static void drain(int64_t d, const int *fds) {
-    static const uint8_t eight[8] = {1};
-    write(fds[1], "x", 1);
-    write(fds[2], "x", 1);
-    write(fds[3], "x", 1);
-    write(fds[4], eight, 8);
+    for (int i = 1; i < 4; i++) write(fds[i], "x", 1);
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (int round = 0;; round++) {
@@ -193,23 +189,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     memset(model, 0, sizeof model);
     cancels_in_flight = 0;
 
-    int64_t d = ratio_driver_open((uint32_t)next(&in, 1) % 64 + 1);
-    EXPECT(d >= 0);
+    // fds: pipe read, pipe write, socketpair ends, /dev/null, all non-blocking; then bad
+    // numbers; then the driver's own, which push must refuse for any op; then the other
+    // driver's, which push must refuse for CLOSE.
+    int fds[NFDS] = {-1, -1, -1, -1, -1, -1, 9999, 0x7fffffff, -1, -1, -1, -1};
+    EXPECT(pipe(fds) == 0);
+    EXPECT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds + 2) == 0);
+    fds[4] = open("/dev/null", O_RDWR);
+    for (int i = 0; i < 5; i++) EXPECT(fcntl(fds[i], F_SETFL, O_NONBLOCK) == 0);
+    int64_t d = open_driver((uint32_t)next(&in, 1) % 64 + 1, fds, 8);
     __atomic_store_n(&current, d, __ATOMIC_RELAXED);
     int64_t stale = d;
-
-    // fds: pipe read, pipe write, socketpair ends, eventfd; then bad numbers; then the
-    // driver's own, which push must refuse for any op; then the other driver's, which
-    // push must refuse for CLOSE.
-    int fds[NFDS] = {-1, -1, -1, -1, -1, -1, 9999, 0x7fffffff, -1, -1, -1, -1};
-    EXPECT(pipe2(fds, O_NONBLOCK) == 0);
-    EXPECT(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds + 2) == 0);
-    fds[4] = eventfd(0, EFD_NONBLOCK);
-    EXPECT(fds[4] >= 0);
-    driver_fds(fds, 8);
-    int64_t other = ratio_driver_open(4);
-    EXPECT(other >= 0);
-    driver_fds(fds, 10);
+    int64_t other = open_driver(4, fds, 10);
 
     while (in.left) {
         switch (next(&in, 1) % 9) {
@@ -308,8 +299,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         case 7: { // feed or empty the fds so ops complete
             uint8_t bytes[64] = {0};
             int fd = fds[next(&in, 1) % 5];
-            if (next(&in, 1) % 2) write(fd, bytes, fd == fds[4] ? 8 : (size_t)next(&in, 1) % 64 + 1);
-            else read(fd, bytes, fd == fds[4] ? 8 : sizeof bytes);
+            if (next(&in, 1) % 2) write(fd, bytes, (size_t)next(&in, 1) % 64 + 1);
+            else read(fd, bytes, sizeof bytes);
             break;
         }
         case 8: // close mid-sequence: in-flight ops are cancelled, and their data leaks
@@ -323,9 +314,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             stale = d;
             memset(model, 0, sizeof model);
             cancels_in_flight = 0;
-            d = ratio_driver_open((uint32_t)next(&in, 1) % 64 + 1);
-            EXPECT(d >= 0 && d != stale);
-            driver_fds(fds, 8);
+            d = open_driver((uint32_t)next(&in, 1) % 64 + 1, fds, 8);
+            EXPECT(d != stale);
             __atomic_store_n(&current, d, __ATOMIC_RELAXED);
             break;
         }
