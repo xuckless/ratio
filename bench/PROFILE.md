@@ -1,0 +1,121 @@
+# Where ratio's echo spends its CPU (1 worker, 64 conns × 16 KB)
+
+A profile of `examples/echo` with one worker, under `echo_load` at 64 connections and 16 KB messages, the point where the server saturates its core and ratio moves about half of epoll's bytes (see `README.md`). Profiled at 1cfe09a, with the working tree's uncommitted scheduler changes in `src/` included in the build.
+
+**Short version.** ratio spends about 1.9× epoll's CPU per byte here, and the excess is split roughly in half between user space (54%) and the kernel (46%). In user space, 35% of ratio's cycles are the `lock cmpxchg` in `os::lock::acquire` and `os::lock::word::give`: about 13 uncontended lock pairs per I/O op. The next costs are the driver's two 4 KB `memcpy`s per op (10–13%), reference counting for wakers, tasks and op cells (about 11%), and re-zeroing the read buffer (4–6%). `Vec` allocation per read is not a cost: the buffer is reused, and the only per-op allocation is the op's `Arc` cell. The kernel's share can't be profiled here (see Limits), and it is the bigger lever: removing *all* of ratio's user time would still leave it about 1.4× epoll per byte.
+
+## Tools
+
+- `valgrind`, `bpftrace` and `ltrace` are not installed.
+- `perf` works when the event is named explicitly and kept to user space. `perf_event_paranoid` is 2, so the default `cycles` event (which includes the kernel) is refused, as is `-g` unless `--user-callchains` is given:
+  - works: `perf record -e cpu_core/cycles/u ...`, `perf stat -e cpu_core/cycles/u,cpu_core/instructions/u -p PID`
+  - works: `perf record -e cpu_core/cycles/u --call-graph dwarf,16384 --user-callchains ...`
+  - refused: `perf record -e cycles`, `perf record -g ...` without `--user-callchains`
+- DWARF unwinding stops at most Rattle frames (the lock functions and many `ratio::` frames show no callers), so callers were counted with `gdb` breakpoints instead, under a 1-connection load.
+- The server runs on CPU 2 (a P-core), so the event is `cpu_core/...`.
+
+## Commands
+
+```sh
+S=/tmp/profile   # any scratch dir
+bazel build //examples/echo -c opt        # has debug_info, not stripped
+cp -L bazel-bin/examples/echo/echo $S/echo
+gcc -O2 -pthread -o $S/echo_load bench/echo_load.c
+gcc -O2 -g -pthread -o $S/epoll_echo bench/epoll_echo.c
+cd $S
+
+# 1. Flat profile of user cycles (17.8k samples)
+taskset -c 2 perf record -e cpu_core/cycles/u -c 200000 -o ratio.data -- ./echo 7201 >/dev/null &
+sleep 1; ECHO_QUICKACK=0 taskset -c 16-27 ./echo_load throughput 7201 64 16384 8 2
+kill -INT %1
+perf report -i ratio.data --stdio --no-children --sort symbol
+perf annotate -i ratio.data --stdio -s rattle_copy
+
+# 2. Call chains where unwinding works (memcpy callers)
+taskset -c 2 perf record -e cpu_core/cycles/u -c 400000 --call-graph dwarf,16384 --user-callchains \
+    -o ratio-cg.data -- ./echo 7203 >/dev/null &
+sleep 1; ECHO_QUICKACK=0 taskset -c 16-27 ./echo_load throughput 7203 64 16384 8 2
+kill -INT %1
+perf script -i ratio-cg.data -F ip,sym
+
+# 3. User vs system time and user cycles, both servers, no sampling.
+#    measure.sh: start the server on CPU 2, read utime/stime from /proc/PID/stat (fields 14, 15),
+#    `perf stat -x, -e cpu_core/cycles/u,cpu_core/instructions/u -p PID -- sleep 2.5` during
+#    `echo_load throughput PORT 64 16384 8 2`, read /proc again, kill the server.
+./measure.sh ratio 7211 ./echo 7211
+./measure.sh epoll 7221 ./epoll_echo 7221 1
+
+# 4. Who takes the locks, per op: gdb breakpoints that print `bt 5` and continue, on
+#    os::lock::acquire, os::lock::word::give, heap::alloc::impl-Allocator-for-Heap::allocate,
+#    and counters on ratio::sys::ratio_driver_push::adapter, ..._take::adapter and
+#    ratio::task::impl-Queued::run; a second script breaks on `rattle_copy if $rdx >= 128`,
+#    `core::slice::slots::fill` and `...TaskRef::waker`.
+timeout 60 taskset -c 2 gdb -q -batch -x count.gdb --args ./echo 7230 &
+sleep 4; ECHO_QUICKACK=0 taskset -c 16-27 ./echo_load throughput 7230 1 16384 1 1
+```
+
+## Where the CPU goes overall
+
+Three runs each, alternating servers, 64 × 16 KB, 2.5 s windows. The machine was in its slower state (see README "Caveat"), so compare within a row pair only.
+
+| | MB/s | user ticks | system ticks | user cycles | user instructions |
+|---|---:|---:|---:|---:|---:|
+| ratio | 718 | 55 | 147 | 2.48 G | 3.19 G |
+| epoll | 1404 | 6 | 198 | 0.26 G | 0.09 G |
+
+Per MB echoed: ratio uses 0.077 user + 0.205 system ticks, epoll 0.004 + 0.141. ratio's total is 1.94× epoll's; of its excess (0.136 ticks/MB), user space is 0.073 and the kernel 0.064. ratio executes about 7300 user instructions (5700 cycles) per 4 KB echoed, epoll about 100.
+
+## Per-op call counts (gdb, 1 connection, 339 ops)
+
+| per op (read or write) | count | where |
+|---|---:|---|
+| lock acquire + give pairs | 13.0 | below |
+| `Queued::run` | 1.0 | one task run per op |
+| `ratio_driver_push` / `take` | 1.0 / 1.0 | each with a 4 KB `memcpy` |
+| `TaskRef::waker` (waker clone) | 1.0 | `Inner::poll`, every pending poll |
+| heap allocations | 1.0 | `Arc::new` of the op cell in `Op::new` |
+| zero fill of 4095 bytes | 0.5 | `sent.resize(4096, 0)` in the example, once per read |
+
+The 13 lock pairs per op, by caller: `Queued::run` 3 (`life.with` start, the `future` mutex, `life.with` pend), `Op::poll` 2 (one poll to submit, one to collect), the worker loop and `park` 2 (`Idle`, `submissions`; fewer at 64 connections, where the worker parks less often), `Queue::pop` 1, `Shared::schedule` (queue push) 1, `wake_by_ref` (`life.with` wake) 1, `poll_io` (`submissions`) 1, `op::complete` 1, `Drop for Op` 1.
+
+## Top 10 hotspots
+
+Share of ratio's user cycles, from run 1 (`ratio.data`, 17.8k samples). Run 2 (`ratio-cg.data`) agrees within a few points (give 14.9%, acquire 13.4%, memmove 12.8%, rattle_copy 4.8%). User time is about 27% of ratio's total CPU at this point, so multiply by 0.27 for a share of the whole.
+
+| # | symbol | self % | what it is |
+|---:|---|---:|---|
+| 1 | `os::lock::word::give` | 19.0 | the `lock cmpxchg` releasing a `Mutex`/`KeyedMutex`; uncontended, one worker |
+| 2 | `os::lock::acquire` | 15.3 | the `lock cmpxchg` taking it. Each locked instruction drains the store buffer, which right after a 4 KB copy is full |
+| 3 | `__memmove_avx_unaligned_erms` | 9.6 | `ratio_driver_push` copying send bytes into the driver's buffer (6.7% in run 2) and `ratio_driver_take` copying received bytes out (6.1%) |
+| 4 | `echo::echo::future::impl-Future::poll` | 4.6 | the example's state machine, moving `Vec`s and op futures through its states |
+| 5 | `ratio::op::impl-Future-for-Op::poll` | 4.2 | clones the cell `Arc` on every poll (needed only by the first, to submit) and locks the cell |
+| 6 | `TaskRef::waker` | 4.0 | an `Arc<Task>` clone for `self.waker = Some(waker.clone())` on every pending poll |
+| 7 | `rattle_copy` (+ `slots::fill` 0.7, `Vec::resize` 0.5) | 3.0 (4.2) | all of it is `sent.resize(4096, 0)`: `write_all` hands the `Vec` back drained to length 0, and the fill doubles 1→4096 bytes by copies of 256, 512, 1024 and 2047 |
+| 8 | `ratio::task::impl-Queued::run` | 2.9 | builds a fresh `Waker` (an `Arc` clone and drop) per run, plus its three locks |
+| 9 | `TaskRef::wake_by_ref` | 2.7 | clones `life` and `self` (two `Arc` increments) to queue the task |
+| 10 | `ratio_driver_push` (self) | 2.7 | SQE fill and buffer pool, besides the copy |
+
+Next: `TaskRef` drop 2.3, `Inner::poll` 2.3, `op::complete` 1.9, `ratio_driver_reap` 1.5, `Drop for Op` 1.5, `Arc` drop 1.1, `ratio_driver_take` 1.0. By group: locks 35%, reference counts (`waker`, `wake_by_ref`, `TaskRef` drop, `Arc` drop, `try_current`'s `Weak` upgrade) about 11%, op bookkeeping (`Op::poll`, `Inner::poll`, `complete`, `Op` drop, `Op::new`, `op_next`) about 11%, driver copies 10–13%, scheduler and slab about 8%, the driver's own C about 7%, the echo future and `net` futures about 7%, zero fill 4–6%.
+
+## Fix ideas, ranked by estimated win
+
+Wins are in user cycles; multiply by about 0.27 for total CPU. None is applied: `src/` and `sys/` were read-only for this profile. Items marked **lead** raise a concurrency, lifetime or proof question for the lead to decide.
+
+| rank | fix | est. win (user) | notes |
+|---:|---|---:|---|
+| 1 | **Fewer locks per op** (13 pairs now). Merge the task's `future` `Mutex` into the `life` `KeyedMutex` so `run` locks twice, not three times; let the worker that owns the local queue push and pop without the lock when no thief can be active (1 worker), or use a single-owner deque; skip `park`'s `Idle` registration and the `submissions` lock when the `submissions` length (an atomic, as `Queue` has) is 0 | 15–25% | **lead**: every one changes a lock protocol the proofs and the scheduler rewrite rely on |
+| 2 | **Poll an op without its lock on the fast path.** An op is submitted, completed and polled on the same worker almost always (always at 1 worker); a per-op owner check could skip the `KeyedMutex` in `Op::poll`, `complete` and `Drop` (4 of the 13 pairs) | 8–10% | **lead**: concurrency; the cell is shared with the slab entry |
+| 3 | **No copy in and out of the driver.** Point the SQE at the op's own `bytes` instead of a pooled driver buffer. The cell (holding `bytes`) is kept alive by the slab entry until the completion is reaped, even when the `Op` is dropped first, so the buffer outlives the kernel's use | 10–13% | **lead**: a lifetime question (the kernel writes into a Rattle `Vec` while the `Op` may be gone) |
+| 4 | **No refcount traffic on the poll path.** `Inner::poll`: keep the stored waker when `will_wake` says it is unchanged; `Op::poll`: clone the cell `Arc` only on the first poll; `Queued::run`: make the `Waker` from a borrowed `TaskRef` (no clone and drop per run); `try_current`: borrow the thread-local without a `Weak` upgrade and drop | 6–9% | `will_wake` and the lazy `Arc` clone are local changes; the waker-by-borrow needs a `Waker` constructor Rattle may not have |
+| 5 | **No zero fill per read.** Have `write_all` give the `Vec` back at its full length (track the sent offset instead of draining), so the example's `resize(4096, 0)` does nothing on a full echo; or a `read` that fills the `Vec`'s spare capacity and sets its length from the result | 4–6% | the first keeps `length output ≡ len` and needs no `set_len`; the second needs `set_len` past initialized bytes, which the proofs may not allow |
+| 6 | **No allocation per op.** Reuse the op cell (`Arc<KeyedMutex<Inner>>`, allocated in `Op::new`) from a per-worker pool, or keep one in each task for its one op in flight | 1–2% | small: the allocator is cheap here (`allocate` + `deallocate` 0.6%), the win is mostly the `Arc` header |
+
+Doing 1, 3, 4 and 5 would cut ratio's user time by roughly half, about 13% of its total CPU at this point. That doesn't close the gap on its own, because of the kernel side:
+
+**The kernel side is the larger lever, and is unprofiled.** ratio's system time per byte is 1.45× epoll's (0.205 against 0.141 ticks/MB) and is 73% of its CPU. Kernel samples need `perf_event_paranoid` ≤ 1 (the owner's `sudo sysctl kernel.perf_event_paranoid=1`). The likeliest cause to test first: ratio submits each `recv` before data has arrived, so io_uring tries it, arms an internal poll, and retries it when data comes, about twice the work of epoll's read of a socket it already knows is ready. Candidates: `IORING_RECVSEND_POLL_FIRST` on recv, or a multishot recv over a provided-buffer ring (which also removes fix 3's copy for reads). Measure by system ticks per MB with `measure.sh`.
+
+## Limits
+
+- Kernel time isn't sampled (above); `perf trace` and tracepoints are refused too, so io_uring_enter calls weren't counted.
+- The gdb counts come from 1 connection, where the worker parks after almost every op; at 64 connections the `park` locks (2 of the 13 pairs) happen less often.
+- The machine was in its slower state, and another load generator was running on it during these runs. The percentages are shares within ratio's own profile and shouldn't move much with that; the MB/s figures do.
