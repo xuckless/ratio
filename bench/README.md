@@ -1,10 +1,61 @@
 # Echo benchmark: ratio against epoll, tokio and monoio
 
-## Current comparison (main at 3f694ba, one session)
+## Current comparison (main at 2c8bf2d, one session)
+
+Six echo servers, all reading **16 KB** at a time and writing it all back: ratio's `examples/echo` copying (`ratio`) and through one `ratio::Lease` per connection (`lease`, `echo PORT lease`), both `bazel build -c opt`; `epoll_echo.c` (`-O2`); `tokio_echo/` and `monoio_echo/` (`--release`); and `driver_echo.c lent` (`driver`), a one-thread C echo straight on `libratio_driver` with lent buffers (`push_buf` / `take_buf`, no copy), `-O2`, so 1 worker only. main at 2c8bf2d has cap-4 run-again scheduling (`FRONT_RUNS`), the `poll_io` zeroing fix and leases since the table below it.
+
+**How it was run.** `bench/compare.py`, one session on 2026-12-19. Each point is a block: 40 s of every CPU spinning (the package drops to its sustained power after about 28 s), then 5 rounds, the servers in an order rotated by one each round. 1 worker: server pinned to CPU 2 (a P-core), `echo_load` with 8 threads on the E-cores 16–27; 28 workers: nobody pinned. Windows 0.5 s warm-up + 2 s measured. Cells are median [min–max] of 5, every run in `results-compare.csv` (the previous session's in `results-compare-3f694ba.csv`). **The machine had other load** (load average 10–20 during the session), so absolute numbers sit below a quiet machine's; the interleaving spreads it over all servers alike.
+
+Throughput, MB/s:
+
+| workers | point | ratio | lease | epoll | tokio | monoio | driver |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 64 × 16 KB | 3486 [3452–3526] | 3635 [3600–3676] | 5068 [5052–5133] | **5222** [5156–5280] | 3639 [3518–3709] | 3609 [3558–3697] |
+| 1 | 512 × 200 KB | 2328 [2313–2344] | 2448 [2425–2463] | **4842** [4820–4862] | 4266 [4212–4325] | 2238 [2210–2248] | 2128 [2094–2160] |
+| 28 | 64 × 16 KB | 8950 [8889–9081] | 9013 [8761–9226] | 10552 [10364–10588] | **10563** [10307–10648] | 9955 [9885–9986] | — |
+| 28 | 512 × 200 KB | 10176 [9991–10735] | 10674 [10164–10851] | **12473** [12269–12652] | 12101 [11624–12521] | 11548 [11083–11649] | — |
+
+Latency, 64 × 16 KB ping-pong with `TCP_QUICKACK`, p50 / p99 µs (ranges in the CSV):
+
+| workers | ratio | lease | epoll | tokio | monoio | driver |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 371 / 429 | 349 / 404 | 297 / 614 | 320 / 371 | **272 / 314** | 276 / 319 |
+| 28 | 179 / 428 | 179 / 668 | 166 / 404 | **138 / 369** | 170 / 417 | — |
+
+Server CPU per MB echoed, from `perf stat -p` on the server over each run: task-clock ms / MB, then user cycles (thousands) / MB, medians:
+
+| workers | point | ratio | lease | epoll | tokio | monoio | driver |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 64 × 16 KB | 0.287 / 330 | 0.275 / 241 | 0.198 / 20 | **0.192** / 28 | 0.275 / 49 | 0.277 / **20** |
+| 1 | 512 × 200 KB | 0.431 / 449 | 0.409 / 267 | **0.207 / 20** | 0.235 / 31 | 0.449 / 62 | 0.471 / 25 |
+| 1 | latency | 0.359 / 391 | 0.339 / 241 | 0.299 / 33 | 0.304 / 64 | **0.263** / 47 | 0.267 / **21** |
+| 28 | 64 × 16 KB | 1.053 / 1706 | 1.001 / 1366 | 0.737 / **72** | **0.734** / 214 | 0.844 / 308 | — |
+| 28 | 512 × 200 KB | 0.985 / 1342 | 0.899 / 1062 | **0.609 / 55** | 0.720 / 141 | 0.719 / 293 | — |
+| 28 | latency | 1.889 / 4614 | 2.166 / 5560 | 1.221 / **155** | **0.958** / 809 | 1.306 / 420 | — |
+
+At 1 worker every server keeps its pinned CPU busy the whole run (task-clock is 2.5 s of 2.5 s; `/proc` shows only 0.76 of it, the rest is the loopback's softirq work charged to the task), so there task-clock per MB is just the inverse of throughput and the user-cycles column is the one that tells the servers apart.
+
+**Noise.** Two medians are called different below only when their [min–max] ranges don't overlap. Within noise: lease and monoio and driver at 1 w × 64 × 16 KB (3609–3639 against 3635); monoio and driver latency at 1 w; epoll and tokio at 28 w × 64 × 16 KB, and at 28 w × 512 × 200 KB (ranges overlap); ratio and lease at both 28 w throughput points; ratio and lease p50 at 28 w.
+
+**Who wins.**
+
+- **1 worker, throughput: tokio at 64 × 16 KB (5222, epoll 3% behind), epoll at 512 × 200 KB (4842, tokio 12% behind).** ratio moves 67% of tokio's bytes at 64 × 16 KB and 48% of epoll's at 512 × 200 KB; lease moves 70% and 51%. Among the io_uring servers ratio is now level: lease ties monoio and the bare driver at 64 × 16 KB, and beats them at 512 × 200 KB by 9% and 15% (ratio copying by 4% and 9%), since cap-4 run-again keeps a socket hot where monoio and the driver echo serve each in turn.
+- **Leases pay at 1 worker:** +4–6% MB/s over copying at every point and −27% (64 × 16 KB) and −41% (512 × 200 KB) user cycles per MB, outside noise.
+- **1 worker, latency: monoio and the driver echo** (272–276 / 314–319 µs). lease is 6% under ratio on both p50 and p99 but still 28% above monoio's p50; epoll has the second-best p50 (297) and the worst p99 (614).
+- **28 workers, throughput: epoll and tokio, tied**, then monoio 6–7% behind. ratio is at 82–85% of epoll, lease 85–86%, using 36–62% more CPU per MB than epoll; lease's CPU per MB is 5–9% below ratio's, its MB/s within noise.
+- **28 workers, latency: tokio** (138 / 369). ratio's p99 (428) is within 6% of epoll and monoio; **lease's p99 is worse: 668 [589–777] against ratio's 428 [421–448]**, at 15% more CPU per MB, probably because a task that was stolen sends a copy of its lease and frees it back home, and in ping-pong tasks move often.
+
+**Since 3f694ba.** ratio: 1 w +14% (64 × 16 KB, 3050 → 3486) and +23% (512 × 200 KB, 1888 → 2328), from cap-4; 28 w +5–6%; 1 w latency 354 / 424 → 371 / 429, the cap's cost in ping-pong. epoll and tokio came out 12–15% lower at 1 w × 64 × 16 KB than in that quieter session (about the same at 512 × 200 KB), so part of the move from 51% to 67% of tokio there is the machine; 39% → 48% of epoll at 512 × 200 KB is ratio's own.
+
+**What is left.** At 1 worker ratio and lease are where a bare io_uring echo is (driver, monoio), so the gap to epoll and tokio is mostly on the kernel side: io_uring's per-op path and serving ~60 sockets per batch instead of one socket until it would block; the cap of 4 (#23) is about 11% of ratio's CPU, and `uring_proto e` (depth-first, no cap) reaches epoll. On the user side lease still spends 241k cycles per MB to the driver echo's 20: the locks per op (#2, #24), wakers (#25), parking (#4) and the op cells (#5). At 28 workers, stealing a busy worker's last task (#1, −16–18%) and the lock per op under contention add to that. Each is accounted, with its cost, in `docs/THROUGHPUT_NERFS.md` ("The account").
+
+## Superseded: comparison at 3f694ba
+
+Superseded by the table above (before cap-4 run-again, the `poll_io` fix and leases); data in `results-compare-3f694ba.csv`.
 
 Four echo servers, all reading **16 KB** at a time and writing it all back: ratio's `examples/echo`; `epoll_echo.c` (one `SO_REUSEPORT` listener and level-triggered epoll loop per thread); `tokio_echo/` (tokio 1.54, multi-thread runtime, a task per connection, work stealing); `monoio_echo/` (monoio 0.2, io_uring, one runtime and `SO_REUSEPORT` listener per thread, no stealing). Builds: `bazel build -c opt //examples/echo` (bazel-bin is `k8-opt`, rustc `opt-level=3`), `cc -O2` for `epoll_echo` and `echo_load`, `cargo build --release` (LTO) for the Rust servers.
 
-**How it was run.** `bench/compare.py`, one session on 2026-12-19, nothing else heavy running. Every point runs 5 rounds; each round runs all four servers back to back, in an order rotated by one each round, so drift in the machine's clock state hits all four equally. Client, windows (0.5 s warm-up, 2 s measured) and CPU placement as in Method below: 1 worker = server on CPU 2 (P-core), `echo_load` with 8 threads on the E-cores 16–27; 28 workers = nobody pinned. Every run is in `results-compare.csv`. Cells are median [min–max] of 5; throughput in MB/s, latency is the ping-pong workload with `TCP_QUICKACK`, p50 / p99 in µs (ranges in the CSV).
+**How it was run.** `bench/compare.py`, one session on 2026-12-19, nothing else heavy running. Every point runs 5 rounds; each round runs all four servers back to back, in an order rotated by one each round, so drift in the machine's clock state hits all four equally. Client, windows (0.5 s warm-up, 2 s measured) and CPU placement as in Method below: 1 worker = server on CPU 2 (P-core), `echo_load` with 8 threads on the E-cores 16–27; 28 workers = nobody pinned. Every run is in `results-compare-3f694ba.csv`. Cells are median [min–max] of 5; throughput in MB/s, latency is the ping-pong workload with `TCP_QUICKACK`, p50 / p99 in µs (ranges in the CSV).
 
 | workers | point | ratio | epoll | tokio | monoio |
 |---:|---|---:|---:|---:|---:|
@@ -258,7 +309,7 @@ Fairness (per-connection bytes, max/min, single runs, 64 / 512 connections): mai
 
 **Merged at `FRONT_RUNS` 4.** Measured against its base on the server with `perf stat`: CPU per MB −21–23%, and 1-worker throughput +26–30%. 4 is a fairness bound, not a cache size: 16 spread per-connection bytes 1.47× at 512 connections, and the two unbounded versions (always first; first as many times in a row as tasks are queued) 70× and 31×. A deficit round-robin variant, paying runs out of turn back in bytes, was also tried; none of these were kept (branches `pol-cap16`, `pol-wait`, `pol-queue`, `pol-drr`, deleted).
 
-The base of these numbers (main, 88ef96f) is the four-server table above within noise: its one change, worker 0 no longer locking the root's output on every turn, took the lock pairs per op from 11 to 9 at one connection and measured 3005 → 3055 and 1877 → 1891 MB/s.
+The base of these numbers (main, 88ef96f) is the 3f694ba table above within noise: its one change, worker 0 no longer locking the root's output on every turn, took the lock pairs per op from 11 to 9 at one connection and measured 3005 → 3055 and 1877 → 1891 MB/s.
 
 ## Notes
 
@@ -278,7 +329,7 @@ cc -O2 -pthread -o /tmp/echo_load bench/echo_load.c
 python3 bench/run.py /tmp/ratio_echo /tmp/epoll_echo /tmp/echo_load 5 > results.md
 ```
 
-For the current four-server table, put `ratio_echo`, `epoll_echo`, `echo_load` and the two Rust binaries (from `target/release/`) in one folder and run `python3 bench/compare.py DIR 5 > bench/results-compare.csv` (about 7 minutes).
+For the current comparison, put `ratio_echo`, `epoll_echo`, `echo_load`, the two Rust binaries (from `target/release/`) and `driver_echo` (`make -C sys && cc -O2 -Isys -o DIR/driver_echo bench/driver_echo.c sys/build/libratio_driver.a`) in one folder and run `python3 bench/compare.py DIR 5 > bench/results-compare.csv` (about 15 minutes; medians go to stderr).
 
 `run.py` starts both servers (ports 7150–7153), runs the sweep (about 25 minutes), kills the servers by PID, and prints every run as CSV followed by the tables above. Its CPU placement assumes CPUs 16–27 exist; edit `PLACEMENT` for another machine. One point by hand:
 
