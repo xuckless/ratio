@@ -85,10 +85,12 @@ impl Shared {
         self.wake_one();
     }
 
-    fn wake_one(&self) {
+    fn wake_one(&self)
+        panics_only_if { ⊥ }
+    {
         let mut parked = self.parked.lock();
         // Only `park` pushes here, with its own index, after its driver opened.
-        if let Some(notifier) = parked.pop().and_then(|index| self.workers.get(index)).and_then(|worker| worker.notifier.get()) {
+        if let Some(notifier) = parked.pop().and_then(|index| panics_only_if { ⊥ } { self.workers.get(index) }).and_then(|worker| panics_only_if { ⊥ } { worker.notifier.get() }) {
             notifier.notify();
         }
     }
