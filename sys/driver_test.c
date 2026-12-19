@@ -33,11 +33,11 @@ struct call {
     size_t out_len;
 };
 
-// Pushes the calls (users 0 .. n-1), waits until each has completed, takes each one's
-// data, and stores results and take's results by user.
+// Pushes the calls (users 1 .. n; 0 takes no data), waits until each has completed, takes
+// each one's data, and stores results and take's results by call.
 static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t *taken) {
     for (int i = 0; i < n; i++) {
-        calls[i].op.user = (uint64_t)i;
+        calls[i].op.user = (uint64_t)i + 1;
         CHECK("push", ratio_driver_push(d, &calls[i].op, calls[i].in, calls[i].in_len), 0);
     }
     for (int left = n; left > 0;) {
@@ -45,9 +45,9 @@ static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t 
         struct ratio_done done[16];
         int got = ratio_driver_reap(d, done, 16);
         for (int i = 0; i < got; i++) {
-            uint64_t user = done[i].user;
-            results[user] = done[i].result;
-            taken[user] = ratio_driver_take(d, user, calls[user].out, calls[user].out_len);
+            uint64_t k = done[i].user - 1;
+            results[k] = done[i].result;
+            taken[k] = ratio_driver_take(d, done[i].user, calls[k].out, calls[k].out_len);
         }
         left -= got;
     }
@@ -102,14 +102,17 @@ static void rejects(int64_t d) {
         int want;
     } rows[] = {
         {"unknown opcode", {.opcode = RATIO_OPCODES}, NULL, 0, -EINVAL},
-        {"timeout needs 16 bytes", {.opcode = RATIO_TIMEOUT}, sixteen, 8, -EINVAL},
-        {"data too large", {.opcode = RATIO_RECV, .len = RATIO_MAX_DATA + 1}, NULL, 0, -EINVAL},
+        {"timeout needs 16 bytes", {.user = 1, .opcode = RATIO_TIMEOUT}, sixteen, 8, -EINVAL},
+        {"data too large", {.user = 1, .opcode = RATIO_RECV, .len = RATIO_MAX_DATA + 1}, NULL, 0, -EINVAL},
         {"user out of range", {.opcode = RATIO_RECV, .len = 1, .user = RATIO_MAX_HELD}, NULL, 0, -EINVAL},
-        {"input without bytes", {.opcode = RATIO_SEND}, NULL, 4, -EINVAL},
+        {"input without bytes", {.user = 1, .opcode = RATIO_SEND}, NULL, 4, -EINVAL},
         // reap would swallow its completion as the driver's own notify read.
         {"notify's user", {.opcode = RATIO_NOP, .user = UINT64_MAX}, NULL, 0, -EINVAL},
         // The user the kernel sees for an op with data in slot 3.
         {"tagged user", {.opcode = RATIO_NOP, .user = (1ull << 31) | 3}, NULL, 0, -EINVAL},
+        // User 0 is the runtime's UNWATCHED: its data would hold slot 0 against the op keyed there.
+        {"input on user 0", {.opcode = RATIO_TIMEOUT}, sixteen, 16, -EINVAL},
+        {"output on user 0", {.opcode = RATIO_RECV, .len = 1}, NULL, 0, -EINVAL},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         CHECK(rows[i].name, ratio_driver_push(d, &rows[i].op, rows[i].in, rows[i].in_len), rows[i].want);
@@ -147,7 +150,7 @@ static void owns_data(int64_t d) {
     // An empty pipe's read stays in flight; cancel it, then the slot frees on take.
     struct call calls[2] = {
         {.op = {.opcode = RATIO_READ, .fd = pipe_fds[0], .len = 1, .offset = -1}},
-        {.op = {.opcode = RATIO_CANCEL, .addr = 0}},
+        {.op = {.opcode = RATIO_CANCEL, .addr = 1}},
     };
     int32_t results[2], taken[2];
     run(d, calls, 2, results, taken);
@@ -180,6 +183,53 @@ static void owns_data(int64_t d) {
         }
         CHECK("take after the read", ratio_driver_take(d, 5, NULL, 0), 0);
     }
+}
+
+// Ops in flight together, pushed in order: UNWATCHED ones (user 0) beside a keyed op in
+// slot 0 (generation 1, index 0). A READ reads the pipe. Each completion and each take must
+// be its own row's: the UNWATCHED timeout, pushed first, must not hold the read's slot.
+static void unwatched_beside_slot_zero(int64_t d) {
+    static const struct {
+        const char *name;
+        struct ratio_op op;
+        const void *in;
+        size_t in_len;
+        int32_t push, result, taken;
+    } rows[] = {
+        {"unwatched timeout", {.opcode = RATIO_TIMEOUT}, ONE_MS, sizeof ONE_MS, -EINVAL, 0, 0},
+        {"keyed read in slot 0", {.user = 1ull << 32, .opcode = RATIO_READ, .len = 8, .offset = -1}, NULL, 0, 0, 3, 8},
+        {"unwatched nop", {.opcode = RATIO_NOP}, NULL, 0, 0, 0, -ENOENT},
+        {"keyed timeout in slot 1", {.user = 1ull << 32 | 1, .opcode = RATIO_TIMEOUT}, ONE_MS, sizeof ONE_MS, 0, -ETIME, 0},
+    };
+    enum { N = sizeof rows / sizeof *rows };
+    int left = 0;
+    for (size_t i = 0; i < N; i++) {
+        struct ratio_op op = rows[i].op;
+        if (op.opcode == RATIO_READ) op.fd = pipe_fds[0];
+        int r = ratio_driver_push(d, &op, rows[i].in, rows[i].in_len);
+        CHECK(rows[i].name, r, rows[i].push);
+        left += r == 0;
+    }
+    CHECK("feed the read", write(pipe_fds[1], "abc", 3), 3);
+    int completed[N] = {0};
+    char got[8] = {0};
+    while (left > 0) {
+        ratio_driver_wait(d, 1);
+        struct ratio_done done[8];
+        int n = ratio_driver_reap(d, done, 8);
+        for (int k = 0; k < n; k++) {
+            size_t i = 0;
+            while (i < N && (rows[i].push != 0 || rows[i].op.user != done[k].user)) i++;
+            CHECK("completion names a pushed row", i < N, 1);
+            if (i == N) continue;
+            completed[i]++;
+            CHECK(rows[i].name, done[k].result, rows[i].result);
+            CHECK(rows[i].name, ratio_driver_take(d, done[k].user, (uint8_t *)got, sizeof got), rows[i].taken);
+        }
+        left -= n;
+    }
+    for (size_t i = 0; i < N; i++) CHECK(rows[i].name, completed[i], rows[i].push == 0);
+    CHECK("read gives its own bytes", memcmp(got, "abc", 3), 0);
 }
 
 static void tcp_round_trip(int64_t d) {
@@ -452,6 +502,7 @@ int main(void) {
     single_ops(d);
     rejects(d);
     owns_data(d);
+    unwatched_beside_slot_zero(d);
     tcp_round_trip(d);
     notify_wakes_wait(d);
     handles(d);

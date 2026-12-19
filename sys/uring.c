@@ -26,6 +26,8 @@
 // An op with data goes to the kernel with this bit set in its user value, so its own
 // completion is told apart from another op's that has the same user: only that one
 // lets take free the bytes. Users whose low 32 bits are a tagged slot are refused.
+// Nor may an op with data have user 0, which callers give ops whose completion nobody
+// waits for (ratio's UNWATCHED): it would hold slot 0, and refuse every keyed op there.
 #define DATA_TAG (UINT64_C(1) << 31)
 #define TAGGED(user) (((user) & DATA_TAG) && ((uint32_t)(user) & ~(uint32_t)DATA_TAG) < RATIO_MAX_HELD)
 
@@ -359,6 +361,7 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
 
     struct held *held = NULL;
     if (input || kind == OUT_LEN) {
+        if (op->user == 0) return -EINVAL;
         held = held_slot(d, op->user);
         if (!held) return (uint32_t)op->user >= RATIO_MAX_HELD ? -EINVAL : -ENOMEM;
         if (held->bytes) return -EEXIST;

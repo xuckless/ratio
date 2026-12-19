@@ -38,14 +38,15 @@
         }                                                                                         \
     } while (0)
 
-// Users the fuzzer picks from, and which ops push takes with each: small slots, the same
-// slots in another generation, users out of the slots' range, and the driver's own.
+// Users the fuzzer picks from, and which ops push takes with each: UNWATCHED (0), which takes
+// no data, small slots, the same slots in another generation (slot 0's beside UNWATCHED),
+// users out of the slots' range, and the driver's own.
 enum takes { ANY, NO_DATA, NOTHING };
 static const struct {
     uint64_t user;
     enum takes takes;
 } USERS[] = {
-    {0, ANY}, {1, ANY}, {2, ANY}, {3, ANY}, {(1ull << 32) | 1, ANY}, {(1ull << 32) | 2, ANY},
+    {0, NO_DATA}, {1ull << 32, ANY}, {1, ANY}, {2, ANY}, {3, ANY}, {(1ull << 32) | 1, ANY}, {(1ull << 32) | 2, ANY},
     {RATIO_MAX_HELD - 1, ANY}, {0x7fffffffull << 32, ANY}, {RATIO_MAX_HELD, NO_DATA},
     {(1ull << 31) | RATIO_MAX_HELD, NO_DATA}, {UINT64_MAX, NOTHING}, {(1ull << 31) | 1, NOTHING},
 };

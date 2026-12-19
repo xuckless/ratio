@@ -46,7 +46,9 @@ enum ratio_opcode {
 #define RATIO_MAX_DATA (64u << 20)
 // Ops with data are keyed by `user`: its low 32 bits are below this. The driver
 // keeps two kinds of user for itself, and push refuses them for any op: UINT64_MAX,
-// and those whose low 32 bits are 2^31 plus a number below RATIO_MAX_HELD.
+// and those whose low 32 bits are 2^31 plus a number below RATIO_MAX_HELD. Ops with
+// data may not have user 0 either: that is the user of ops nobody waits for, and
+// such an op's data would hold slot 0 against the op keyed there.
 #define RATIO_MAX_HELD (1u << 20)
 
 // One request. `user` comes back unchanged in its completion. `addr` is read
@@ -78,7 +80,7 @@ int ratio_driver_close(int64_t driver);
 // Queues one op, copying `data` (input ops) or allocating `op->len` bytes
 // (output ops). Returns 0, -EBUSY when the queue is full (call wait, then
 // retry), -EEXIST if an op with data already holds this user's slot, or
-// -EINVAL for an unknown opcode, bad sizes or a user the driver keeps. -EBADF if
+// -EINVAL for an unknown opcode, bad sizes, a user the driver keeps, or data on user 0. -EBADF if
 // op->fd is one of the driver's own (its ring or its notify eventfd), for any opcode,
 // or for CLOSE, one of any live driver's.
 int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *data, size_t data_len);
