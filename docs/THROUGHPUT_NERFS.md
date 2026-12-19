@@ -14,6 +14,7 @@ Groups:
 - **M, memory safety.** Never reverse lightly: undoing one hands the invariant to the caller, and getting it wrong is use-after-free, a kernel write into freed memory, or a write into someone else's fd.
 - **C, correctness or liveness.** Undoing one is memory safe, but can hang a task, lose a wakeup, or lose a connection.
 - **P, provability only.** Exists because Rattle can prove this shape and not the faster one. Safe to reverse in a language without proofs, if the stated invariant is kept by hand.
+- **L, latency for CPU.** Gives up timing precision to save CPU. Safe to reverse; costs CPU.
 - **N, not used.** An io_uring feature ratio doesn't use. Measured on the bare ring (`bench/uring_proto.c`), since ratio has no switch for it.
 
 ## Summary, by cost
@@ -46,6 +47,7 @@ Groups:
 | 24 | P | Each worker's run queue is a `Mutex<VecDeque>`, not a lock-free deque | 2 of the 9 lock pairs per op, about 5% user plus 2% queue work (measured share) | `src/runtime.rt` `Queue` |
 | 25 | P | A new `Waker` (an `Arc` clone and drop) per task run, and one kept per pending op | 2% user, plus part of the 4% `Arc` drops (measured) | `src/task.rt` `Queued::run`, `src/op.rt` `Inner::poll` |
 | 26 | N | No zero-copy send (`SEND_ZC`) | server CPU per MB −35% to −53% with 64 KB sends on the bare ring, but MB/s −13% at 64 connections; unusable at 16 KB (measured). **Reversible (driver 2.1, `RATIO_SEND_ZC`)**, but through the driver on loopback it cost +2–11% CPU per MB (measured) | `ratio_driver_push`, SEND row of `OPS` |
+| 27 | L | Timers have 1 ms resolution (the wheel's tick and the wait's `max_ms`) | `sleep` wakes 1.1–1.3 ms past its deadline (p50), against 4–7 µs with a TIMEOUT op per timer; CPU per timer op 4–9× less (measured) | `src/wheel.rt` `TICK`, `Wheel::bound` |
 
 Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); multishot receive over a provided-buffer ring, 15–27% slower. Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
 
@@ -338,6 +340,17 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
   So on loopback it did not pay through the driver: +11% CPU per MB with lent buffers, +2% with copies, and fewer MB/s. With 16 KB reads it stalls as on the bare ring (69–504 MB/s against 4000–4500, three runs each). Two things differ from the bare-ring rows above: 32 connections, not 64 or 512, since io_uring charges the pages a zero-copy send pins to `RLIMIT_MEMLOCK` (8 MB here, hard), and past it SEND_ZC failed with -ENOMEM (512 connections did, and the echo reset them; since then the driver sends such a SEND_ZC again as a plain SEND from the same buffer, flagged `RATIO_MSG_COPIED`, so it costs a copy, not the connection); and the bare ring was measured in a quieter block. The kernel's 6.10 notes put the win above about 3 KB on real NICs, where the receiver isn't this machine copying the pages out again: measure there before turning it on.
 - **In other languages:** the same in every language; tokio-uring and monoio expose it as a separate call.
+
+## Latency for CPU
+
+### 27. Timers have 1 ms resolution
+
+- **What:** `sleep` and `timeout` sit in their worker's timing wheel (`src/wheel.rt`), whose slots are 1 ms ticks, and a worker with timers sleeps in its ring for whole milliseconds (`ratio_driver_wait_min`'s `max_ms`). A timer is due at its deadline rounded up to a tick, and the worker wakes up to 1 ms after that: about 1 ms late on average, under 2.1 ms at p99. Before (to 303db43) each timer was a TIMEOUT op in the ring, exact to the kernel's hrtimer.
+- **Protects against:** nothing; it buys CPU. A TIMEOUT op per timer costs an SQE, a completion, an op cell and slab slot, and a CANCEL op when it is dropped first, which is the usual end of a `timeout`. Measured with `examples/timers` (`bench/README.md`, "Timers"): CPU per timer op 1.02 → 0.26 µs (sleep, 1 worker) and 1.51 → 0.17 µs (timeout), 2.47 → 0.70 and 2.50 → 0.43 µs at 16 workers. A sleep never ends early either way (`lifecycle::expiry`, `timer_next`).
+- **Where:** `src/wheel.rt` `TICK` and `Wheel::bound`; `ratio_driver_wait_min`'s `max_ms`.
+- **To reverse:** a finer wait bound (a `max_usec`, or one TIMEOUT op for the earliest deadline, re-armed when it changes) and a finer tick; IOCP's wait is in milliseconds anyway. Must hold: a timer fires only at or after its deadline, by the clock (`expiry`), whatever the wheel's layout.
+- **In other languages:** tokio has the same 1 ms wheel; libuv and libxev keep heaps with millisecond poll timeouts.
+
 
 ## The account
 

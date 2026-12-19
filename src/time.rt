@@ -1,40 +1,122 @@
-//! Timers on the driver's TIMEOUT op.
+//! Timers on each worker's timing wheel (`wheel`): a sleep or a timeout costs no op in the ring.
 
 use core::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::op::Op;
+use crate::lifecycle::{self, TimerEvent, TimerPhase};
+use crate::runtime;
 use crate::sys;
+use crate::wheel::{self, Timer};
 
-/// An op that completes after `duration`. The kernel reports it with -ETIME, and that is
-/// its only outcome, so callers ignore the result. Its bytes are a kernel timespec:
-/// seconds then nanoseconds, each an i64 in native (little-endian) order.
-fn timer(duration: Duration) -> Op {
-    let mut time = Vec::new();
-    time.extend_from_slice(&duration.as_secs().to_le_bytes());
-    time.extend_from_slice(&(duration.subsec_nanos() as u64).to_le_bytes());
-    Op::new(sys::Op::of(sys::TIMEOUT, -1, 0, 0), time)
+/// `now` plus `duration`, in nanoseconds, or the clock's end if that is past it. So a timer
+/// due then lasts at least `duration` from `now`.
+#[total]
+pub fn deadline(now: u64, duration: Duration) -> u64
+    ensures {
+        (result ≡ now + specs.nanos duration)
+        ⊎ ((result ≡ 18446744073709551615) × (18446744073709551615 < now + specs.nanos duration))
+    }
+{
+    let total = duration.as_nanos().saturating_add(now as u128);
+    if total <= u64::MAX as u128 { total as u64 } else { u64::MAX }
+}
+
+/// Where a `Sleep` is.
+#[derive(Drop)]
+enum Stage {
+    /// Not polled yet: it lasts `duration` from its first poll.
+    Unstarted(Duration),
+    /// Due at this deadline, in no wheel: polled off a worker, or due at its first poll.
+    Unplaced(u64),
+    /// In worker `.2`'s wheel under key `.3`, due at `.0`, its timer `.1`.
+    Placed(u64, wheel::Cell, usize, u64),
+}
+
+/// Completes once `duration` has passed since its first poll, never before. Dropping it takes
+/// its timer out of the wheel, or, on another worker than the wheel's, leaves it there
+/// cancelled until it comes up.
+pub struct Sleep {
+    stage: Stage,
 }
 
 /// Completes after `duration`.
-pub async fn sleep(duration: Duration) {
-    let _ = timer(duration).await;
+pub fn sleep(duration: Duration) -> Sleep {
+    Sleep { stage: Stage::Unstarted(duration) }
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    /// Ready once its timer fired, or, in no wheel, once the clock passed its deadline.
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        let at = match &self.stage {
+            Stage::Placed(_, cell, _, _) => {
+                let mut timer = cell.lock();
+                if let TimerPhase::Fired = timer.phase {
+                    return Poll::Ready(());
+                }
+                // The same task's waker, as on every poll but a moved task's, is kept.
+                match &timer.waker {
+                    Some(kept) if kept.will_wake(context.waker()) => {}
+                    _ => timer.waker = Some(context.waker().clone()),
+                }
+                return Poll::Pending;
+            }
+            Stage::Unstarted(duration) => deadline(sys::clock_ns(), *duration),
+            Stage::Unplaced(at) => *at,
+        };
+        if let TimerEvent::Due = lifecycle::expiry(at, sys::clock_ns()) {
+            self.stage = Stage::Unplaced(at);
+            return Poll::Ready(());
+        }
+        let cell = Arc::new(Mutex::new(Timer { phase: TimerPhase::Armed, waker: Some(context.waker().clone()) }));
+        self.stage = match runtime::arm(at, cell.clone()) {
+            Ok((worker, key)) => Stage::Placed(at, cell, worker, key),
+            // No wheel took it: polled again at once, to try again or see the clock pass.
+            Err(_) => {
+                context.waker().wake_by_ref();
+                Stage::Unplaced(at)
+            }
+        };
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        let Stage::Placed(_, cell, worker, key) = &self.stage else { return };
+        let armed = {
+            let mut timer = cell.lock();
+            let from = timer.phase;
+            if let Some(to) = lifecycle::timer_next(from, TimerEvent::Disarm) {
+                timer.phase = to;
+            }
+            drop(timer.waker.take());
+            matches!(from, TimerPhase::Armed)
+        };
+        if armed {
+            runtime::disarm(*worker, *key, cell);
+        }
+    }
 }
 
 /// `future`'s output, or None if `duration` passes first. Dropping a `Timeout` drops both,
-/// which cancels whichever op is still in flight.
+/// which cancels the future's ops still in flight and takes the timer out.
 #[derive(Drop)]
 pub struct Timeout<F: Drop> {
     future: Pin<Box<F>>,
-    timer: Pin<Box<Op>>,
+    timer: Pin<Box<Sleep>>,
 }
 
 pub fn timeout<F: Future + Drop>(duration: Duration, future: F) -> Timeout<F>
     ensures { result.future ≡ future }
 {
-    Timeout { future: Box::pin(future), timer: Box::pin(timer(duration)) }
+    Timeout { future: Box::pin(future), timer: Box::pin(sleep(duration)) }
 }
 
 impl<F: Future + Drop> Future for Timeout<F> {

@@ -62,6 +62,7 @@ use crate::slab::Slab;
 use crate::steal;
 use crate::sys::{self, Driver, Notifier};
 use crate::task::{self, JoinHandle, Queued};
+use crate::wheel::{self, Wheel};
 
 const RING_ENTRIES: u32 = 256;
 const REAP_BATCH: usize = 64;
@@ -227,6 +228,8 @@ struct Local {
     woken: RefCell<VecDeque<Queued>>,
     /// Where `poll_io` reaps completions: kept, so a reap doesn't zero 1 KB first.
     done: RefCell<[sys::Done; REAP_BATCH]>,
+    /// The timers of sleeps first polled here (`time::Sleep`), which `poll_io` fires.
+    wheel: RefCell<Wheel>,
     /// Whether ops were pushed since the ring last took them.
     pushed: Cell<bool>,
 }
@@ -335,6 +338,7 @@ impl Local {
         let Ok(mut ops) = self.ops.try_borrow_mut() else { return };
         let Ok(mut driver) = self.driver.try_borrow_mut() else { return };
         let Ok(mut done) = self.done.try_borrow_mut() else { return };
+        let Ok(mut wheel) = self.wheel.try_borrow_mut() else { return };
         for errand in self.own.submissions.drain() {
             match errand {
                 Errand::Push(op) => {
@@ -343,7 +347,10 @@ impl Local {
                 Errand::Free(id) => driver.free(id),
             }
         }
-        driver.wait(min_complete);
+        // The wheel's next slot bounds the wait, so its timers fire on time. The clock is read
+        // only while there are timers.
+        let bound = if wheel.len() > 0 { wheel.bound(sys::clock_ns()) } else { -1 };
+        driver.wait_min(min_complete, 0, bound);
         self.pushed.set(false);
         let reaped = driver.reap(&mut *done);
         self.reaping.set(true);
@@ -353,6 +360,9 @@ impl Local {
                 // A key that finds nothing (UNWATCHED, or stale) has no op waiting; free its data.
                 None => driver.take(completion.user, &mut [], &mut []),
             }
+        }
+        if wheel.len() > 0 {
+            wheel.expire(sys::clock_ns());
         }
         self.reaping.set(false);
         let Ok(mut woken) = self.woken.try_borrow_mut() else { return };
@@ -485,6 +495,7 @@ where
         reaping: Cell::new(false),
         woken: RefCell::new(VecDeque::new()),
         done: RefCell::new([sys::Done { user: 0, result: 0, flags: 0 }; REAP_BATCH]),
+        wheel: RefCell::new(Wheel::new()),
         pushed: Cell::new(false),
     });
     set_current(Rc::downgrade(&local));
@@ -659,6 +670,28 @@ pub fn submit(mut op: sys::Op, data: &[u8], lease: Option<sys::Lease>, entry: op
     }
     local.pushed.set(true);
     Ok((local.index, key))
+}
+
+/// Puts timer `cell`, due at `deadline` (nanoseconds on `sys::clock_ns`), in this worker's
+/// wheel: the worker and its key there. Off a worker, or with the wheel in use, `cell` back.
+pub fn arm(deadline: u64, cell: wheel::Cell) -> Result<(usize, u64), wheel::Cell> {
+    let Some(local) = try_current() else { return Err(cell) };
+    let Ok(mut wheel) = local.wheel.try_borrow_mut() else { return Err(cell) };
+    let key = wheel.insert(deadline, cell)?;
+    Ok((local.index, key))
+}
+
+/// Takes timer `cell`, under `key`, out of the wheel of `worker`, if this is that worker and its
+/// wheel is free. Elsewhere the wheel keeps it until it comes up, and drops it then: its phase
+/// says Cancelled.
+pub fn disarm(worker: usize, key: u64, cell: &wheel::Cell) {
+    let Some(local) = try_current() else { return };
+    if local.index != worker {
+        return;
+    }
+    if let Ok(mut wheel) = local.wheel.try_borrow_mut() {
+        wheel.remove(key, cell);
+    }
 }
 
 /// Gives lent buffer `id` back to the driver of `worker`, which lent it: at once on that

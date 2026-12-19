@@ -13,6 +13,7 @@ mod slab;
 mod steal;
 mod sys;
 mod task;
+mod wheel;
 
 pub mod net;
 pub mod time;

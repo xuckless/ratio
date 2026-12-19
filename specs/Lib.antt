@@ -2,8 +2,11 @@ from RattleGenerated.Prelude use Bool, false, None, Option, Some, true, ℕ
 from Rattle.ratio.types use lifecycle-State, Idle, Scheduled, Running, Notified, Done
 from Rattle.ratio.types use lifecycle-Event, Wake, Start, Pending, Ready
 pub from Rattle.core.specs.Threads.Algebra.Halves use count
+pub from Rattle.core.specs.Numbers.Int.Duration use nanos
 from Rattle.ratio.types use lifecycle-OpPhase, Unsubmitted, InFlight, Completed, Abandoned, Finished
 from Rattle.ratio.types use lifecycle-OpEvent, Poll, Reap, Discard, Refuse
+from Rattle.ratio.types use lifecycle-TimerPhase, Armed, Fired, Cancelled
+from Rattle.ratio.types use lifecycle-TimerEvent, Due, Early, Disarm
 from Prim.Native.Nat use suc, zero
 -- A task's transitions, as `lifecycle::next` makes them.
 abbrev pub task_next : lifecycle-State → lifecycle-Event → Option lifecycle-State
@@ -62,3 +65,13 @@ awaited InFlight = true
 awaited Completed = true
 awaited Abandoned = false
 awaited Finished = false
+
+-- A timer's transitions, as `lifecycle::timer_next` makes them.
+abbrev pub timer_table : lifecycle-TimerPhase → lifecycle-TimerEvent → Option lifecycle-TimerPhase
+timer_table Armed Due = Some Fired
+timer_table Armed Early = Some Armed
+timer_table Armed Disarm = Some Cancelled
+timer_table Fired Disarm = Some Fired
+timer_table Cancelled Due = Some Cancelled
+timer_table Cancelled Early = Some Cancelled
+timer_table _ _ = None

@@ -1,6 +1,7 @@
-//! Task and op lifecycles as pure functions, proved. `task` keeps a task's state under a
-//! lock and moves it only through `next`; `op` moves an op's state only through
-//! `op_next`. So these contracts hold for every task and every op.
+//! Task, op and timer lifecycles as pure functions, proved. `task` keeps a task's state under
+//! a lock and moves it only through `next`; `op` moves an op's state only through `op_next`;
+//! `time` and `wheel` move a timer's only through `timer_next`. So these contracts hold for
+//! every task, op and timer.
 
 /// Where a task is.
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
@@ -152,6 +153,64 @@ pub fn op_next(phase: OpPhase, event: OpEvent) -> Option<OpPhase>
         (OpPhase::Completed, OpEvent::Discard) => Some(OpPhase::Finished),
         (OpPhase::Finished, OpEvent::Discard) => Some(OpPhase::Finished),
         (OpPhase::Unsubmitted, OpEvent::Refuse) => Some(OpPhase::Finished),
+        _ => None,
+    }
+}
+
+/// Where a timer is: its `time::Sleep` and its worker's `wheel::Wheel` share it.
+#[derive(Clone, Copy, Drop)]
+pub enum TimerPhase {
+    /// In a wheel, before its deadline.
+    Armed,
+    /// Its deadline passed: its `Sleep` is ready.
+    Fired,
+    /// Its `Sleep` was dropped first. A wheel that still holds it drops it when it comes up.
+    Cancelled,
+}
+
+/// What happens to a timer.
+#[derive(Clone, Copy, Drop)]
+pub enum TimerEvent {
+    /// Its wheel came to it, and the clock is at or past its deadline (`expiry`).
+    Due,
+    /// Its wheel came to it before its deadline: it goes back in.
+    Early,
+    /// Its `Sleep` was dropped.
+    Disarm,
+}
+
+/// Whether a timer with `deadline` is due at `now`, both in nanoseconds on `sys::clock_ns`.
+#[total]
+pub fn expiry(deadline: u64, now: u64) -> TimerEvent
+    ensures due { result ≡ types.Due → deadline ≤ now }
+    ensures early { result ≡ types.Early → now < deadline }
+    ensures never_disarms { result ≢ types.Disarm }
+{
+    if deadline <= now { TimerEvent::Due } else { TimerEvent::Early }
+}
+
+/// phase × event → next phase, or None where the event can't happen (a runtime bug).
+/// Every timer change is an arm here: add a phase or an arm, never a branch in `time` or `wheel`.
+#[total]
+pub fn timer_next(phase: TimerPhase, event: TimerEvent) -> Option<TimerPhase>
+    ensures table { result ≡ specs.timer_table phase event }
+    // A timer fires only from Armed, and only when `expiry` says it is due: never early.
+    ensures fires_only_when_due { result ≡ Some types.Fired → phase ≢ types.Fired → (phase ≡ types.Armed × event ≡ types.Due) }
+    // Fired and Cancelled are final: a timer fires at most once, and a dropped one never.
+    ensures fired_is_final { phase ≡ types.Fired → result ≡ Some types.Fired ⊎ result ≡ None }
+    ensures cancelled_is_final { phase ≡ types.Cancelled → result ≡ Some types.Cancelled ⊎ result ≡ None }
+    // A dropped `Sleep` leaves no timer armed.
+    ensures disarm_ends { event ≡ types.Disarm → result ≢ Some types.Armed }
+{
+    match (phase, event) {
+        (TimerPhase::Armed, TimerEvent::Due) => Some(TimerPhase::Fired),
+        (TimerPhase::Armed, TimerEvent::Early) => Some(TimerPhase::Armed),
+        (TimerPhase::Armed, TimerEvent::Disarm) => Some(TimerPhase::Cancelled),
+        // Dropped after it fired: nothing is left to take out.
+        (TimerPhase::Fired, TimerEvent::Disarm) => Some(TimerPhase::Fired),
+        // A wheel that holds a dropped timer (its `Sleep` was dropped on another worker) drops it.
+        (TimerPhase::Cancelled, TimerEvent::Due) => Some(TimerPhase::Cancelled),
+        (TimerPhase::Cancelled, TimerEvent::Early) => Some(TimerPhase::Cancelled),
         _ => None,
     }
 }

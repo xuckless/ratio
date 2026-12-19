@@ -1,4 +1,4 @@
-//! Slots for what the kernel holds, keyed for `user_data`. A key names a slot and the slot's
+//! Slots for what the kernel holds, keyed for `user_data`, and for a worker's timers. A key names a slot and the slot's
 //! generation, so a key from before the slot was reused finds nothing, not another op.
 
 /// Generations run 1 ..= LAST_GENERATION, then wrap to 1. So a key is never 0 (the driver's
@@ -87,6 +87,20 @@ impl<T: Drop> Slab<T> {
                 Ok(key)
             }
             _ => Err(value),
+        }
+    }
+
+    /// The value stored under `key`, or None if the key is stale or never was.
+    pub fn get_mut(&mut self, key: u64) -> Option<&mut T>
+        panics_only_if { ⊥ }
+    {
+        let index = key % SLOTS_PER_GENERATION;
+        let generation = key / SLOTS_PER_GENERATION;
+        match self.slots.get_mut(index as usize)? {
+            Slot::Occupied(current, value) => {
+                if *current as u64 == generation { Some(value) } else { None }
+            }
+            Slot::Vacant(_) => None,
         }
     }
 

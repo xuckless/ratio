@@ -3,15 +3,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod Time ⦃this_target : ThisTarget⦄ where
 
 from Rattle.ratio.crate.needs use time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal
-from Rattle.std.contracts use sync-keyed_mutex-KeyedMutex-read-Hidden
 from RattleGenerated.Prelude use Poll
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
 -- The future was ready, so the `Timeout` gives `Some` of its output. The start that the
 -- future's own poll names, with this timer, is a start the `Timeout` reached it from.
 pub time-impl-Future-for-Timeout-F-poll-returns-in-Ready {𝓁}
-    : ⦃the-sync-keyed_mutex-KeyedMutex-read : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄
-    → time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal {𝓁}
+    : time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal {𝓁}
 time-impl-Future-for-Timeout-F-poll-returns-in-Ready generics known =
     let reaches = generics.F-Future.reaches in
     let inner = known.poll.ensures in

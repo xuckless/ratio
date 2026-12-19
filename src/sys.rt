@@ -5,10 +5,10 @@
 //! the call. driver.h promises exactly that and driver_test.c checks it. The imports
 //! claim nothing about their results, so callers clamp every count they get back.
 //!
-//! `ratio_driver_push`, `wait`, `reap`, `take` and `notify` are also axioms that they
-//! never panic: C code can't raise a Rattle panic. They are the imports that `Driver`'s
-//! methods and `Notifier::notify` call for the worker loop; `open` and `close` get the
-//! same clause once something proved panic-free calls them.
+//! `ratio_driver_push`, `wait`, `wait_min`, `reap`, `take`, `notify` and `ratio_clock_ns` are
+//! also axioms that they never panic: C code can't raise a Rattle panic. They are the imports
+//! that `Driver`'s methods, `Notifier::notify` and `clock_ns` call for the worker loop; `open`
+//! and `close` get the same clause once something proved panic-free calls them.
 //!
 //! Lent buffers (driver 2.1, CONTRACT.md §6) add the only imports whose results reach memory
 //! the driver owns after the call: `lent_bytes` and `lent_bytes_mut` give a `Lease`'s bytes as
@@ -162,6 +162,11 @@ unsafe extern "C" {
         panics_only_if { ⊥ };
     safe fn ratio_driver_wait(driver: i64, min_complete: u32) -> i32
         panics_only_if { ⊥ };
+    safe fn ratio_driver_wait_min(driver: i64, min_complete: u32, min_usec: u32, max_ms: i32) -> i32
+        panics_only_if { ⊥ };
+    // Claims nothing of its result: the wheel keeps its own time from going back.
+    safe fn ratio_clock_ns() -> u64
+        panics_only_if { ⊥ };
     safe fn ratio_driver_reap(driver: i64, out: &mut [Done]) -> i32
         panics_only_if { ⊥ };
     safe fn ratio_driver_take_msg(driver: i64, user: u64, out: &mut [u8], msg: &mut [u8]) -> i32
@@ -197,6 +202,13 @@ pub fn count(got: i32, limit: usize) -> usize
     }
     let got = got as usize;
     if got < limit { got } else { limit }
+}
+
+/// The monotonic clock, in nanoseconds from some fixed point (driver 2.2).
+pub fn clock_ns() -> u64
+    panics_only_if { ⊥ }
+{
+    ratio_clock_ns()
 }
 
 /// One worker's ring. Only the thread that opened it can use or close it; the driver
@@ -237,6 +249,14 @@ impl Driver {
         panics_only_if { ⊥ }
     {
         ratio_driver_wait(self.handle, min_complete);
+    }
+
+    /// `wait`, gathering: blocks until `min_complete` completions, or until one is ready and
+    /// `min_usec` passed since the start, or until `max_ms` passed (< 0: no bound), or a notify.
+    pub fn wait_min(&mut self, min_complete: u32, min_usec: u32, max_ms: i32)
+        panics_only_if { ⊥ }
+    {
+        ratio_driver_wait_min(self.handle, min_complete, min_usec, max_ms);
     }
 
     /// Fills the front of `out` with completions and says how many.

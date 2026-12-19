@@ -357,6 +357,23 @@ Driver 2.2 adds `ratio_driver_wait_min(d, min_complete, min_usec, max_ms)` (`sys
 
 All within noise, spread within earlier levels. A worker with I/O in flight rarely parks: at 1 worker the throughput runs make 0.00–0.02 context switches per MB, so there is little for gathering to save, and at 28 workers a parked worker is usually one with nothing to do. So ratio's park still wakes at the first completion. Its loop uses the call's time bound only, to sleep until the next timer (`src/wheel.rt`).
 
+## Timers: a timing wheel per worker instead of a TIMEOUT op per timer
+
+`sleep` and `timeout` used to push a TIMEOUT op each, and a dropped `timeout` a CANCEL. Now each worker has a hierarchical timing wheel (`src/wheel.rt`, tokio's layout: 6 levels × 64 slots of 1 ms ticks), and a worker with timers sleeps in its ring no longer than to the wheel's next slot (`ratio_driver_wait_min`'s `max_ms`). Measured with `examples/timers` (`timers sleep|timeout TASKS ROUNDS`: each task sleeps 1–5 ms per round, or awaits that sleep under a 1 s timeout that never fires), 5 interleaved rounds after 40 s of load on every CPU, `perf stat` task-clock of the whole process over timer ops, medians [min–max]; lateness is how long past its duration each sleep took, measured by the task:
+
+| point | | CPU µs per timer op | lateness p50 µs | p99 µs | seconds |
+|---|---|---|---|---|---|
+| 1 worker, sleep, 2000 × 100 | TIMEOUT op | 1.02 [1.02–1.03] | 4 [3–4] | 212 [191–220] | 0.305 |
+| | wheel | 0.26 [0.25–0.26] | 1305 [1290–1306] | 1833 [1722–1875] | 0.414 |
+| 1 worker, timeout, 2000 × 100 | TIMEOUT op | 1.51 [1.51–1.51] | 2925 [2907–2944] | 3745 [3726–4011] | 0.601 |
+| | wheel | 0.17 [0.17–0.18] | 1079 [990–1228] | 1976 [1928–1999] | 0.419 |
+| 16 workers, sleep, 20000 × 50 | TIMEOUT op | 2.47 [2.45–2.50] | 7 [6–7] | 130 [65–140] | 0.168 |
+| | wheel | 0.70 [0.70–0.72] | 1120 [1071–1144] | 2048 [2020–2091] | 0.226 |
+| 16 workers, timeout, 20000 × 50 | TIMEOUT op | 2.50 [2.37–2.53] | 678 [556–1420] | 19030 [7054–25830] | 0.358 |
+| | wheel | 0.43 [0.41–0.51] | 1161 [1125–1194] | 2116 [2050–2216] | 0.230 |
+
+(A timer op is a sleep, or a timeout and its sleep: two per round in `timeout`.) The wheel takes 4–9× less CPU per timer, and where timers are dropped, as most timeouts are, it is also more punctual: the TIMEOUT ops and their CANCELs queued in the ring behind each other, up to 26 ms late at p99. The cost is resolution: a lone `sleep` wakes about 1 ms late instead of a few µs (`docs/THROUGHPUT_NERFS.md` #27), as tokio's does.
+
 ## Notes
 
 - **Nagle and delayed ACK.** Without `TCP_QUICKACK` on the client, the latency workload at 16 KB takes about 41 ms per round trip on *both* servers (p50 41.0 ms on each, 64 connections, 1 worker): the server writes back in 4096-byte pieces without `TCP_NODELAY`, Nagle holds the second piece until the first is ACKed, and the client delays that ACK by 40 ms. That measures the timer, not the servers, so the latency runs set `ECHO_QUICKACK=1`. The throughput runs don't (more ACKs cost CPU on both sides). A quick check with quick ACKs in the throughput workload too dropped ratio from 1967 to 867 MB/s and epoll only from 3596 to 3560 MB/s (64 connections, 16 KB, 1 worker), so ratio is far more sensitive to extra packets, which fits a per-wake-up cost; that was one run each, not part of the tables.

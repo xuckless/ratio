@@ -1,0 +1,46 @@
+//! A timer benchmark: `timers sleep|timeout TASKS ROUNDS`. Each task sleeps ROUNDS times for
+//! 1 to 5 ms (`sleep`), or awaits a 1 to 5 ms sleep under a 1 s timeout, which never fires
+//! and is dropped (`timeout`: two timers per round). Prints the mode, tasks, rounds, timer ops,
+//! the lateness of each wake past its duration (p50, p99 and max, µs) and the seconds taken.
+
+use std::time::{Duration, Instant};
+
+use ratio::time::{sleep, timeout};
+
+async fn timed(task: usize, rounds: usize, guarded: bool) -> Vec<u64> {
+    let mut late = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let duration = Duration::from_millis(1 + ((task * 7 + round) % 5) as u64);
+        let start = Instant::now();
+        if guarded {
+            let _ = timeout(Duration::from_secs(1), sleep(duration)).await;
+        } else {
+            sleep(duration).await;
+        }
+        late.push(start.elapsed().saturating_sub(duration).as_micros() as u64);
+    }
+    late
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let guarded = args.get(1).map(|mode| mode.as_str()) == Some("timeout");
+    let tasks: usize = args.get(2).and_then(|arg| arg.parse().ok()).unwrap_or(10000);
+    let rounds: usize = args.get(3).and_then(|arg| arg.parse().ok()).unwrap_or(20);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let start = Instant::now();
+    let mut late = ratio::run(workers, async move {
+        let handles: Vec<_> = (0..tasks).map(|task| ratio::spawn(timed(task, rounds, guarded))).collect();
+        let mut late = Vec::with_capacity(tasks * rounds);
+        for handle in handles {
+            late.extend(handle.await);
+        }
+        late
+    });
+    let seconds = start.elapsed().as_secs_f64();
+    late.sort();
+    let at = |q: usize| late.get(late.len() * q / 100).copied().unwrap_or(0);
+    let ops = tasks * rounds * if guarded { 2 } else { 1 };
+    println!("{} {} {} {} {} {} {} {:.3}", if guarded { "timeout" } else { "sleep" }, tasks, rounds, ops, at(50), at(99), late.last().copied().unwrap_or(0), seconds);
+}
