@@ -14,7 +14,9 @@
 //      while the other waits for its send's notification
 //   e  depth-first, as uring_proto's e: a wait(0) after each completion handled, and what
 //      that completes is handled first. Otherwise one wait per batch submits everything
-//      pushed and blocks for one completion, and the batch is handled oldest first
+//      pushed and blocks for one completion, and the batch is handled oldest first.
+//      Unbounded: a connection whose ops complete inline keeps the top, and the rest starve
+//      (bench/PROFILE.md, "At 4e71b99")
 // Each wait's completions go on a stack, oldest on top.
 #include "driver.h"
 

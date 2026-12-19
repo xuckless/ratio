@@ -12,7 +12,8 @@ from /proc/PID/stat, `run` from /proc/PID/schedstat, `clock` perf's task-clock, 
 `irq = clock - run`: the softirq and irq time spent on the server's core while it ran, which
 /proc and schedstat leave out (loopback TCP runs the receiver's side in the sender's softirq).
 Also user cycles and instructions (k), context switches, io_uring_enter calls and SQEs
-(syscount), read+write calls, and the server's iou-wrk threads. Medians [min-max] at the end.
+(syscount), read+write calls, the server's iou-wrk threads, and echo_load's spread: the
+most bytes one connection got echoed over the fewest (inf: one got none). Medians [min-max] at the end.
 """
 import os, signal, socket, statistics, struct, subprocess, sys, time
 D = sys.argv[1]; reps = int(sys.argv[2]); conns, size = map(int, sys.argv[3].split("x"))
@@ -76,7 +77,7 @@ try:
             d = [b - a for a, b in zip(c0, c1)]
             row = dict(MBps=mbps, user=(u1-u0)*1000/mb, sys=(s1-s0)*1000/mb, clock=ev.get("task-clock",0)/mb, run=(e1-e0)/mb, irq=ev.get("task-clock",0)/mb-(e1-e0)/mb,
                        ucyc=ev.get("cycles",0)/mb/1e3, uins=ev.get("instructions",0)/mb/1e3, cs=(x1-x0)/mb,
-                       enter=d[0]/mb, sqe=d[3]/mb, rw=(d[4]+d[5])/mb, wrk=wrk)
+                       enter=d[0]/mb, sqe=d[3]/mb, rw=(d[4]+d[5])/mb, wrk=wrk, spread=float(v[8]))
             rows[n].append(row)
             print(n, r, " ".join(f"{k}={v:.4g}" for k, v in row.items()), flush=True)
             time.sleep(0.3)
@@ -84,7 +85,7 @@ finally:
     for proc, _ in servers.values(): proc.kill(); proc.wait()
     if os.path.exists(pf): os.remove(pf)
 print(f"\n{conns}x{size}  median [min-max] per MB")
-keys = ["MBps", "user", "sys", "run", "irq", "clock", "ucyc", "uins", "cs", "enter", "sqe", "rw", "wrk"]
+keys = ["MBps", "user", "sys", "run", "irq", "clock", "ucyc", "uins", "cs", "enter", "sqe", "rw", "wrk", "spread"]
 for n, _ in variants:
     g = rows[n]
     print(f"{n:10} " + "  ".join(f"{k} {statistics.median([x[k] for x in g]):.4g} [{min(x[k] for x in g):.3g}-{max(x[k] for x in g):.3g}]" for k in keys))

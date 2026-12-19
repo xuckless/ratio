@@ -9,7 +9,9 @@
 //
 // Every echoed byte is checked against what was sent. After 0.5 s of warm-up,
 // SECONDS of steady state are measured. Prints one line:
-//   mode conns size MB/s msgs/s p50_us p99_us client_cpu_s
+//   mode conns size MB/s msgs/s p50_us p99_us client_cpu_s spread
+// spread is the fairness: the most bytes one connection got echoed in the window over the
+// fewest (inf if one got none).
 // client_cpu_s is this process's user+system time over the whole run, so a
 // reader can check the client isn't the bottleneck.
 #define _GNU_SOURCE
@@ -41,6 +43,7 @@ typedef struct {
     int fd;
     unsigned want;
     uint64_t sent, received; // stream offsets
+    uint64_t echoed;         // bytes echoed inside the measured window
     uint64_t msg_end;        // offset where the message being written ends
     double msg_start;        // when that message began (latency mode)
 } Conn;
@@ -108,6 +111,7 @@ static void drain(Conn *c, Thread *th, unsigned char *buf, double t) {
         c->received += n;
         if (!in_window(t)) continue;
         th->bytes += n;
+        c->echoed += n;
         // Every SIZE-byte boundary crossed is one message echoed.
         th->msgs += c->received / size - before / size;
         if (mode == LATENCY && c->received == c->msg_end) {
@@ -218,7 +222,13 @@ int main(int argc, char **argv) {
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
     double cpu = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec * 1e-6 + ru.ru_stime.tv_sec + ru.ru_stime.tv_usec * 1e-6;
-    printf("%s %d %d %.1f %.0f %.1f %.1f %.2f\n", argv[1], nconns, size, bytes / seconds / 1e6,
-           msgs / seconds, nrtt ? rtt[nrtt / 2] : 0, nrtt ? rtt[nrtt * 99 / 100] : 0, cpu);
+    uint64_t most = 0, fewest = UINT64_MAX;
+    for (int i = 0; i < nconns; i++) {
+        most = conns[i].echoed > most ? conns[i].echoed : most;
+        fewest = conns[i].echoed < fewest ? conns[i].echoed : fewest;
+    }
+    printf("%s %d %d %.1f %.0f %.1f %.1f %.2f %.2f\n", argv[1], nconns, size, bytes / seconds / 1e6,
+           msgs / seconds, nrtt ? rtt[nrtt / 2] : 0, nrtt ? rtt[nrtt * 99 / 100] : 0, cpu,
+           fewest ? (double)most / fewest : 1.0 / 0.0);
     return 0;
 }
