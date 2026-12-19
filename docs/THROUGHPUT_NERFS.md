@@ -45,7 +45,7 @@ Groups:
 | 23 | C | A woken task runs again at most 4 times in a row (`FRONT_RUNS`); FIFO before 5fe50a0 | **reversed in ratio (cap 4, 5fe50a0)**: FIFO cost 21–23% CPU per MB. The cap still costs 14% CPU per MB at 64 × 16 KB against a cap of 16, 33% at 512 × 200 KB against no cap (measured) | `src/runtime.rt` `FRONT_RUNS` |
 | 24 | P | Each worker's run queue is a `Mutex<VecDeque>`, not a lock-free deque | 2 of the 9 lock pairs per op, about 5% user plus 2% queue work (measured share) | `src/runtime.rt` `Queue` |
 | 25 | P | A new `Waker` (an `Arc` clone and drop) per task run, and one kept per pending op | 2% user, plus part of the 4% `Arc` drops (measured) | `src/task.rt` `Queued::run`, `src/op.rt` `Inner::poll` |
-| 26 | N | No zero-copy send (`SEND_ZC`) | server CPU per MB −35% to −53% with 64 KB sends on the bare ring, but MB/s −13% at 64 connections; unusable at 16 KB (measured) | `ratio_driver_push`, SEND row of `OPS` |
+| 26 | N | No zero-copy send (`SEND_ZC`) | server CPU per MB −35% to −53% with 64 KB sends on the bare ring, but MB/s −13% at 64 connections; unusable at 16 KB (measured). **Reversible (driver 2.1, `RATIO_SEND_ZC`)**, but through the driver on loopback it cost +2–11% CPU per MB (measured) | `ratio_driver_push`, SEND row of `OPS` |
 
 Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); multishot receive over a provided-buffer ring, 15–27% slower. Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
 
@@ -302,6 +302,18 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Cost:** on the bare ring (`bench/uring_proto.c`, flag `z`, two buffers per connection so a read never waits for a notification it needn't), 1 worker, interleaved, 5 rounds: with 64 KB reads, server CPU per MB 0.182 → 0.119 ms (−35%) at 64 × 16 KB and 0.310 → 0.146 (−53%) at 512 × 200 KB, but MB/s 3640 → 3160 (−13%) and 2310 → 2790 (+21%). With 16 KB reads it is unusable: 155 MB/s, because a send under one loopback MSS (64 KB) is ACKed late (delayed ACK), and its notification with it; with `TCP_QUICKACK` at the client the same run gives 2400 MB/s. On loopback the copy it saves is the server's; the client still copies out. Registered buffers on top changed nothing measurable.
 - **Where:** `ratio_driver_push` and the SEND row of `OPS` in `sys/uring.c`.
 - **To reverse:** in the driver, send from the pooled buffer with SEND_ZC and free that buffer only on the notification, so the contract (`sys/CONTRACT.md`) doesn't change. Must hold: the buffer outlives the notification, and a completion with `IORING_CQE_F_MORE` isn't the end of the op. Worth it only for large sends (64 KB and up) to a peer that ACKs promptly; kqueue and IOCP have no equivalent, so it would be io_uring only.
+- **Reversible since driver 2.1:** `RATIO_SEND_ZC`, an opt-in opcode (`sys/CONTRACT.md` §8). io_uring's first CQE completes the op; take, and a lent buffer's free or reuse, give -EBUSY until the notification CQE, so the buffer outlives the kernel's use as above. kqueue and IOCP send it as SEND. It combines with lent buffers (#3), which removes the driver's copy too. Measured on `bench/driver_echo.c` with 64 KB reads (`-DSZ=65536`), 32 connections, same method as #3 (5 interleaved rounds, medians [min–max]):
+
+  | | MB/s | server CPU ms per MB |
+  |---|---|---|
+  | lent, 32 × 200 KB | 3059 [2800–3380] | 0.327 [0.296–0.357] |
+  | lent + SEND_ZC, 32 × 200 KB | 2757 [2498–2867] | 0.363 [0.349–0.400] |
+  | copy, 32 × 200 KB | 2449 [2097–2815] | 0.408 [0.355–0.476] |
+  | copy + SEND_ZC, 32 × 200 KB | 2405 [1896–2636] | 0.416 [0.380–0.528] |
+  | lent, 32 × 16 KB | 3950 [3115–4208] | 0.253 [0.238–0.321] |
+  | lent + SEND_ZC, 32 × 16 KB | 3515 [1149–3925] | 0.285 [0.255–0.870] |
+
+  So on loopback it did not pay through the driver: +11% CPU per MB with lent buffers, +2% with copies, and fewer MB/s. With 16 KB reads it stalls as on the bare ring (69–504 MB/s against 4000–4500, three runs each). Two things differ from the bare-ring rows above: 32 connections, not 64 or 512, since io_uring charges the pages a zero-copy send pins to `RLIMIT_MEMLOCK` (8 MB here, hard), and past it SEND_ZC fails with -ENOMEM (512 connections did); and the bare ring was measured in a quieter block. The kernel's 6.10 notes put the win above about 3 KB on real NICs, where the receiver isn't this machine copying the pages out again: measure there before turning it on.
 - **In other languages:** the same in every language; tokio-uring and monoio expose it as a separate call.
 
 ## The account

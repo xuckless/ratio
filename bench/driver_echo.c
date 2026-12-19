@@ -64,20 +64,20 @@ static uint32_t slot(int c, int k) {
     return (uint32_t)(2 * c + k + 1);
 }
 
-static void recv_into(int c) {
+// Receives into buffer k of connection c, its `cur`.
+static void recv_into(int c, int k) {
     struct conn *n = &conns[c];
-    int k = n->cur;
     n->buf[k].phase = RECEIVING;
     struct ratio_op op = {.user = USER(RECV_OP, slot(c, k)), .fd = n->fd, .len = SZ, .opcode = RATIO_RECV};
     if (lent) push_lent(&op, n->buf[k].id, SZ);
     else push_op(&op, NULL, 0);
 }
 
-static void send_from(int c) {
+// Sends what buffer k of connection c holds and hasn't sent.
+static void send_from(int c, int k) {
     struct conn *n = &conns[c];
-    int k = n->cur;
     n->buf[k].phase = SENDING;
-    struct ratio_op op = {.user = USER(SEND_OP, slot(c, k)), .fd = n->fd, .opcode = RATIO_SEND};
+    struct ratio_op op = {.user = USER(SEND_OP, slot(c, k)), .fd = n->fd, .opcode = zc ? RATIO_SEND_ZC : RATIO_SEND};
     size_t left = n->buf[k].len - n->buf[k].off;
     // A lent buffer sends from its start: a short send's rest moves down (rare).
     if (lent && n->buf[k].off) memmove(n->buf[k].ptr, n->buf[k].ptr + n->buf[k].off, left), n->buf[k].len = left, n->buf[k].off = 0;
@@ -140,7 +140,7 @@ int main(int argc, char **argv) {
                     if (lent && ratio_buf_alloc(d, SZ, &conns[f].buf[b].id, &conns[f].buf[b].ptr)) return 1;
                     if (!lent) conns[f].buf[b].ptr = copies[f][b];
                 }
-                recv_into(f);
+                recv_into(f, 0);
                 break;
             }
             case RECV_OP:
@@ -151,7 +151,7 @@ int main(int argc, char **argv) {
                 }
                 conns[c].buf[k].len = (size_t)r;
                 conns[c].buf[k].off = 0;
-                send_from(c);
+                send_from(c, k);
                 break;
             case SEND_OP: {
                 struct conn *m = &conns[c];
@@ -167,12 +167,12 @@ int main(int argc, char **argv) {
                 if (busy) notifying[nnotifying++] = s;
                 // A short send sends the rest from the same buffer, after its notification.
                 if (m->buf[k].off < m->buf[k].len) {
-                    if (!busy) send_from(c);
+                    if (!busy) send_from(c, k);
                     break;
                 }
                 m->cur ^= 1;
                 // The other buffer may still wait for its notification: then receive after it.
-                if (m->buf[m->cur].phase == IDLE) recv_into(c);
+                if (m->buf[m->cur].phase == IDLE) recv_into(c, m->cur);
                 break;
             }
             case CLOSE_OP:
@@ -198,8 +198,9 @@ int main(int argc, char **argv) {
                 if (lent) ratio_buf_free(d, conns[c].buf[k].id);
                 continue;
             }
-            if (conns[c].buf[k].off < conns[c].buf[k].len) send_from(c);
-            else if (conns[c].cur == k && conns[c].buf[k ^ 1].phase == IDLE) recv_into(c);
+            // The rest of a short send; or the receive that waited for this buffer (`cur`).
+            if (conns[c].buf[k].off < conns[c].buf[k].len) send_from(c, k);
+            else if (conns[c].cur == k) recv_into(c, k);
         }
     }
 }

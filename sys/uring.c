@@ -41,6 +41,9 @@ static const struct {
     [RATIO_READABLE] = {IORING_OP_POLL_ADD, POLLIN, 0, 0},
     [RATIO_SENDTO] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
     [RATIO_RECVFROM] = {IORING_OP_RECVMSG, 0, 0, 0},
+    // Two CQEs: the result (IORING_CQE_F_MORE if a notification follows), then the
+    // notification (IORING_CQE_F_NOTIF) once the kernel is done with the buffer.
+    [RATIO_SEND_ZC] = {IORING_OP_SEND_ZC, MSG_NOSIGNAL, 0, 0},
 };
 
 // A datagram op's msghdr and iovec, in its head's `os`, where they stay while the kernel
@@ -278,7 +281,15 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
         }
         if (cqe->user_data == CUT_USER) continue;
         uint64_t user = TAGGED(cqe->user_data) ? cqe->user_data & ~DATA_TAG : cqe->user_data;
+        // A SEND_ZC's notification: the kernel let go of its buffer. No completion of its own;
+        // the held slot is still the op's, since take refused it until now.
+        if (TAGGED(cqe->user_data) && (cqe->flags & IORING_CQE_F_NOTIF)) {
+            struct held *zc = held_of(&d->shared, user);
+            if (zc) zc->phase = FREED;
+            continue;
+        }
         struct held *held = TAGGED(cqe->user_data) ? reaped(&d->shared, user, cqe->res) : NULL;
+        if (held && (cqe->flags & IORING_CQE_F_MORE)) held->phase = NOTIFYING;
         // A RECVFROM's sender and truncation, from the msghdr the kernel wrote back.
         if (held && held->msg && held->output) {
             struct head *head = (struct head *)held->bytes;

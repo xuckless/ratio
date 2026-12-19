@@ -108,7 +108,10 @@ enum ratio_opcode {
     RATIO_READABLE = 10, // fd; completes when the fd has data or a connection waiting
     RATIO_SENDTO = 11,   // fd, data (the datagram's bytes, then an address: the destination)
     RATIO_RECVFROM = 12, // fd, len (bytes to receive); output, and the sender, for take_msg
-    RATIO_OPCODES = 13,
+    RATIO_SEND_ZC = 13,  // fd, data: SEND, from the driver's buffer without the OS's copy where it can
+                         // (io_uring); take frees the data only after the OS's notification. Pays
+                         // off for sends of 64 KB and up (CONTRACT.md §8)
+    RATIO_OPCODES = 14,
 };
 
 // The most bytes one op may carry in or out. SENDTO and RECVFROM carry 256 fewer: the

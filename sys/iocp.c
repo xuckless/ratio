@@ -142,6 +142,7 @@ static const int32_t AT_END[RATIO_OPCODES] = {
     [RATIO_READABLE] = 1,
     [RATIO_SENDTO] = END_FAILS,
     [RATIO_RECVFROM] = 0,
+    [RATIO_SEND_ZC] = END_FAILS,
 };
 
 // The most queued ops a driver takes, as io_uring's limit.
@@ -641,8 +642,10 @@ static int32_t overlap(struct io *io, int32_t fd, uint64_t offset) {
                                        ? NtWriteFile(h, NULL, NULL, &io->ov, iosb, bytes, (ULONG)io->len, &at, NULL)
                                        : NtReadFile(h, NULL, NULL, &io->ov, iosb, bytes, (ULONG)io->len, &at, NULL));
     }
+    // SEND_ZC is SEND: Winsock has no zero-copy send with a notification of its own.
     case RATIO_RECV:
     case RATIO_SEND:
+    case RATIO_SEND_ZC:
         if ((r = bind_port(h))) return r;
         io->buf = (WSABUF){(ULONG)io->len, (char *)io->bytes};
         return wsa_started(io->opcode, (io->opcode == RATIO_RECV ? WSARecv(s, &io->buf, 1, NULL, &io->flags, &io->ov, NULL)

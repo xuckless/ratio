@@ -30,6 +30,7 @@ const struct opcode OPCODES[RATIO_OPCODES] = {
     [RATIO_READABLE] = {NO_DATA, 0},
     [RATIO_SENDTO] = {IN_MSG, 0},
     [RATIO_RECVFROM] = {OUT_MSG, 0},
+    [RATIO_SEND_ZC] = {IN_LEN, 0},
 };
 
 _Static_assert((size_t)1 << (MIN_SHIFT + CLASSES - 1) == RATIO_MAX_DATA, "the last class fits the largest op");
@@ -234,8 +235,7 @@ static void unpool(struct shared *d, uint8_t *bytes, unsigned k) {
     d->spare_bytes += size;
 }
 
-// The held slot of the op with data under exactly `user`, or NULL.
-static struct held *held_of(struct shared *d, uint64_t user) {
+struct held *held_of(struct shared *d, uint64_t user) {
     uint32_t index = (uint32_t)user;
     return index < d->held_cap && d->held[index].bytes && d->held[index].user == user ? &d->held[index] : NULL;
 }
@@ -374,7 +374,7 @@ int ratio_driver_push_buf(int64_t handle, const struct ratio_op *op, uint64_t id
 struct held *reaped(struct shared *d, uint64_t user, int32_t result) {
     struct held *held = held_of(d, user);
     if (!held) return NULL;
-    held->reaped = 1;
+    held->phase = FREED;
     held->result = result;
     return held;
 }
@@ -388,7 +388,7 @@ int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t ou
     if (!d) return -RATIO_EBADF;
     struct held *held = held_of(d, user);
     if (!held) return -RATIO_ENOENT;
-    if (!held->reaped) return -RATIO_EBUSY;
+    if (held->phase != FREED) return -RATIO_EBUSY;
     size_t n = out_len < arrived(held) ? out_len : arrived(held);
     struct head *head = held->msg ? (struct head *)held->bytes : NULL;
     if (n && out) memcpy(out, held->bytes + (head ? sizeof *head : 0), n);
@@ -411,7 +411,7 @@ int ratio_driver_take_buf(int64_t handle, uint64_t user, uint64_t *id, uint8_t *
     if (!id || !ptr || !size) return -RATIO_EINVAL;
     struct held *held = held_of(d, user);
     if (!held) return -RATIO_ENOENT;
-    if (!held->reaped) return -RATIO_EBUSY;
+    if (held->phase != FREED) return -RATIO_EBUSY;
     // Only plain bytes become a lent buffer: no head, no sockaddr, no time.
     enum data kind = OPCODES[held->opcode].data;
     if (kind != IN_LEN && kind != OUT_LEN) return -RATIO_EINVAL;
@@ -446,12 +446,13 @@ int ratio_buf_free(int64_t handle, uint64_t id) {
     if (!d) return -RATIO_EBADF;
     struct lent *lent = lent_of(d, id);
     if (!lent) return -RATIO_ENOENT;
-    // A HELD buffer is free to go only once its op is reaped: its held slot goes with it.
+    // A HELD buffer is free to go only once the OS let go of it: its held slot goes with it.
     struct held *held = lent->phase == HELD ? held_of(d, lent->user) : NULL;
-    if (held && !held->reaped) return -RATIO_EBUSY;
+    if (held && held->phase != FREED) return -RATIO_EBUSY;
     if (held) release(d, held);
     unpool(d, lent->bytes, class_of(lent->size));
     *lent = (struct lent){.next = d->lent_free, .phase = UNLENT};
     d->lent_free = (uint32_t)(lent - d->lent);
     return 0;
 }
+

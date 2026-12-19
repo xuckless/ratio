@@ -68,6 +68,11 @@ void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio);
 #define CLASSES 21
 #define SPARE_BYTES (4u << 20)
 
+// An op with data's held bytes: the OS has them (IN_OS); its completion was reaped but the OS
+// still reads them (NOTIFYING: a SEND_ZC until its notification); or the OS let go (FREED),
+// so take may free them.
+enum hold { IN_OS, NOTIFYING, FREED };
+
 // The bytes of one op with data, until take frees them. Indexed by the low 32 bits of
 // the op's user value.
 struct held {
@@ -76,7 +81,7 @@ struct held {
     size_t len;
     int output;     // take copies bytes out
     int msg;        // the bytes begin with a struct head (SENDTO, RECVFROM)
-    int reaped;     // axiom: take frees only after the OS is done
+    enum hold phase; // axiom: take frees only once the OS is done (FREED)
     int32_t result; // the op's result, once reaped: an output op's count of arrived bytes
     uint32_t op;    // the backend's own name for the op holding the bytes, if it needs one
     uint32_t lent;  // the bytes are lent buffer `lent - 1` (push_buf), or 0: the driver's own
@@ -134,6 +139,9 @@ void keep_driver_fd(int fd);
 
 // axiom: a driver for this handle owned by the calling thread, or NULL.
 struct shared *owned(int64_t handle);
+
+// The held slot of the op with data under exactly `user`, or NULL.
+struct held *held_of(struct shared *d, uint64_t user);
 
 // Records that the completion of the op with data under `user` was reaped with `result`,
 // so take may free its bytes. Backends call it only for that op's own completion. Gives

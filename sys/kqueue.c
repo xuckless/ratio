@@ -35,6 +35,7 @@ static const short FILTER[RATIO_OPCODES] = {
     [RATIO_READABLE] = EVFILT_READ,
     [RATIO_SENDTO] = EVFILT_WRITE,
     [RATIO_RECVFROM] = EVFILT_READ,
+    [RATIO_SEND_ZC] = EVFILT_WRITE,
 };
 
 // SEND never raises SIGPIPE: FreeBSD has MSG_NOSIGNAL; macOS sets SO_NOSIGPIPE first.
@@ -269,13 +270,15 @@ static int32_t attempt(struct ratio_driver *d, uint32_t i, const struct kevent *
     }
     case RATIO_RECV:
         return result(recv(o->fd, o->bytes, o->len, MSG_DONTWAIT), EAGAIN);
+    // SEND_ZC is SEND: a readiness API has no zero-copy send to wait on.
     case RATIO_SEND:
+    case RATIO_SEND_ZC:
     case RATIO_SENDTO: {
 #ifdef SO_NOSIGPIPE
         int on = 1;
         if (!ev) setsockopt(o->fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
 #endif
-        if (o->opcode == RATIO_SEND) return result(send(o->fd, o->bytes, o->len, SEND_FLAGS), EAGAIN);
+        if (o->opcode != RATIO_SENDTO) return result(send(o->fd, o->bytes, o->len, SEND_FLAGS), EAGAIN);
         struct head *h = (struct head *)o->bytes;
         struct iovec iov = {o->bytes + sizeof *h, o->len};
         struct msghdr m = {.msg_name = h->addr, .msg_namelen = (socklen_t)h->addr_len, .msg_iov = &iov, .msg_iovlen = 1};

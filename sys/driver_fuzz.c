@@ -111,6 +111,8 @@ static struct {
     enum held data;
     size_t len;
     int plain; // its data is plain bytes: take_buf may lend it
+    int zc;    // its op with data is a SEND_ZC: once reaped, take may still refuse it until
+               // the OS's notification
 } model[NUSERS];
 
 // Lent buffers the fuzzer holds: id 0 is none. `held_by` is the user whose op has it, or -1.
@@ -169,7 +171,9 @@ static int reap(int64_t d, size_t cap, int take_all) {
         // Only the last op of a user surely is its op with data.
         if (model[u].in_flight == 0 && model[u].data == IN_FLIGHT) model[u].data = REAPED;
         if (take_all && model[u].data == REAPED) {
-            EXPECT(ratio_driver_take(d, done[i].user, NULL, 0) >= 0);
+            int r = ratio_driver_take(d, done[i].user, NULL, 0);
+            EXPECT(r >= 0 || (r == -RATIO_EBUSY && model[u].zc));
+            if (r < 0) continue;
             model[u].data = NONE;
             untake(u);
         }
@@ -196,7 +200,7 @@ static void drain(int64_t d, const int *fds) {
         // the model can't tell which op of a user completed first: so try every one.
         for (size_t u = 0; u < NUSERS; u++) {
             int r = model[u].data == NONE ? 0 : ratio_driver_take(d, USERS[u].user, NULL, 0);
-            EXPECT(r >= 0 || (r == -RATIO_EBUSY && model[u].data == IN_FLIGHT));
+            EXPECT(r >= 0 || (r == -RATIO_EBUSY && (model[u].data == IN_FLIGHT || model[u].zc)));
             if (r >= 0) model[u].data = NONE;
             if (r >= 0) untake((int)u);
         }
@@ -282,7 +286,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             int r = ratio_driver_push(d, &op, bytes, data_len);
             if (r != 0 && spare >= 0) t_close(spare);
             int input = opcode == RATIO_WRITE || opcode == RATIO_CONNECT || opcode == RATIO_SEND || opcode == RATIO_TIMEOUT ||
-                        opcode == RATIO_SENDTO;
+                        opcode == RATIO_SENDTO || opcode == RATIO_SEND_ZC;
             int output = opcode == RATIO_READ || opcode == RATIO_RECV || opcode == RATIO_RECVFROM;
             int msg = opcode == RATIO_SENDTO || opcode == RATIO_RECVFROM;
             size_t addr = sizeof(struct ratio_addr), payload = opcode == RATIO_SENDTO && data_len >= addr ? data_len - addr : data_len;
@@ -311,7 +315,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     EXPECT(model[u].data == NONE);
                     model[u].data = IN_FLIGHT;
                     model[u].len = input ? data_len : (size_t)op.len;
-                    model[u].plain = opcode == RATIO_READ || opcode == RATIO_WRITE || opcode == RATIO_RECV || opcode == RATIO_SEND;
+                    model[u].plain = opcode == RATIO_READ || opcode == RATIO_WRITE || opcode == RATIO_RECV || opcode == RATIO_SEND || opcode == RATIO_SEND_ZC;
+                    model[u].zc = opcode == RATIO_SEND_ZC;
                 }
             }
             if (r == -RATIO_EEXIST) {
@@ -346,8 +351,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 untake(u);
             }
             if (r == -RATIO_ENOENT) EXPECT(model[u].data == NONE);
-            if (r == -RATIO_EBUSY) EXPECT(model[u].data == IN_FLIGHT);
-            if (model[u].data == REAPED) EXPECT(r >= 0);
+            if (r == -RATIO_EBUSY) EXPECT(model[u].data == IN_FLIGHT || model[u].zc);
+            if (model[u].data == REAPED && !model[u].zc) EXPECT(r >= 0);
             break;
         }
         case 5: // notify, and ratio_close, which must refuse either driver's fds
@@ -398,8 +403,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             // The model knows an op reaped only once its user has nothing else in flight.
             int u = bufs[k].held_by;
-            EXPECT(r == (!bufs[k].id ? -RATIO_ENOENT : u < 0 || model[u].data == REAPED ? 0 : r));
-            EXPECT(r != -RATIO_EBUSY || (u >= 0 && model[u].data == IN_FLIGHT));
+            EXPECT(r == (!bufs[k].id ? -RATIO_ENOENT : u < 0 || (model[u].data == REAPED && !model[u].zc) ? 0 : r));
+            EXPECT(r != -RATIO_EBUSY || (u >= 0 && (model[u].data == IN_FLIGHT || model[u].zc)));
             EXPECT(r == 0 || r == -RATIO_EBUSY || r == -RATIO_ENOENT);
             if (r == 0) {
                 if (u >= 0) model[u].data = NONE;
@@ -409,9 +414,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             break;
         }
         case 10: { // push_buf: the bytes of a lent buffer, or of an id that names none
-            static const uint32_t PLAIN[] = {RATIO_READ, RATIO_WRITE, RATIO_RECV, RATIO_SEND, RATIO_CONNECT};
+            static const uint32_t PLAIN[] = {RATIO_READ, RATIO_WRITE, RATIO_RECV, RATIO_SEND, RATIO_SEND_ZC, RATIO_CONNECT};
             int k = (int)(next(&in, 1) % NBUFS), u = (int)(next(&in, 1) % NUSERS);
-            uint32_t opcode = PLAIN[next(&in, 1) % 5];
+            uint32_t opcode = PLAIN[next(&in, 1) % 6];
             struct ratio_op op = {.user = USERS[u].user, .offset = UINT64_MAX, .fd = fds[next(&in, 1) % 5], .opcode = opcode};
             uint64_t ids[] = {bufs[k].id, dead, foreign};
             int which = (int)(next(&in, 1) % 3);
@@ -426,6 +431,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 model[u].data = IN_FLIGHT;
                 model[u].len = len;
                 model[u].plain = 1;
+                model[u].zc = opcode == RATIO_SEND_ZC;
                 bufs[k].held_by = u;
             }
             break;
@@ -437,7 +443,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             size_t size;
             int r = ratio_driver_take_buf(d, USERS[u].user, &id, &ptr, &size);
             EXPECT((r == -RATIO_ENOENT) == (model[u].data == NONE));
-            EXPECT(r != -RATIO_EBUSY || model[u].data == IN_FLIGHT);
+            EXPECT(r != -RATIO_EBUSY || model[u].data == IN_FLIGHT || model[u].zc);
             EXPECT(model[u].data == NONE || r == -RATIO_EBUSY || (r == -RATIO_EINVAL) == !model[u].plain);
             if (r < 0) break;
             EXPECT((size_t)r <= size);

@@ -778,6 +778,63 @@ static void lent_buffers(int64_t d) {
     CHECK("close the other driver", ratio_driver_close(other), 0);
 }
 
+// SEND_ZC over TCP (Linux refuses zero copy on Unix sockets): the completion comes first and
+// counts the bytes; take, or for a lent buffer buf_free, gives -EBUSY until the OS let go of the
+// data ([uring]: the notification), then succeeds, and the peer gets the bytes as sent.
+static void send_zc(int64_t d) {
+    static const struct {
+        const char *name;
+        int lent; // pushed from a lent buffer, freed with buf_free; else copied, freed with take
+    } rows[] = {{"send_zc, copied in", 0}, {"send_zc, from a lent buffer", 1}};
+    int listener = ratio_tcp_listen(0x7f000001, 0, 4), client = ratio_tcp_socket();
+    struct ratio_addr at;
+    CHECK("send_zc's listener", ratio_local_addr(listener, &at, sizeof at), 0);
+    struct call setup[2] = {{.op = {.opcode = RATIO_CONNECT, .fd = client}, .in = &at, .in_len = sizeof at},
+                            {.op = {.opcode = RATIO_ACCEPT, .fd = listener}}};
+    int32_t results[2], taken[2];
+    run(d, &setup[0], 1, results, taken);
+    run(d, &setup[1], 1, results, taken);
+    int server = results[0];
+    CHECK("send_zc's connection", server >= 0, 1);
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        char text[] = "zero copy";
+        uint64_t id = 0;
+        uint8_t *ptr = (uint8_t *)text;
+        struct ratio_op op = {.user = 1, .opcode = RATIO_SEND_ZC, .fd = client};
+        if (rows[i].lent) {
+            CHECK(name, ratio_buf_alloc(d, sizeof text, &id, &ptr), 0);
+            memcpy(ptr, text, sizeof text);
+            CHECK(name, ratio_driver_push_buf(d, &op, id, sizeof text), 0);
+        } else {
+            CHECK(name, ratio_driver_push(d, &op, ptr, sizeof text), 0);
+        }
+        int32_t result = NOT_YET;
+        while (result == NOT_YET) {
+            ratio_driver_wait(d, 1);
+            struct ratio_done done[4];
+            int n = ratio_driver_reap(d, done, 4);
+            for (int k = 0; k < n; k++) result = done[k].user == 1 ? done[k].result : result;
+        }
+        CHECK(name, result, (int)sizeof text);
+        // Until the OS lets go, only -EBUSY; a wait returns when its notification comes.
+        int r;
+        for (int tries = 0; (r = rows[i].lent ? ratio_buf_free(d, id) : ratio_driver_take(d, 1, NULL, 0)) == -RATIO_EBUSY && tries < 100; tries++) {
+            // reap takes the notification in (it is no completion: none comes back).
+            struct ratio_done none[4];
+            ratio_driver_wait(d, 1);
+            CHECK(name, ratio_driver_reap(d, none, 4), 0);
+        }
+        CHECK(name, r, 0);
+        CHECK(name, ratio_driver_take(d, 1, NULL, 0), -RATIO_ENOENT);
+        char got[sizeof text] = {0};
+        CHECK(name, t_read(server, got, sizeof got), (int)sizeof got);
+        CHECK(name, memcmp(got, "zero copy", sizeof got), 0);
+    }
+    int fds[3] = {server, client, listener};
+    for (int k = 0; k < 3; k++) CHECK("send_zc's sockets", ratio_close(fds[k]), 0);
+}
+
 static void *notify_later(void *driver) {
     usleep(20000);
     ratio_driver_notify(*(int64_t *)driver);
@@ -1110,6 +1167,7 @@ int main(void) {
     bad_addresses(d);
     close_cuts_off(d);
     lent_buffers(d);
+    send_zc(d);
     reused_fd(d);
     notify_wakes_wait(d);
     handles(d);
