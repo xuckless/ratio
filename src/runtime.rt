@@ -68,22 +68,22 @@ const STOPPING: u8 = 1; // the root future finished: workers leave their loops
 const LOOKING: u8 = 0; // in its loop: it pops its queue's first task next
 const POLLING: u8 = 1; // polling a task: its queued tasks wait unless stolen
 
-/// A run queue whose length can be read without its lock, so that looking for work
-/// doesn't take every worker's lock.
+/// A queue whose length can be read without its lock, so that looking for work (or for
+/// remote submissions) doesn't take every worker's lock, nor an empty queue's own.
 #[derive(Drop)]
-struct Queue {
-    tasks: Mutex<VecDeque<Queued>>,
+struct Queue<T> {
+    tasks: Mutex<VecDeque<T>>,
     /// `tasks.len()`, stored under the lock after every change.
     len: AtomicUsize,
 }
 
-impl Queue {
-    fn new() -> Queue {
+impl<T: Drop> Queue<T> {
+    fn new() -> Queue<T> {
         Queue { tasks: Mutex::new(VecDeque::new()), len: AtomicUsize::new(0) }
     }
 
     /// Queues `task` at the back.
-    fn push(&self, task: Queued)
+    fn push(&self, task: T)
         panics_only_if { ⊥ }
     {
         let mut tasks = self.tasks.lock();
@@ -91,7 +91,7 @@ impl Queue {
         self.len.store(tasks.len(), Ordering::Release);
     }
 
-    fn pop(&self) -> Option<Queued>
+    fn pop(&self) -> Option<T>
         panics_only_if { ⊥ }
     {
         if self.len.load(Ordering::Acquire) == 0 {
@@ -101,6 +101,18 @@ impl Queue {
         let task = tasks.pop_front();
         self.len.store(tasks.len(), Ordering::Release);
         task
+    }
+
+    /// Takes everything queued.
+    fn drain(&self) -> VecDeque<T>
+        panics_only_if { ⊥ }
+    {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return VecDeque::new();
+        }
+        let mut tasks = self.tasks.lock();
+        self.len.store(0, Ordering::Release);
+        core::mem::take(&mut *tasks)
     }
 
     fn len(&self) -> usize
@@ -113,9 +125,9 @@ impl Queue {
 /// What other threads may touch of one worker.
 #[derive(Drop)]
 struct Remote {
-    queue: Queue,
+    queue: Queue<Queued>,
     /// Ops that must go on this worker's ring but were made elsewhere (cancels).
-    submissions: Mutex<Vec<sys::Op>>,
+    submissions: Queue<sys::Op>,
     notifier: OnceLock<Notifier>,
     /// `LOOKING` or `POLLING`.
     activity: AtomicU8,
@@ -134,7 +146,7 @@ impl Remote {
 #[derive(Drop)]
 pub struct Shared {
     phase: AtomicU8,
-    injector: Queue,
+    injector: Queue<Queued>,
     workers: Vec<Arc<Remote>>,
     /// Parked and searching workers (see the module's comment). Notifies happen under this lock.
     idle: Mutex<Idle>,
@@ -256,7 +268,7 @@ impl Local {
         // the completions wait in the ring for the next call.
         let Ok(mut ops) = self.ops.try_borrow_mut() else { return };
         let Ok(mut driver) = self.driver.try_borrow_mut() else { return };
-        for op in self.own.submissions.lock().drain(..) {
+        for op in self.own.submissions.drain() {
             driver.push(&op, &[]);
         }
         driver.wait(min_complete);
@@ -321,7 +333,7 @@ impl Local {
     fn has_work(&self) -> bool
         panics_only_if { ⊥ }
     {
-        !self.own.submissions.lock().is_empty() || self.shared.stealable()
+        self.own.submissions.len() > 0 || self.shared.stealable()
     }
 
     /// Stops counting as searching, having found a task, and passes the search on if
@@ -426,7 +438,7 @@ where
         workers: (0..workers)
             .map(|_| Arc::new(Remote {
                     queue: Queue::new(),
-                    submissions: Mutex::new(Vec::new()),
+                    submissions: Queue::new(),
                     notifier: OnceLock::new(),
                     activity: AtomicU8::new(LOOKING),
                 }))
@@ -469,11 +481,9 @@ where
     }
 
     // Tasks in queues hold the shared state, so clear them to break the cycle.
-    let leftover: Vec<Queued> = shared.injector.tasks.lock().drain(..).collect();
-    drop(leftover);
+    drop(shared.injector.drain());
     for worker in &shared.workers {
-        let leftover: Vec<Queued> = worker.queue.tasks.lock().drain(..).collect();
-        drop(leftover);
+        drop(worker.queue.drain());
     }
     output
 }
@@ -526,7 +536,7 @@ pub fn cancel(worker: usize, op: sys::Op) {
         }
     }
     let Some(remote) = local.shared.workers.get(worker) else { return };
-    remote.submissions.lock().push(op);
+    remote.submissions.push(op);
     if let Some(notifier) = remote.notifier.get() {
         notifier.notify();
     }
