@@ -1,5 +1,61 @@
 # Where ratio's echo spends its CPU (1 worker, 64 conns × 16 KB)
 
+## At 4e71b99: epoll → bare ring → the driver's C echo, and the softirq time /proc misses (2026-12-19)
+
+**The question.** In the six-server table (`README.md`), the driver's own C echo (`driver_echo l`: no Rattle, lent buffers) cost 0.277 ms/MB at 1 worker, 64 × 16 KB, the same as ratio and monoio and 40% above epoll's 0.198, while a bare ring served depth-first had come within 8% of epoll. Where does that 40% go?
+
+**Answer: service order, all of it.** `driver_echo` handled each wait's batch oldest first (FIFO), like the bare ring with no flags. Served depth-first (new mode `e`: a `wait(0)` after each completion, and what it completes handled first), the same driver costs 0.185–0.188 ms/MB, below epoll; at 512 × 200 KB 0.177 against epoll's 0.207, and 5690 MB/s against 4852. The driver's own bookkeeping is under 5% of its CPU either way. No change in `sys/` was called for.
+
+**Method.** `bench/decompose.py`: every server started at once, under `syscount.so`, on CPU 2; 38 s of every CPU spinning; 5 rounds, the order rotated by one each round, each `echo_load throughput` on CPUs 16–27 (8 threads, 2 s). Per MB echoed: user and system time (`/proc/PID/stat`), run time (`/proc/PID/schedstat`), perf's `task-clock`, and their difference, `irq`: softirq and irq time on the server's core while it ran. Medians [min–max]. Load average 3–12.
+
+- **`task-clock` is not `/proc`'s CPU time.** The kernel charges softirq time to no task (`/proc` and `schedstat` leave it out), but perf's `task-clock` counts it, since the server was on the core when it ran. On loopback that is a large share: the receiving socket's TCP work runs in the sender's softirq, so the server's core also does its clients' receive processing. The `task-clock` ms/MB in `README.md` (each equals 1000 / MB/s: the core was saturated) are right; the kernel ms/MB in the sections below, from `/proc`, leave softirq out, about 20–35% of the core.
+- **Kernel samples and tracepoints are refused.** `perf_event_paranoid` is 2: `cycles:k` is "not supported", `io_uring:*` tracepoints and `/sys/kernel/tracing` are refused. So inline against poll-armed receives was measured with a probe (below), and the kernel's split by counters.
+
+**64 × 16 KB** (ms per MB; `run` = user + sys):
+
+| server | MB/s | user | sys | irq | core (`task-clock`) | enters / MB | SQEs / MB | client ctx switches / MB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| epoll | 5080 [5000–5090] | 0.004 | 0.150 | 0.043 | 0.197 [0.197–0.200] | – (126 read + write) | – | 3.5 |
+| bare ring, FIFO (`uring_proto`) | 3762 [3740–3780] | 0.001 | 0.175 | 0.091 | 0.266 [0.264–0.267] | 2.0 | 128 | 19–20 |
+| bare ring, depth-first (`uring_proto e`) | 5596 [5560–5650] | 0.006 | 0.140 | 0.034 | 0.179 [0.177–0.180] | 122 | 122 | 0.55 |
+| driver, FIFO (`driver_echo l`) | 3630 [3590–3720] | 0.002 | 0.180 | 0.093 | 0.276 [0.269–0.279] | 2.0 | 127 | 20–21 |
+| driver, depth-first (`driver_echo le`) | 5332 [5320–5380] | 0.008 | 0.143 | 0.034 | 0.188 [0.186–0.188] | 122 | 122 | – |
+
+**512 × 200 KB** (4 rounds for the two FIFO rows; a fifth FIFO bare-ring run moved nothing and was dropped):
+
+| server | MB/s | user | sys | irq | core | enters / MB |
+|---|---:|---:|---:|---:|---:|---:|
+| epoll | 4852 [4740–4890] | 0.004 | 0.155 | 0.047 | 0.207 [0.205–0.212] | – |
+| bare ring, FIFO | 2270 [2240–2280] | 0.002 | 0.317 | 0.122 | 0.443 [0.440–0.447] | 0.30 |
+| bare ring, depth-first | 5770 [5490–6050] | 0.005 | 0.125 | 0.045 | 0.174 [0.166–0.183] | 123 |
+| driver, FIFO | 2091 [2080–2140] | 0.004 | 0.351 | 0.125 | 0.480 [0.471–0.484] | 0.71 |
+| driver, depth-first | 5690 [3950–5800] | 0.008 | 0.128 | 0.041 | 0.177 [0.173–0.253] | 123 |
+
+- **epoll → bare FIFO ring: +35% at 64 × 16 KB, 2.1× at 512 × 200 KB**, in two parts: system time +0.025 (+0.16) and softirq time +0.048 (+0.075). The softirq part is TCP traffic that FIFO service makes. Served one 16 KB read per connection per round, the clients' pipelined writes keep each server socket's receive queue full: the kernel counters (`/proc/net/snmp`, `netstat`, per MB, whole-machine deltas over one run each, twice) show `TCPWantZeroWindowAdv` 5–17 for FIFO against 0 for epoll and depth-first, pure ACKs 15–20 against 8 and 3 (window updates as each read reopens the window), `TCPBacklogCoalesce` 9 against 0–0.7, and the client threads switch context 19–21 times per MB against 3.5 (epoll) and 0.55 (depth-first): a client is woken for nearly every message. Each wake and window update is softirq and `try_to_wake_up` work on the server's core. Depth-first, like epoll's read-until-`EAGAIN`, empties a socket before moving on, and the flow streams.
+- **Not poll arming.** A probe (`FIONREAD` on every RECV's socket just before the enter that issues it; a temporary copy of `uring_proto.c`) found FIFO's receives almost all served inline: 65 of 576k found the socket empty (23k partial). Depth-first is the one that arms poll: 110k of 816k found it empty, the one `EAGAIN` per drain that epoll also pays. `iou-wrk` threads: 0 in every run. Order of submit against wait: FIFO's receives go in after the peer's data, depth-first's last one before it; depth-first wins anyway.
+- **Not syscalls.** Depth-first makes 60× the `io_uring_enter` calls (122 per MB, one per SQE) and is the cheapest server here.
+- **bare ring → driver: +4% FIFO, +5% depth-first at 64 × 16 KB**, within the rounds' spread for system and softirq time. The user part is the driver's per-op work, 0.008 against 0.006 ms/MB depth-first: 54k user cycles per MB against 31k, about 180 cycles per op (`perf record` of user cycles: `ratio_driver_reap` 14%, `submit` 14%, `take_buf_msg` 8%, `push` 8%, `owned` 6%, `held_of` 5%; the reap and submit shares are their first touch of the ring's shared cache lines). Under 1% of the core: not worth a change. At 512 × 200 KB FIFO the driver echo's extra system time is the echo's own reap cap of 256, which takes two waits per round of 512 (0.71 enters per MB against the bare ring's 0.30), not the driver.
+- **Lent buffers against the kernel's copy:** the copying echo (`driver_echo c`, FIFO, same session as the first table above) adds 0.028 ms/MB of user time, the two `memcpy`s, and nothing measurable in kernel or softirq time (0.184 / 0.092 against 0.178 / 0.093).
+
+**ratio in the same split** (one more block, 64 × 16 KB, alongside epoll 0.187, the depth-first ring 0.175 and the depth-first driver 0.185):
+
+| server | MB/s | user | sys | irq | core | enters / MB |
+|---|---:|---:|---:|---:|---:|---:|
+| ratio (copying) | 3664 [3630–3710] | 0.049 | 0.156 | 0.066 | 0.273 [0.269–0.276] | 125 |
+| ratio, lease | 3842 [3810–3860] | 0.035 | 0.158 | 0.068 | 0.260 [0.259–0.263] | 125 |
+| driver, FIFO | 3931 [3890–3970] | 0.002 | 0.163 | 0.088 | 0.255 [0.251–0.257] | 2.0 |
+| driver, depth-first | 5397 [5400–5540] | 0.008 | 0.143 | 0.034 | 0.185 [0.181–0.186] | 122 |
+
+ratio's excess over the depth-first ring (0.098 ms/MB) is user time 0.044, system time 0.019 and softirq 0.033. Its softirq share sits between depth-first's and FIFO's, as cap 4 would (`THROUGHPUT_NERFS.md` #23): that cap costs softirq time the `/proc`-based account below didn't see.
+
+Commands, with `S` a scratch dir holding the binaries built as in `README.md` ("Reproduce") plus `syscount.so`:
+
+```sh
+python3 bench/decompose.py $S 5 64x16384 epoll=epoll_echo:1 fifo=uring_proto depth=uring_proto:e \
+    driver=driver_echo:l drvdepth=driver_echo:le
+python3 bench/decompose.py $S 5 512x204800 ...       # the same servers, PORT0=8110
+```
+
 ## At 98e8381: the account, and what the kernel's share can still lose (2026-12-19)
 
 Main with the run-again cap (5fe50a0, `FRONT_RUNS` 4) and the reap-buffer fix (98e8381). The slice-by-slice account is in `docs/THROUGHPUT_NERFS.md`, "The account"; this section has the measurements behind it.

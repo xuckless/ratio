@@ -12,7 +12,10 @@
 //   l  lent: RECV and SEND straight from a lent buffer (push_buf, take_buf): no copy
 //   z  SEND_ZC instead of SEND. Each connection has two buffers, so it receives into one
 //      while the other waits for its send's notification
-// One wait per loop turn submits everything pushed and blocks for one completion.
+//   e  depth-first, as uring_proto's e: a wait(0) after each completion handled, and what
+//      that completes is handled first. Otherwise one wait per batch submits everything
+//      pushed and blocks for one completion, and the batch is handled oldest first
+// Each wait's completions go on a stack, oldest on top.
 #include "driver.h"
 
 #include <stdio.h>
@@ -42,7 +45,8 @@ struct conn {
 
 static struct conn conns[CONNS];
 static int64_t d;
-static int lent, zc;
+static int lent, zc, depth;
+static struct ratio_done done[1 << 16];
 static uint8_t copies[CONNS][2][SZ];
 // Buffers waiting for their send's notification, as held slots.
 static uint32_t notifying[2 * CONNS];
@@ -101,6 +105,17 @@ static int take(uint64_t user, int c, int k) {
     return ratio_driver_take_buf(d, user, &id, &ptr, &size);
 }
 
+// Reaps onto the stack above its n entries, the oldest on top; the new height.
+static int reap_onto(int n) {
+    int cap = (int)(sizeof done / sizeof *done) - n, got = ratio_driver_reap(d, done + n, cap < 256 ? (size_t)cap : 256);
+    for (int i = 0; i < got / 2; i++) {
+        struct ratio_done t = done[n + i];
+        done[n + i] = done[n + got - 1 - i];
+        done[n + got - 1 - i] = t;
+    }
+    return got > 0 ? n + got : n;
+}
+
 static void listen_again(int listener) {
     struct ratio_op op = {.user = USER(LISTEN_OP, 0), .fd = listener, .opcode = RATIO_READABLE};
     push_op(&op, NULL, 0);
@@ -110,17 +125,16 @@ int main(int argc, char **argv) {
     if (argc < 3) return fprintf(stderr, "usage: driver_echo PORT MODE\n"), 2;
     lent = strchr(argv[2], 'l') != NULL;
     zc = strchr(argv[2], 'z') != NULL;
+    depth = strchr(argv[2], 'e') != NULL;
     d = ratio_driver_open(4096);
     int listener = ratio_tcp_listen(0x7f000001, (uint16_t)atoi(argv[1]), 1024);
     if (d < 0 || listener < 0) return fprintf(stderr, "open %lld, listen %d\n", (long long)d, listener), 1;
     listen_again(listener);
-    struct ratio_done done[256];
     for (;;) {
         ratio_driver_wait(d, 1);
-        int n = ratio_driver_reap(d, done, 256);
-        for (int i = 0; i < n; i++) {
-            uint64_t user = done[i].user;
-            int32_t r = done[i].result;
+        for (int n = reap_onto(0); n > 0;) {
+            uint64_t user = done[--n].user;
+            int32_t r = done[n].result;
             uint32_t s = (uint32_t)user;
             int c = s ? (int)(s - 1) / 2 : 0, k = s ? (int)(s - 1) % 2 : 0;
             switch ((enum kind)(user >> 32)) {
@@ -183,6 +197,7 @@ int main(int argc, char **argv) {
                 conns[c].fd = 0;
                 break;
             }
+            if (depth && ratio_driver_wait(d, 0) >= 0) n = reap_onto(n);
         }
         // Buffers whose notification came: the connection may receive into them again.
         for (int i = 0; i < nnotifying;) {
