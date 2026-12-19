@@ -22,7 +22,9 @@
 //   close leak their buffers, since closing a ring doesn't wait for the
 //   kernel to let go of them.
 //
-// Errors are negative errno values, as the kernel returns them.
+// Errors are negative RATIO_E* values (below), the same on every OS: each
+// backend maps its native errors to them. -EBADF in these comments means
+// -RATIO_EBADF, and so on.
 
 #ifndef RATIO_DRIVER_H
 #define RATIO_DRIVER_H
@@ -34,6 +36,56 @@
 // with additions (CONTRACT.md, "Version").
 #define RATIO_DRIVER_VERSION_MAJOR 1
 #define RATIO_DRIVER_VERSION_MINOR 1
+
+// Every error the driver gives, negated, and every op result's error. The
+// values are Linux's (asm-generic), so the io_uring backend passes the
+// kernel's through unchanged; other backends translate theirs, and give
+// RATIO_EIO for a native error with no row here. A row is name, value.
+#define RATIO_ERRORS(X)            \
+    X(EPERM, 1)                    \
+    X(ENOENT, 2)                   \
+    X(EINTR, 4)                    \
+    X(EIO, 5)                      \
+    X(EBADF, 9)                    \
+    X(EAGAIN, 11)                  \
+    X(ENOMEM, 12)                  \
+    X(EACCES, 13)                  \
+    X(EBUSY, 16)                   \
+    X(EEXIST, 17)                  \
+    X(EISDIR, 21)                  \
+    X(EINVAL, 22)                  \
+    X(ENFILE, 23)                  \
+    X(EMFILE, 24)                  \
+    X(EFBIG, 27)                   \
+    X(ENOSPC, 28)                  \
+    X(ESPIPE, 29)                  \
+    X(EROFS, 30)                   \
+    X(EPIPE, 32)                   \
+    X(ENOSYS, 38)                  \
+    X(ETIME, 62)                   \
+    X(ENOTSOCK, 88)                \
+    X(EMSGSIZE, 90)                \
+    X(EOPNOTSUPP, 95)              \
+    X(EAFNOSUPPORT, 97)            \
+    X(EADDRINUSE, 98)              \
+    X(EADDRNOTAVAIL, 99)           \
+    X(ENETDOWN, 100)               \
+    X(ENETUNREACH, 101)            \
+    X(ECONNABORTED, 103)           \
+    X(ECONNRESET, 104)             \
+    X(ENOBUFS, 105)                \
+    X(EISCONN, 106)                \
+    X(ENOTCONN, 107)               \
+    X(ETIMEDOUT, 110)              \
+    X(ECONNREFUSED, 111)           \
+    X(EHOSTUNREACH, 113)           \
+    X(EALREADY, 114)               \
+    X(EINPROGRESS, 115)            \
+    X(ECANCELED, 125)
+
+#define RATIO_ERROR_VALUE(name, value) RATIO_##name = value,
+enum ratio_error { RATIO_ERRORS(RATIO_ERROR_VALUE) };
+#undef RATIO_ERROR_VALUE
 
 // The library's version, major << 16 | minor. A binding refuses a library
 // whose major differs from the header's it was built against.
@@ -76,7 +128,7 @@ struct ratio_op {
     uint32_t opcode;
 };
 
-// One completion: `result` is the syscall's return value, or -errno.
+// One completion: `result` is the syscall's return value, or -RATIO_E*.
 struct ratio_done {
     uint64_t user;
     int32_t result;
@@ -84,7 +136,7 @@ struct ratio_done {
 };
 
 // Opens a driver for this thread with room for `entries` queued submissions.
-// Returns its handle (>= 0) or -errno; -EMFILE also when its fds would land at or
+// Returns its handle (>= 0) or -RATIO_E*; -EMFILE also when its fds would land at or
 // above 2^20, the kernel's default fd ceiling.
 int64_t ratio_driver_open(uint32_t entries);
 
@@ -102,7 +154,7 @@ int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *
 // Submits queued ops and blocks until at least `min_complete` completions
 // are ready, or a notify arrives; a notify counts as one, so above 1 it ends the
 // wait only with min_complete - 1 others. min_complete = 0 never blocks.
-// Returns the number of ops submitted, or -errno (-EINTR is harmless).
+// Returns the number of ops submitted, or -RATIO_E* (-EINTR is harmless).
 int ratio_driver_wait(int64_t driver, uint32_t min_complete);
 
 // Copies up to `cap` completions into `out` and returns how many, or -EBADF.
@@ -120,12 +172,12 @@ int ratio_driver_take(int64_t driver, uint64_t user, uint8_t *out, size_t out_le
 int ratio_driver_notify(int64_t driver);
 
 // Blocking socket setup; no backend runs these asynchronously yet.
-// `ip` and `port` are in host byte order. Return an fd or -errno.
+// `ip` and `port` are in host byte order. Return an fd or -RATIO_E*.
 int ratio_tcp_listen(uint32_t ip, uint16_t port, int32_t backlog);
 int ratio_tcp_socket(void);
-// The port a socket is bound to, or -errno.
+// The port a socket is bound to, or -RATIO_E*.
 int ratio_local_port(int32_t fd);
-// close(2), except it refuses with -EBADF an fd that a live driver owns. Returns 0 or -errno.
+// close(2), except it refuses with -EBADF an fd that a live driver owns. Returns 0 or -RATIO_E*.
 int ratio_close(int32_t fd);
 
 #endif

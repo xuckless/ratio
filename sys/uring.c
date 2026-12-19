@@ -20,6 +20,11 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+// The contract's errors are Linux's own numbers, so kernel results pass through as they are.
+#define SAME_AS_LINUX(name, value) _Static_assert(RATIO_##name == name, "RATIO_" #name " is Linux's " #name);
+RATIO_ERRORS(SAME_AS_LINUX)
+#undef SAME_AS_LINUX
+
 // The user value of the driver's own read on its eventfd. reap never returns it, and
 // push refuses it.
 #define NOTIFY_USER UINT64_MAX
@@ -218,8 +223,8 @@ static void destroy(struct ratio_driver *d) {
 
 static struct ratio_driver *create(uint32_t entries, int *err) {
     struct io_uring_params params;
-    int fd = -EINVAL;
-    for (size_t i = 0; i < sizeof SETUP_FLAGS / sizeof *SETUP_FLAGS && fd == -EINVAL; i++) {
+    int fd = -RATIO_EINVAL;
+    for (size_t i = 0; i < sizeof SETUP_FLAGS / sizeof *SETUP_FLAGS && fd == -RATIO_EINVAL; i++) {
         memset(&params, 0, sizeof params);
         params.flags = SETUP_FLAGS[i];
         fd = sys_setup(entries, &params);
@@ -230,13 +235,13 @@ static struct ratio_driver *create(uint32_t entries, int *err) {
     }
     if (!(params.features & IORING_FEAT_SINGLE_MMAP)) {
         close(fd);
-        *err = -ENOSYS;
+        *err = -RATIO_ENOSYS;
         return NULL;
     }
     struct ratio_driver *d = calloc(1, sizeof *d);
     if (!d) {
         close(fd);
-        *err = -ENOMEM;
+        *err = -RATIO_ENOMEM;
         return NULL;
     }
     d->ring_fd = fd;
@@ -249,7 +254,7 @@ static struct ratio_driver *create(uint32_t entries, int *err) {
     d->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     int too_high = d->ring_fd >= (int)DRIVER_FDS || d->event_fd >= (int)DRIVER_FDS;
     if (d->ring == MAP_FAILED || d->sqes == MAP_FAILED || d->event_fd < 0 || too_high) {
-        *err = too_high ? -EMFILE : -errno;
+        *err = too_high ? -RATIO_EMFILE : -errno;
         destroy(d);
         return NULL;
     }
@@ -277,7 +282,7 @@ int64_t ratio_driver_open(uint32_t entries) {
     int err = 0;
     pthread_mutex_lock(&table_lock);
     struct ratio_driver *d = create(entries, &err);
-    int64_t handle = d ? -EMFILE : err;
+    int64_t handle = d ? -RATIO_EMFILE : err;
     for (uint32_t slot = 0; d && slot < DRIVERS; slot++) {
         if (table[slot].driver) continue;
         flip_driver_fds(d);
@@ -295,7 +300,7 @@ int64_t ratio_driver_open(uint32_t entries) {
 
 int ratio_driver_close(int64_t handle) {
     struct ratio_driver *d = owned(handle);
-    if (!d) return -EBADF;
+    if (!d) return -RATIO_EBADF;
     pthread_mutex_lock(&table_lock);
     uint32_t slot = (uint32_t)handle;
     __atomic_store_n(&table[slot].owner, 0, __ATOMIC_RELEASE);
@@ -307,11 +312,11 @@ int ratio_driver_close(int64_t handle) {
 }
 
 int ratio_driver_notify(int64_t handle) {
-    if (handle < 0) return -EBADF;
+    if (handle < 0) return -RATIO_EBADF;
     uint32_t slot = (uint32_t)handle, generation = (uint32_t)((uint64_t)handle >> 32);
-    if (slot >= DRIVERS) return -EBADF;
+    if (slot >= DRIVERS) return -RATIO_EBADF;
     pthread_mutex_lock(&table_lock);
-    int result = -EBADF;
+    int result = -RATIO_EBADF;
     struct ratio_driver *d = table[slot].driver;
     if (d && table[slot].generation == generation) {
         uint64_t one = 1;
@@ -349,34 +354,34 @@ static struct held *held_slot(struct ratio_driver *d, uint64_t user) {
 
 int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *data, size_t data_len) {
     struct ratio_driver *d = owned(handle);
-    if (!d) return -EBADF;
+    if (!d) return -RATIO_EBADF;
     // axiom: no op touches the driver's own fds, and none closes any live driver's. An op
     // that only reads another driver's eventfd steals a wake at worst, so the cheap own
     // check does for those; closes, which are rare, take the lock for the full one.
-    if (driver_fd(d, op->fd)) return -EBADF;
-    if (op->opcode >= RATIO_OPCODES) return -EINVAL;
+    if (driver_fd(d, op->fd)) return -RATIO_EBADF;
+    if (op->opcode >= RATIO_OPCODES) return -RATIO_EINVAL;
     if (OPS[op->opcode].closes) {
         pthread_mutex_lock(&table_lock);
         int theirs = any_driver_fd(op->fd);
         pthread_mutex_unlock(&table_lock);
-        if (theirs) return -EBADF;
+        if (theirs) return -RATIO_EBADF;
     }
     enum data kind = OPS[op->opcode].data;
     int input = kind == IN_LEN || kind == IN_OFF || kind == IN_TIME;
     size_t len = input ? data_len : kind == OUT_LEN ? op->len : 0;
-    if (len > RATIO_MAX_DATA || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -EINVAL;
-    if (input && len && !data) return -EINVAL;
-    if (op->user == NOTIFY_USER || TAGGED(op->user)) return -EINVAL;
+    if (len > RATIO_MAX_DATA || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -RATIO_EINVAL;
+    if (input && len && !data) return -RATIO_EINVAL;
+    if (op->user == NOTIFY_USER || TAGGED(op->user)) return -RATIO_EINVAL;
 
     struct held *held = NULL;
     if (input || kind == OUT_LEN) {
-        if (op->user == 0) return -EINVAL;
+        if (op->user == 0) return -RATIO_EINVAL;
         held = held_slot(d, op->user);
-        if (!held) return (uint32_t)op->user >= RATIO_MAX_HELD ? -EINVAL : -ENOMEM;
-        if (held->bytes) return -EEXIST;
+        if (!held) return (uint32_t)op->user >= RATIO_MAX_HELD ? -RATIO_EINVAL : -RATIO_ENOMEM;
+        if (held->bytes) return -RATIO_EEXIST;
     }
     struct io_uring_sqe *sqe = next_sqe(d);
-    if (!sqe) return -EBUSY;
+    if (!sqe) return -RATIO_EBUSY;
     if (held) {
         unsigned k = class_of(len);
         uint8_t *bytes = d->spare[k];
@@ -384,7 +389,7 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
             d->spare[k] = *(void **)bytes;
             d->spare_bytes -= (size_t)1 << (MIN_SHIFT + k);
         } else if (!(bytes = malloc((size_t)1 << (MIN_SHIFT + k)))) {
-            return -ENOMEM;
+            return -RATIO_ENOMEM;
         }
         if (input && len) memcpy(bytes, data, len);
         *held = (struct held){.user = op->user, .bytes = bytes, .len = len, .output = kind == OUT_LEN};
@@ -423,7 +428,7 @@ static int submit(struct ratio_driver *d, uint32_t min_complete) {
 
 int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
     struct ratio_driver *d = owned(handle);
-    if (!d) return -EBADF;
+    if (!d) return -RATIO_EBADF;
     // A wait without the notify read armed can't be woken: a full queue goes in first
     // to make room for it.
     int first = !d->notify_armed && !next_sqe(d) ? submit(d, 0) : 0;
@@ -446,7 +451,7 @@ int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
 
 int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
     struct ratio_driver *d = owned(handle);
-    if (!d) return -EBADF;
+    if (!d) return -RATIO_EBADF;
     uint32_t head = *d->cq_head;
     uint32_t tail = __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE);
     size_t n = 0;
@@ -470,11 +475,11 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
 
 int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_len) {
     struct ratio_driver *d = owned(handle);
-    if (!d) return -EBADF;
+    if (!d) return -RATIO_EBADF;
     uint32_t index = (uint32_t)user;
-    if (index >= d->held_cap || !d->held[index].bytes || d->held[index].user != user) return -ENOENT;
+    if (index >= d->held_cap || !d->held[index].bytes || d->held[index].user != user) return -RATIO_ENOENT;
     struct held *held = &d->held[index];
-    if (!held->reaped) return -EBUSY;
+    if (!held->reaped) return -RATIO_EBUSY;
     // Only the bytes the kernel wrote: the rest of a reused buffer holds an earlier op's.
     size_t arrived = held->output && held->result > 0 ? (size_t)held->result : 0;
     if (arrived > held->len) arrived = held->len;
@@ -496,7 +501,7 @@ int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_le
 int ratio_close(int32_t fd) {
     pthread_mutex_lock(&table_lock);
     // Under the lock, so no driver opens or closes the number between check and close.
-    int result = any_driver_fd(fd) ? -EBADF : close(fd) < 0 ? -errno : 0;
+    int result = any_driver_fd(fd) ? -RATIO_EBADF : close(fd) < 0 ? -errno : 0;
     pthread_mutex_unlock(&table_lock);
     return result;
 }

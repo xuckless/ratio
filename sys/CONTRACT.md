@@ -32,7 +32,7 @@ Completion-based I/O, one driver per thread. The owner thread `push`es ops (each
 
 Every function is safe at any integer arguments, on any thread, at any time, and touches only the memory its pointer arguments name, and only during the call. The driver never keeps a caller pointer, and never writes into caller memory after a call returns. Rattle takes these as axioms (`src/sys.rt`), so they are a contract, not a guideline.
 
-Errors are negative `errno` values of the host's `<errno.h>` ([uring]: as the kernel returns them). See [Errno values across systems](#errno-values-across-systems).
+Errors are negative `RATIO_E*` values from `driver.h`, the same numbers on every OS, so a binding needs no per-OS table. Every backend translates its native errors, op results included. -EBADF in this file means -`RATIO_EBADF`, and so on. See [Errors](#errors).
 
 ## 2. Version
 
@@ -41,7 +41,7 @@ Errors are negative `errno` values of the host's `<errno.h>` ([uring]: as the ke
 | Version | Change |
 |---|---|
 | 1.0 | First version. |
-| 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). |
+| 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). Errors are the `RATIO_E*` constants, Linux's numbers on every OS ([Errors](#errors)); on Linux nothing changes. |
 
 ## 3. Types
 
@@ -56,7 +56,7 @@ All integers are fixed-width, in the host's byte order. Layouts are C's, and bin
 | | `fd` | i32 | The fd the op acts on, where the opcode has one. |
 | | `opcode` | u32 | An `enum ratio_opcode`. |
 | `struct ratio_done` (16 bytes) | `user` | u64 | The op's `user`, as pushed. |
-| | `result` | i32 | The op's result: a count, an fd, a mask or 0, or -errno ([Opcodes](#8-opcodes-and-their-data)). |
+| | `result` | i32 | The op's result: a count, an fd, a mask or 0, or -`RATIO_E*` ([Opcodes](#8-opcodes-and-their-data)). |
 | | `flags` | u32 | Backend-specific. [uring]: the CQE's flags. Bindings ignore it; other backends give 0. |
 
 A driver handle is an `int64_t`.
@@ -120,7 +120,7 @@ A backend that needs no tag must still refuse the same users, so that a binding 
 
 ## 8. Opcodes and their data
 
-"Data" is push's `data`, `data_len`. Fields not listed are ignored. "Result" is the completion's `result`; every op may also complete with -ECANCELED ([§10](#10-completion-and-cancel)) or with the OS's -errno for its syscall.
+"Data" is push's `data`, `data_len`. Fields not listed are ignored. "Result" is the completion's `result`; every op may also complete with -ECANCELED ([§10](#10-completion-and-cancel)) or with the OS's error for its syscall, translated to -`RATIO_E*` ([Errors](#errors)).
 
 | Opcode | Reads | Data | Result | [uring] | [kqueue] | [iocp] |
 |---|---|---|---|---|---|---|
@@ -188,7 +188,7 @@ A refused push changes nothing. The queue holds at least `entries` ops; push giv
 
 Owner only. Submits every queued op, then blocks until at least `min_complete` completions are ready to reap or a notify arrives. A notify counts as one of the `min_complete` but is never reaped, so with `min_complete` above 1 it ends the wait only alongside `min_complete - 1` others. `min_complete = 0` never blocks. A notify that arrives while no wait runs ends the next wait that blocks: wakes are never lost, and several may coalesce into one.
 
-Returns a count ≥ 0 or -errno. The count's meaning is backend-specific ([uring]: ops handed to the kernel, the driver's own notify read included); bindings use only its sign. Errors end the wait early and are harmless: reap what is ready and go on.
+Returns a count ≥ 0 or -`RATIO_E*`. The count's meaning is backend-specific ([uring]: ops handed to the kernel, the driver's own notify read included); bindings use only its sign. Errors end the wait early and are harmless: reap what is ready and go on.
 
 | Error | When |
 |---|---|
@@ -222,7 +222,7 @@ Any thread. Ends the owner's current or next `wait` ([`wait`](#int-ratio_driver_
 
 ### Socket helpers
 
-Blocking setup, on any thread; no backend runs these asynchronously. `ip` and `port` are host byte order. Each returns an fd (≥ 0) or -errno.
+Blocking setup, on any thread; no backend runs these asynchronously. `ip` and `port` are host byte order. Each returns an fd (≥ 0) or -`RATIO_E*`.
 
 | Function | Does |
 |---|---|
@@ -290,7 +290,7 @@ A readiness backend emulates completions:
 - CONNECT on a blocking socket must not block: set `O_NONBLOCK` before `connect`, wait for `EVFILT_WRITE`, read `SO_ERROR`.
 - macOS has no `MSG_NOSIGNAL`: set `SO_NOSIGPIPE` on the socket before SEND.
 - ACCEPT gives a blocking, close-on-exec fd: `accept` then `fcntl(FD_CLOEXEC)` (macOS has no `accept4`), and clear `O_NONBLOCK`, which a BSD `accept` inherits from the listener.
-- FreeBSD's `<errno.h>` has no `ETIME`; see below.
+- FreeBSD's `<errno.h>` has no `ETIME`: a fired TIMEOUT gives -`RATIO_ETIME` all the same.
 
 ### IOCP
 
@@ -299,8 +299,39 @@ A readiness backend emulates completions:
 - A handle can be bound to one port only, for life (`CreateIoCompletionPort`). ratio uses an fd on whichever worker polls it, so a socket may meet several drivers: the backend needs one process-wide port with per-driver demultiplexing, or must refuse an fd bound elsewhere.
 - ACCEPT never waits, so it is an `accept` that can't block (the listener from `ratio_tcp_listen` is blocking: check readiness first, or make it non-blocking), not `AcceptEx`. READABLE has no IOCP op: a zero-byte `WSARecv` (sockets) or `AFD_POLL` (as wepoll and mio do) emulate it; listeners need `AFD_POLL`.
 - Close does not cancel overlapped I/O ([§11](#11-close)).
-- Results are Win32 or WSA errors; the backend maps them to the CRT's `<errno.h>` values.
+- Results are Win32 or WSA errors; the backend maps them to `RATIO_E*` ([Errors](#errors)), e.g. `WSAECONNRESET` to `RATIO_ECONNRESET`, `ERROR_OPERATION_ABORTED` to `RATIO_ECANCELED`.
 
-### Errno values across systems
+### Errors
 
-Results are the host's errno numbers, which differ: EAGAIN is 11 on Linux and 35 on macOS and FreeBSD, and FreeBSD has no `ETIME`. A binding reads the values from the host's `<errno.h>`, not from Linux's. [ratio]: `src/sys.rt` hardcodes Linux's EAGAIN (11) and EBUSY (16) and must take them per OS before it runs on another backend. What a fired TIMEOUT gives on a system without `ETIME` is not decided yet: the first such backend picks a value and adds it here and to `driver.h`.
+`driver.h` defines every error as a `RATIO_E*` constant, in one table, `RATIO_ERRORS`. The values are Linux's (asm-generic) numbers, fixed for every OS: EAGAIN is `RATIO_EAGAIN` = 11 on macOS too, where the native EAGAIN is 35, and FreeBSD, which has no ETIME, still gives `RATIO_ETIME` = 62. Results and errors are always negated: -`RATIO_EBADF`.
+
+- A backend translates every native error it returns, its own and the OS's in op results (a RECV's reset connection is -`RATIO_ECONNRESET` everywhere). A native error with no row in the table becomes -`RATIO_EIO`.
+- [uring]: the identity. `uring.c` checks at compile time that each value equals Linux's `<errno.h>`, so kernel results pass through as they are. It does not narrow them: a Linux error outside the table (say -EFAULT) may reach a binding, which treats any unknown negative result as `RATIO_EIO`. On a Linux port whose numbers differ (alpha, MIPS, SPARC, PA-RISC), the check fails the build until the backend translates.
+- Adding a row is a minor version; a value never changes.
+
+The set, by who gives it:
+
+| Error | Value | Given by |
+|---|---|---|
+| `RATIO_EPERM` | 1 | open (the OS forbids the backend). [ratio]: also ratio's own "submitted off a worker" |
+| `RATIO_ENOENT` | 2 | take (no data held); CANCEL's result (no such op) |
+| `RATIO_EINTR` | 4 | wait (a signal) |
+| `RATIO_EIO` | 5 | any op result or call, for a native error with no row here |
+| `RATIO_EBADF` | 9 | every driver call on a bad handle; push on a driver's fd; ops on a bad fd; ratio_close |
+| `RATIO_EAGAIN` | 11 | ACCEPT with no connection waiting; wait (OS short of resources); other ops that would block on a non-blocking fd |
+| `RATIO_ENOMEM` | 12 | open, push; any op the OS runs out of memory for |
+| `RATIO_EBUSY` | 16 | push (queue full), take (not reaped yet), wait (completion queue full) |
+| `RATIO_EEXIST` | 17 | push (the user's slot holds data) |
+| `RATIO_EINVAL` | 22 | open (entries), push (opcode, sizes, reserved users); ops with bad arguments |
+| `RATIO_EMFILE` | 24 | open (1024 drivers, fds at or above 2^20, out of fds); ACCEPT, socket helpers |
+| `RATIO_ENOSYS` | 38 | open (no usable backend) |
+| `RATIO_ETIME` | 62 | TIMEOUT, when it fires |
+| `RATIO_EALREADY` | 114 | CANCEL's result (the target is running) |
+| `RATIO_ECANCELED` | 125 | any op's result, once cancelled |
+| `RATIO_EACCES`, `RATIO_EISDIR`, `RATIO_ENFILE`, `RATIO_EFBIG`, `RATIO_ENOSPC`, `RATIO_ESPIPE`, `RATIO_EROFS` | 13, 21, 23, 27, 28, 29, 30 | READ, WRITE, CLOSE results, socket helpers |
+| `RATIO_EPIPE` | 32 | SEND, WRITE on a closed peer or pipe |
+| `RATIO_ENOTSOCK`, `RATIO_EMSGSIZE`, `RATIO_EOPNOTSUPP`, `RATIO_EAFNOSUPPORT`, `RATIO_EADDRINUSE`, `RATIO_EADDRNOTAVAIL`, `RATIO_ENETDOWN`, `RATIO_ENETUNREACH`, `RATIO_ECONNABORTED`, `RATIO_ECONNRESET`, `RATIO_ENOBUFS`, `RATIO_EISCONN`, `RATIO_ENOTCONN`, `RATIO_ETIMEDOUT`, `RATIO_ECONNREFUSED`, `RATIO_EHOSTUNREACH`, `RATIO_EINPROGRESS` | 88, 90, 95, 97 to 101, 103 to 107, 110, 111, 113, 115 | socket op results (ACCEPT, CONNECT, RECV, SEND, READABLE) and socket helpers |
+
+The per-call tables in [§9](#9-functions) list each call's own errors; op results may be any row.
+
+[ratio]: `src/sys.rt`'s `EAGAIN`, `EIO`, `EBUSY` and `EPERM` are these constants. Its `check` hands the value to `io::Error::from_raw_os_error`, whose meaning is the host's: right on Linux, and a binding on another OS translates `RATIO_E*` back to the host's number first.

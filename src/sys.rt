@@ -30,16 +30,18 @@ pub const AT_CURSOR: u64 = u64::MAX;
 /// The `user` of ops whose completion nobody waits for, such as cancels.
 pub const UNWATCHED: u64 = 0;
 
-/// The kernel's EAGAIN: ACCEPT found no connection waiting.
+// Errors are driver.h's RATIO_E* values, the same on every OS (sys/CONTRACT.md, "Errors").
+
+/// RATIO_EAGAIN: ACCEPT found no connection waiting.
 pub const EAGAIN: i32 = 11;
 
-/// The kernel's EIO, for a failure with no errno of its own.
+/// RATIO_EIO, for a failure with no error of its own.
 pub const EIO: i32 = 5;
 
-/// The kernel's EBUSY: the submission queue is full, or a worker's ring is already in use.
+/// RATIO_EBUSY: the submission queue is full, or a worker's ring is already in use.
 pub const EBUSY: i32 = 16;
 
-/// The kernel's EPERM: an op submitted off a runtime worker.
+/// RATIO_EPERM: an op submitted off a runtime worker.
 pub const EPERM: i32 = 1;
 
 #[repr(C)]

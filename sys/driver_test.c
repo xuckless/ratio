@@ -69,22 +69,22 @@ static const struct {
     size_t in_len;
     int32_t want, taken;
 } SINGLE[] = {
-    {"nop", {.opcode = RATIO_NOP}, NULL, 0, 0, -ENOENT},
+    {"nop", {.opcode = RATIO_NOP}, NULL, 0, 0, -RATIO_ENOENT},
     {"write to pipe", {.opcode = RATIO_WRITE, .offset = -1}, "hello", 5, 5, 0},
     {"read from pipe", {.opcode = RATIO_READ, .len = 16, .offset = -1}, NULL, 0, 5, 5},
-    {"read bad fd", {.opcode = RATIO_READ, .fd = -1, .len = 1, .offset = -1}, NULL, 0, -EBADF, 0},
+    {"read bad fd", {.opcode = RATIO_READ, .fd = -1, .len = 1, .offset = -1}, NULL, 0, -RATIO_EBADF, 0},
     // The secret passes through one buffer twice; the small read gets that buffer back.
     {"big write", {.opcode = RATIO_WRITE, .offset = -1}, secret, sizeof secret, sizeof secret, 0},
     {"big read", {.opcode = RATIO_READ, .len = sizeof secret, .offset = -1}, NULL, 0, sizeof secret, sizeof secret},
     {"small write", {.opcode = RATIO_WRITE, .offset = -1}, "abc", 3, 3, 0},
     {"small read in a reused buffer", {.opcode = RATIO_READ, .len = sizeof secret, .offset = -1}, NULL, 0, 3, 3},
-    {"failed read in a reused buffer", {.opcode = RATIO_READ, .fd = -1, .len = sizeof secret, .offset = -1}, NULL, 0, -EBADF, 0},
-    {"close bad fd", {.opcode = RATIO_CLOSE, .fd = 9999}, NULL, 0, -EBADF, -ENOENT},
-    {"timeout fires", {.opcode = RATIO_TIMEOUT}, (const char *)ONE_MS, sizeof ONE_MS, -ETIME, 0},
-    {"cancel nothing", {.opcode = RATIO_CANCEL, .addr = 12345}, NULL, 0, -ENOENT, -ENOENT},
+    {"failed read in a reused buffer", {.opcode = RATIO_READ, .fd = -1, .len = sizeof secret, .offset = -1}, NULL, 0, -RATIO_EBADF, 0},
+    {"close bad fd", {.opcode = RATIO_CLOSE, .fd = 9999}, NULL, 0, -RATIO_EBADF, -RATIO_ENOENT},
+    {"timeout fires", {.opcode = RATIO_TIMEOUT}, (const char *)ONE_MS, sizeof ONE_MS, -RATIO_ETIME, 0},
+    {"cancel nothing", {.opcode = RATIO_CANCEL, .addr = 12345}, NULL, 0, -RATIO_ENOENT, -RATIO_ENOENT},
     // The kernel reads off as a sockaddr for SEND; the driver must not pass it through.
-    {"send ignores offset", {.opcode = RATIO_SEND, .fd = -1, .offset = 0xdead0000}, "x", 1, -EBADF, 0},
-    {"read ignores addr", {.opcode = RATIO_READ, .addr = 0xdead0000, .len = 1, .fd = -1}, NULL, 0, -EBADF, 0},
+    {"send ignores offset", {.opcode = RATIO_SEND, .fd = -1, .offset = 0xdead0000}, "x", 1, -RATIO_EBADF, 0},
+    {"read ignores addr", {.opcode = RATIO_READ, .addr = 0xdead0000, .len = 1, .fd = -1}, NULL, 0, -RATIO_EBADF, 0},
 };
 
 static void single_ops(int64_t d) {
@@ -116,18 +116,18 @@ static void rejects(int64_t d) {
         size_t in_len;
         int want;
     } rows[] = {
-        {"unknown opcode", {.opcode = RATIO_OPCODES}, NULL, 0, -EINVAL},
-        {"timeout needs 16 bytes", {.user = 1, .opcode = RATIO_TIMEOUT}, sixteen, 8, -EINVAL},
-        {"data too large", {.user = 1, .opcode = RATIO_RECV, .len = RATIO_MAX_DATA + 1}, NULL, 0, -EINVAL},
-        {"user out of range", {.opcode = RATIO_RECV, .len = 1, .user = RATIO_MAX_HELD}, NULL, 0, -EINVAL},
-        {"input without bytes", {.user = 1, .opcode = RATIO_SEND}, NULL, 4, -EINVAL},
+        {"unknown opcode", {.opcode = RATIO_OPCODES}, NULL, 0, -RATIO_EINVAL},
+        {"timeout needs 16 bytes", {.user = 1, .opcode = RATIO_TIMEOUT}, sixteen, 8, -RATIO_EINVAL},
+        {"data too large", {.user = 1, .opcode = RATIO_RECV, .len = RATIO_MAX_DATA + 1}, NULL, 0, -RATIO_EINVAL},
+        {"user out of range", {.opcode = RATIO_RECV, .len = 1, .user = RATIO_MAX_HELD}, NULL, 0, -RATIO_EINVAL},
+        {"input without bytes", {.user = 1, .opcode = RATIO_SEND}, NULL, 4, -RATIO_EINVAL},
         // reap would swallow its completion as the driver's own notify read.
-        {"notify's user", {.opcode = RATIO_NOP, .user = UINT64_MAX}, NULL, 0, -EINVAL},
+        {"notify's user", {.opcode = RATIO_NOP, .user = UINT64_MAX}, NULL, 0, -RATIO_EINVAL},
         // The user the kernel sees for an op with data in slot 3.
-        {"tagged user", {.opcode = RATIO_NOP, .user = (1ull << 31) | 3}, NULL, 0, -EINVAL},
+        {"tagged user", {.opcode = RATIO_NOP, .user = (1ull << 31) | 3}, NULL, 0, -RATIO_EINVAL},
         // User 0 is the runtime's UNWATCHED: its data would hold slot 0 against the op keyed there.
-        {"input on user 0", {.opcode = RATIO_TIMEOUT}, sixteen, 16, -EINVAL},
-        {"output on user 0", {.opcode = RATIO_RECV, .len = 1}, NULL, 0, -EINVAL},
+        {"input on user 0", {.opcode = RATIO_TIMEOUT}, sixteen, 16, -RATIO_EINVAL},
+        {"output on user 0", {.opcode = RATIO_RECV, .len = 1}, NULL, 0, -RATIO_EINVAL},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         CHECK(rows[i].name, ratio_driver_push(d, &rows[i].op, rows[i].in, rows[i].in_len), rows[i].want);
@@ -138,7 +138,7 @@ static void rejects(int64_t d) {
     struct ratio_op nop = {.opcode = RATIO_NOP};
     int pushed = 0, r;
     while ((r = ratio_driver_push(d, &nop, NULL, 0)) == 0 && pushed < 4096) pushed++;
-    CHECK("queue full gives EBUSY", r == -EBUSY || pushed == 4096, 1);
+    CHECK("queue full gives EBUSY", r == -RATIO_EBUSY || pushed == 4096, 1);
     CHECK("queue holds its entries", pushed >= 8, 1);
     struct ratio_done done[16];
     for (int left = pushed; left > 0;) {
@@ -156,13 +156,13 @@ static void owns_data(int64_t d) {
     struct ratio_op write = {.user = 7, .opcode = RATIO_WRITE, .fd = pipe_fds[1], .offset = -1};
     CHECK("push write", ratio_driver_push(d, &write, (const uint8_t *)text, 3), 0);
     text[0] = 'X'; // after push: must not reach the pipe
-    CHECK("take before reap", ratio_driver_take(d, 7, NULL, 0), -EBUSY);
-    CHECK("second op in the slot", ratio_driver_push(d, &write, (const uint8_t *)text, 3), -EEXIST);
+    CHECK("take before reap", ratio_driver_take(d, 7, NULL, 0), -RATIO_EBUSY);
+    CHECK("second op in the slot", ratio_driver_push(d, &write, (const uint8_t *)text, 3), -RATIO_EEXIST);
     ratio_driver_wait(d, 1);
     struct ratio_done done[4];
     CHECK("write completes", ratio_driver_reap(d, done, 4), 1);
     CHECK("take after reap", ratio_driver_take(d, 7, NULL, 0), 0);
-    CHECK("take twice", ratio_driver_take(d, 7, NULL, 0), -ENOENT);
+    CHECK("take twice", ratio_driver_take(d, 7, NULL, 0), -RATIO_ENOENT);
     char got[4] = {0};
     CHECK("pipe has the bytes", read(pipe_fds[0], got, 3), 3);
     CHECK("bytes as pushed", memcmp(got, "abc", 3), 0);
@@ -174,7 +174,7 @@ static void owns_data(int64_t d) {
     };
     int32_t results[2], taken[2];
     run(d, calls, 2, results, taken);
-    CHECK("cancelled read", results[0], -ECANCELED);
+    CHECK("cancelled read", results[0], -RATIO_ECANCELED);
     CHECK("cancel finds it", results[1], 0);
     CHECK("cancelled read frees on take", taken[0], 0);
 
@@ -190,13 +190,13 @@ static void owns_data(int64_t d) {
         ratio_driver_wait(d, 1);
         CHECK("only the nop completes", ratio_driver_reap(d, done, 4), 1);
         CHECK("nop's user", done[0].user, 5);
-        CHECK("take after the nop", ratio_driver_take(d, 5, NULL, 0), -EBUSY);
+        CHECK("take after the nop", ratio_driver_take(d, 5, NULL, 0), -RATIO_EBUSY);
         CHECK("cancel the read by its user", ratio_driver_push(d, &cancel, NULL, 0), 0);
         for (int left = 2; left > 0;) {
             ratio_driver_wait(d, 1);
             int got = ratio_driver_reap(d, done, 4);
             for (int i = 0; i < got; i++) {
-                if (done[i].user == 5) CHECK("read cancelled", done[i].result, -ECANCELED);
+                if (done[i].user == 5) CHECK("read cancelled", done[i].result, -RATIO_ECANCELED);
                 if (done[i].user == 0) CHECK("cancel finds the read", done[i].result, 0);
             }
             left -= got;
@@ -216,10 +216,10 @@ static void unwatched_beside_slot_zero(int64_t d) {
         size_t in_len;
         int32_t push, result, taken;
     } rows[] = {
-        {"unwatched timeout", {.opcode = RATIO_TIMEOUT}, ONE_MS, sizeof ONE_MS, -EINVAL, 0, 0},
+        {"unwatched timeout", {.opcode = RATIO_TIMEOUT}, ONE_MS, sizeof ONE_MS, -RATIO_EINVAL, 0, 0},
         {"keyed read in slot 0", {.user = 1ull << 32, .opcode = RATIO_READ, .len = 8, .offset = -1}, NULL, 0, 0, 3, 3},
-        {"unwatched nop", {.opcode = RATIO_NOP}, NULL, 0, 0, 0, -ENOENT},
-        {"keyed timeout in slot 1", {.user = 1ull << 32 | 1, .opcode = RATIO_TIMEOUT}, ONE_MS, sizeof ONE_MS, 0, -ETIME, 0},
+        {"unwatched nop", {.opcode = RATIO_NOP}, NULL, 0, 0, 0, -RATIO_ENOENT},
+        {"keyed timeout in slot 1", {.user = 1ull << 32 | 1, .opcode = RATIO_TIMEOUT}, ONE_MS, sizeof ONE_MS, 0, -RATIO_ETIME, 0},
     };
     enum { N = sizeof rows / sizeof *rows };
     int left = 0;
@@ -263,7 +263,7 @@ static void tcp_round_trip(int64_t d) {
     struct call accept = {.op = {.opcode = RATIO_ACCEPT, .fd = listener}};
     int32_t results[4], taken[4];
     run(d, &accept, 1, results, taken);
-    CHECK("accept with no connection", results[0], -EAGAIN);
+    CHECK("accept with no connection", results[0], -RATIO_EAGAIN);
 
     // The kernel race this layout avoids (ISSUES.md, kernel 1): one waiter (user 9) is
     // cancelled while another waits, and the connection lands in the same submit.
@@ -290,7 +290,7 @@ static void tcp_round_trip(int64_t d) {
         }
         left -= got;
     }
-    CHECK("cancelled waiter", raced[9], -ECANCELED);
+    CHECK("cancelled waiter", raced[9], -RATIO_ECANCELED);
     CHECK("other waiter wakes", raced[1] > 0, 1);
     CHECK("connect", raced[2], 0);
     CHECK("cancel finds the waiter", raced[3], 0);
@@ -342,7 +342,7 @@ static void notify_wakes_wait(int64_t d) {
         pthread_t thread;
         pthread_create(&thread, NULL, notify_later, &d);
         int r = ratio_driver_wait(d, 1);
-        CHECK(rows[i].name, r >= 0 || r == -EINTR, 1);
+        CHECK(rows[i].name, r >= 0 || r == -RATIO_EINTR, 1);
         struct ratio_done done[16];
         CHECK("notify is not a completion", ratio_driver_reap(d, done, 16), 0);
         pthread_join(thread, NULL);
@@ -362,11 +362,11 @@ static void *intrude(void *driver) {
     int64_t d = *(int64_t *)driver;
     struct ratio_op nop = {.opcode = RATIO_NOP};
     struct ratio_done done[1];
-    CHECK("push from another thread", ratio_driver_push(d, &nop, NULL, 0), -EBADF);
-    CHECK("wait from another thread", ratio_driver_wait(d, 0), -EBADF);
-    CHECK("reap from another thread", ratio_driver_reap(d, done, 1), -EBADF);
-    CHECK("take from another thread", ratio_driver_take(d, 0, NULL, 0), -EBADF);
-    CHECK("close from another thread", ratio_driver_close(d), -EBADF);
+    CHECK("push from another thread", ratio_driver_push(d, &nop, NULL, 0), -RATIO_EBADF);
+    CHECK("wait from another thread", ratio_driver_wait(d, 0), -RATIO_EBADF);
+    CHECK("reap from another thread", ratio_driver_reap(d, done, 1), -RATIO_EBADF);
+    CHECK("take from another thread", ratio_driver_take(d, 0, NULL, 0), -RATIO_EBADF);
+    CHECK("close from another thread", ratio_driver_close(d), -RATIO_EBADF);
     CHECK("notify from another thread", ratio_driver_notify(d), 0);
     return NULL;
 }
@@ -397,19 +397,19 @@ static void handles(int64_t d) {
     struct ratio_op nop = {.opcode = RATIO_NOP};
     int64_t made_up[] = {-1, 0x7fffffff, (int64_t)0xffff << 32};
     for (size_t i = 0; i < sizeof made_up / sizeof *made_up; i++) {
-        CHECK("made-up handle push", ratio_driver_push(made_up[i], &nop, NULL, 0), -EBADF);
-        CHECK("made-up handle notify", ratio_driver_notify(made_up[i]), -EBADF);
+        CHECK("made-up handle push", ratio_driver_push(made_up[i], &nop, NULL, 0), -RATIO_EBADF);
+        CHECK("made-up handle notify", ratio_driver_notify(made_up[i]), -RATIO_EBADF);
     }
 
     int64_t other = ratio_driver_open(8);
     CHECK("open another", other >= 0, 1);
     CHECK("close it", ratio_driver_close(other), 0);
-    CHECK("closed handle push", ratio_driver_push(other, &nop, NULL, 0), -EBADF);
-    CHECK("closed handle notify", ratio_driver_notify(other), -EBADF);
-    CHECK("closed twice", ratio_driver_close(other), -EBADF);
+    CHECK("closed handle push", ratio_driver_push(other, &nop, NULL, 0), -RATIO_EBADF);
+    CHECK("closed handle notify", ratio_driver_notify(other), -RATIO_EBADF);
+    CHECK("closed twice", ratio_driver_close(other), -RATIO_EBADF);
     int64_t again = ratio_driver_open(8);
     CHECK("reopen", again >= 0, 1);
-    CHECK("stale handle after reuse", ratio_driver_push(other, &nop, NULL, 0), -EBADF);
+    CHECK("stale handle after reuse", ratio_driver_push(other, &nop, NULL, 0), -RATIO_EBADF);
     CHECK("close reopened", ratio_driver_close(again), 0);
 }
 
@@ -455,19 +455,19 @@ static void driver_fds(void) {
                     snprintf(name, sizeof name, "%s, %s", rows[i].name, pusher == k ? "own" : "other's");
                     struct ratio_op op = rows[i].op;
                     op.fd = fds[k][f];
-                    CHECK(name, ratio_driver_push(d[pusher], &op, NULL, 0), -EBADF);
+                    CHECK(name, ratio_driver_push(d[pusher], &op, NULL, 0), -RATIO_EBADF);
                 }
             }
         }
     }
     for (int k = 0; k < 2; k++) {
         for (int f = 0; f < n[k]; f++) {
-            CHECK("ratio_close driver fd", ratio_close(fds[k][f]), -EBADF);
+            CHECK("ratio_close driver fd", ratio_close(fds[k][f]), -RATIO_EBADF);
             CHECK("driver fd still open", fcntl(fds[k][f], F_GETFD) >= 0, 1);
         }
         CHECK("notify after", ratio_driver_notify(d[k]), 0);
         int r = ratio_driver_wait(d[k], 1);
-        CHECK("notify still wakes", r >= 0 || r == -EINTR, 1);
+        CHECK("notify still wakes", r >= 0 || r == -RATIO_EINTR, 1);
         struct call nop = {.op = {.opcode = RATIO_NOP}};
         int32_t result = 1, taken;
         run(d[k], &nop, 1, &result, &taken);
@@ -480,7 +480,7 @@ static void driver_fds(void) {
     CHECK("close op on a caller's fd", result, 0);
     spare = dup(pipe_fds[0]);
     CHECK("ratio_close on a caller's fd", ratio_close(spare), 0);
-    CHECK("ratio_close twice", ratio_close(spare), -EBADF);
+    CHECK("ratio_close twice", ratio_close(spare), -RATIO_EBADF);
     for (int k = 0; k < 2; k++) CHECK("close driver-fd driver", ratio_driver_close(d[k]), 0);
 }
 
@@ -513,7 +513,7 @@ static void *hammer(void *unused) {
     while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
         for (int i = 0; i < OWNERS; i++) {
             int r = ratio_driver_notify(__atomic_load_n(&published[i], __ATOMIC_RELAXED));
-            if (r != 0 && r != -EBADF) CHECK("notify during close", r, 0);
+            if (r != 0 && r != -RATIO_EBADF) CHECK("notify during close", r, 0);
         }
     }
     return NULL;

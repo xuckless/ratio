@@ -83,7 +83,7 @@ static void *notifier(void *unused) {
     (void)unused;
     for (unsigned i = 0;; i++) {
         int r = ratio_driver_notify(__atomic_load_n(&current, __ATOMIC_RELAXED));
-        EXPECT(r == 0 || r == -EBADF);
+        EXPECT(r == 0 || r == -RATIO_EBADF);
         if (i % 8 == 0) nanosleep(&(struct timespec){0, 50000}, NULL);
     }
     return NULL;
@@ -162,7 +162,7 @@ static void drain(int64_t d, const int *fds) {
         // the model can't tell which op of a user completed first: so try every one.
         for (size_t u = 0; u < NUSERS; u++) {
             int r = model[u].data == NONE ? 0 : ratio_driver_take(d, USERS[u].user, NULL, 0);
-            EXPECT(r >= 0 || (r == -EBUSY && model[u].data == IN_FLIGHT));
+            EXPECT(r >= 0 || (r == -RATIO_EBUSY && model[u].data == IN_FLIGHT));
             if (r >= 0) model[u].data = NONE;
         }
         if (!left) return;
@@ -236,9 +236,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                       (opcode == RATIO_TIMEOUT && data_len != 16) || (output && op.len > RATIO_MAX_DATA);
             int own = op.fd == fds[8] || op.fd == fds[9] ||
                       (opcode == RATIO_CLOSE && (op.fd == fds[10] || op.fd == fds[11]));
-            EXPECT((r == -EBADF) == own);
-            EXPECT(own || (r == -EINVAL) == bad);
-            EXPECT(r == 0 || r == -EBUSY || r == -EEXIST || r == -EINVAL || r == -EBADF);
+            EXPECT((r == -RATIO_EBADF) == own);
+            EXPECT(own || (r == -RATIO_EINVAL) == bad);
+            EXPECT(r == 0 || r == -RATIO_EBUSY || r == -RATIO_EEXIST || r == -RATIO_EINVAL || r == -RATIO_EBADF);
             if (r == 0) {
                 model[u].in_flight++;
                 if (input || output) {
@@ -247,7 +247,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     model[u].len = input ? data_len : (size_t)op.len;
                 }
             }
-            if (r == -EEXIST) {
+            if (r == -RATIO_EEXIST) {
                 int held = 0;
                 for (size_t v = 0; v < NUSERS; v++) held |= (uint32_t)USERS[v].user == (uint32_t)op.user && model[v].data != NONE;
                 EXPECT(held && (input || output));
@@ -256,7 +256,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
         case 2: { // wait: 1 only with the notifier to end it
             int r = ratio_driver_wait(d, (uint32_t)next(&in, 1) % 2);
-            EXPECT(r >= 0 || r == -EINTR || r == -EBUSY);
+            EXPECT(r >= 0 || r == -RATIO_EINTR || r == -RATIO_EBUSY);
             break;
         }
         case 3:
@@ -267,19 +267,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             uint8_t out[64];
             size_t out_len = (size_t)next(&in, 1) % (sizeof out + 1);
             int r = ratio_driver_take(d, USERS[u].user, next(&in, 1) % 4 ? out : NULL, out_len);
-            EXPECT(r == -ENOENT || r == -EBUSY || (r >= 0 && (size_t)r <= out_len));
+            EXPECT(r == -RATIO_ENOENT || r == -RATIO_EBUSY || (r >= 0 && (size_t)r <= out_len));
             if (r >= 0) {
                 EXPECT(model[u].data != NONE);
                 model[u].data = NONE;
             }
-            if (r == -ENOENT) EXPECT(model[u].data == NONE);
-            if (r == -EBUSY) EXPECT(model[u].data == IN_FLIGHT);
+            if (r == -RATIO_ENOENT) EXPECT(model[u].data == NONE);
+            if (r == -RATIO_EBUSY) EXPECT(model[u].data == IN_FLIGHT);
             if (model[u].data == REAPED) EXPECT(r >= 0);
             break;
         }
         case 5: // notify, and ratio_close, which must refuse either driver's fds
             EXPECT(ratio_driver_notify(d) == 0);
-            EXPECT(ratio_close(fds[8 + next(&in, 1) % 4]) == -EBADF);
+            EXPECT(ratio_close(fds[8 + next(&in, 1) % 4]) == -RATIO_EBADF);
             break;
         case 6: { // stale and made-up handles
             int64_t handles[] = {stale, -1, (int64_t)next(&in, 8), d + (1ll << 32), d + 1};
@@ -287,13 +287,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             struct ratio_op nop = {.opcode = RATIO_NOP};
             struct ratio_done done[1];
             if (h == d) break;
-            EXPECT(ratio_driver_push(h, &nop, NULL, 0) == -EBADF);
-            EXPECT(ratio_driver_wait(h, 0) == -EBADF);
-            EXPECT(ratio_driver_reap(h, done, 1) == -EBADF);
-            EXPECT(ratio_driver_take(h, 0, NULL, 0) == -EBADF);
+            EXPECT(ratio_driver_push(h, &nop, NULL, 0) == -RATIO_EBADF);
+            EXPECT(ratio_driver_wait(h, 0) == -RATIO_EBADF);
+            EXPECT(ratio_driver_reap(h, done, 1) == -RATIO_EBADF);
+            EXPECT(ratio_driver_take(h, 0, NULL, 0) == -RATIO_EBADF);
             int n = ratio_driver_notify(h);
-            EXPECT(n == -EBADF || n == 0);
-            EXPECT(ratio_driver_close(h) == -EBADF);
+            EXPECT(n == -RATIO_EBADF || n == 0);
+            EXPECT(ratio_driver_close(h) == -RATIO_EBADF);
             break;
         }
         case 7: { // feed or empty the fds so ops complete
@@ -310,7 +310,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (leaked + held > (1u << 30)) drain(d, fds);
             else leaked += held;
             EXPECT(ratio_driver_close(d) == 0);
-            EXPECT(ratio_driver_close(d) == -EBADF);
+            EXPECT(ratio_driver_close(d) == -RATIO_EBADF);
             stale = d;
             memset(model, 0, sizeof model);
             cancels_in_flight = 0;
