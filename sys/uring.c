@@ -135,12 +135,12 @@ struct ratio_driver {
 
 // Handles: generation << 32 | slot. A slot's fields change only under `table_lock`,
 // and `owner` is written last on open and first on close, so a thread that reads its
-// own tag there may use the driver without the lock: only it can close it.
+// own id there may use the driver without the lock: only it can close it.
 #define DRIVERS 1024
 static struct {
     struct ratio_driver *driver;
     uint32_t generation;
-    const void *owner;
+    uint64_t owner; // the owner thread's id; 0: none
 } table[DRIVERS];
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -161,15 +161,23 @@ static void flip_driver_fds(const struct ratio_driver *d) {
     driver_fds[d->event_fd / 64] ^= UINT64_C(1) << (d->event_fd % 64);
 }
 
-// A tag unique among live threads: the address of a thread-local.
-static _Thread_local char thread_tag;
+// Thread ids: 1, 2, ... from a process-wide counter, each given once, so a thread that
+// starts after another exits never inherits its drivers. 64 bits never wrap.
+static uint64_t last_thread_id;
+static _Thread_local uint64_t thread_id;
+
+// The calling thread's id, given on its first call.
+static uint64_t self(void) {
+    if (!thread_id) thread_id = __atomic_add_fetch(&last_thread_id, 1, __ATOMIC_RELAXED);
+    return thread_id;
+}
 
 // axiom: a driver for this handle owned by the calling thread, or NULL.
 static struct ratio_driver *owned(int64_t handle) {
     if (handle < 0) return NULL;
     uint32_t slot = (uint32_t)handle, generation = (uint32_t)((uint64_t)handle >> 32);
     if (slot >= DRIVERS) return NULL;
-    if (__atomic_load_n(&table[slot].owner, __ATOMIC_ACQUIRE) != &thread_tag) return NULL;
+    if (__atomic_load_n(&table[slot].owner, __ATOMIC_ACQUIRE) != self()) return NULL;
     if (table[slot].generation != generation) return NULL;
     return table[slot].driver;
 }
@@ -276,7 +284,7 @@ int64_t ratio_driver_open(uint32_t entries) {
         table[slot].driver = d;
         // 1 ..= INT32_MAX, so the handle stays non-negative.
         table[slot].generation = table[slot].generation % INT32_MAX + 1;
-        __atomic_store_n(&table[slot].owner, &thread_tag, __ATOMIC_RELEASE);
+        __atomic_store_n(&table[slot].owner, self(), __ATOMIC_RELEASE);
         handle = (int64_t)((uint64_t)table[slot].generation << 32 | slot);
         break;
     }
@@ -290,7 +298,7 @@ int ratio_driver_close(int64_t handle) {
     if (!d) return -EBADF;
     pthread_mutex_lock(&table_lock);
     uint32_t slot = (uint32_t)handle;
-    __atomic_store_n(&table[slot].owner, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&table[slot].owner, 0, __ATOMIC_RELEASE);
     table[slot].driver = NULL;
     flip_driver_fds(d);
     destroy(d);

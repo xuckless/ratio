@@ -41,7 +41,7 @@ Errors are negative `errno` values of the host's `<errno.h>` ([uring]: as the ke
 | Version | Change |
 |---|---|
 | 1.0 | First version. |
-| 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. |
+| 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). |
 
 ## 3. Types
 
@@ -78,7 +78,8 @@ A driver handle is an `int64_t`.
 | `ratio_close`, `ratio_tcp_*`, `ratio_local_port` | any thread | - |
 
 - A driver has one owner for its life. There is no hand-off: to move work between threads, open a driver on each.
-- The owner must close its driver before the thread exits. [uring]: ownership is the address of a thread-local, so a driver whose owner exited leaks its slot, and a later thread whose thread-local lands at the same address would pass the owner check.
+- Ownership is a thread id unique for the life of the process, never an address or an OS thread id that may be reused: a thread that starts after the owner exits never passes the owner check (driver_test: "open on a thread that exits"). [uring]: a 64-bit id from a process-wide counter, given to each thread at its first call.
+- The owner must close its driver before the thread exits. A driver whose owner exited is never closed: it holds its slot, its fds and its held data until the process exits, and every owner-only call on it gives -EBADF. `notify` on it still gives 0. The driver does not close it at thread exit: a thread-exit hook would run inside a library that may be unloaded, and the binding knows its threads' lifetimes better.
 - `notify` racing `close` is safe: both take the process-wide table lock, and `notify` checks the generation under it, so it never writes to a closed or reused fd.
 
 ## 6. Memory and buffers

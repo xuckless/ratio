@@ -371,9 +371,23 @@ static void *intrude(void *driver) {
     return NULL;
 }
 
+// Opens a driver and exits without closing it.
+static void *open_and_exit(void *driver) {
+    *(int64_t *)driver = ratio_driver_open(8);
+    return NULL;
+}
+
 static void handles(int64_t d) {
     pthread_t thread;
     pthread_create(&thread, NULL, intrude, &d);
+    pthread_join(thread, NULL);
+    // An owner that exited leaves its driver open and owned by nobody: a new thread,
+    // likely on the dead one's stack and thread-locals, must not inherit it.
+    int64_t orphan = -1;
+    pthread_create(&thread, NULL, open_and_exit, &orphan);
+    pthread_join(thread, NULL);
+    CHECK("open on a thread that exits", orphan >= 0, 1);
+    pthread_create(&thread, NULL, intrude, &orphan);
     pthread_join(thread, NULL);
     // The notify above left a wake pending; use it up.
     ratio_driver_wait(d, 1);
