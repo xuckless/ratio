@@ -75,6 +75,19 @@ static const uint32_t SETUP_FLAGS[] = {
     0,
 };
 
+// Op buffers come in size classes: class k holds 2^(MIN_SHIFT + k) bytes, up to
+// RATIO_MAX_DATA. take keeps up to SPARE_BYTES of them per driver for push to reuse,
+// which saves a malloc and a free per op. Only ops already reaped give theirs back.
+#define MIN_SHIFT 6
+#define CLASSES 21
+#define SPARE_BYTES (4u << 20)
+_Static_assert((size_t)1 << (MIN_SHIFT + CLASSES - 1) == RATIO_MAX_DATA, "the last class fits the largest op");
+
+// The class whose buffers fit `len` bytes.
+static unsigned class_of(size_t len) {
+    return len <= (1u << MIN_SHIFT) ? 0 : 64 - __builtin_clzll(len - 1) - MIN_SHIFT;
+}
+
 // The bytes of one op with data, until take frees them. Indexed by the low
 // 32 bits of the op's user value.
 struct held {
@@ -111,6 +124,10 @@ struct ratio_driver {
 
     struct held *held;
     size_t held_cap;
+
+    // Freed buffers by size class, linked through their first bytes, for push to reuse.
+    void *spare[CLASSES];
+    size_t spare_bytes;
 };
 
 // Handles: generation << 32 | slot. A slot's fields change only under `table_lock`,
@@ -170,9 +187,16 @@ static int sys_enter(int fd, uint32_t submit, uint32_t min_complete, uint32_t fl
     return n < 0 ? -errno : (int)n;
 }
 
-// Unmaps and closes what open made. Held buffers leak, though their list doesn't:
-// the kernel may still use them after the ring is closed.
+// Unmaps and closes what open made, and frees the spare buffers. Held buffers leak,
+// though their list doesn't: the kernel may still use them after the ring is closed.
 static void destroy(struct ratio_driver *d) {
+    for (unsigned k = 0; k < CLASSES; k++) {
+        while (d->spare[k]) {
+            void *next = *(void **)d->spare[k];
+            free(d->spare[k]);
+            d->spare[k] = next;
+        }
+    }
     free(d->held);
     if (d->sqes && d->sqes != MAP_FAILED) munmap(d->sqes, d->sqes_size);
     if (d->ring && d->ring != MAP_FAILED) munmap(d->ring, d->ring_size);
@@ -342,9 +366,14 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
     struct io_uring_sqe *sqe = next_sqe(d);
     if (!sqe) return -EBUSY;
     if (held) {
-        // malloc(0) may return NULL; one byte keeps "bytes != NULL" meaning "in use".
-        uint8_t *bytes = malloc(len ? len : 1);
-        if (!bytes) return -ENOMEM;
+        unsigned k = class_of(len);
+        uint8_t *bytes = d->spare[k];
+        if (bytes) {
+            d->spare[k] = *(void **)bytes;
+            d->spare_bytes -= (size_t)1 << (MIN_SHIFT + k);
+        } else if (!(bytes = malloc((size_t)1 << (MIN_SHIFT + k)))) {
+            return -ENOMEM;
+        }
         if (input && len) memcpy(bytes, data, len);
         *held = (struct held){.user = op->user, .bytes = bytes, .len = len, .output = kind == OUT_LEN};
         sqe->addr = (uint64_t)(uintptr_t)bytes;
@@ -435,7 +464,15 @@ int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_le
     if (!held->reaped) return -EBUSY;
     size_t n = held->output ? (out_len < held->len ? out_len : held->len) : 0;
     if (n && out) memcpy(out, held->bytes, n);
-    free(held->bytes);
+    unsigned k = class_of(held->len);
+    size_t size = (size_t)1 << (MIN_SHIFT + k);
+    if (d->spare_bytes + size <= SPARE_BYTES) {
+        *(void **)held->bytes = d->spare[k];
+        d->spare[k] = held->bytes;
+        d->spare_bytes += size;
+    } else {
+        free(held->bytes);
+    }
     *held = (struct held){0};
     return out ? (int)n : 0;
 }

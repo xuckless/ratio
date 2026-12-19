@@ -60,7 +60,7 @@ Each cell is ratio / epoll, medians of 5. Latency is in µs.
 
 - **Where ratio ties.** 64-byte throughput, at every connection count and both worker counts. Neither server is saturated here (one worker uses about 0.55 of a core, the client about 3.6 of its 8 threads): the cost is in the kernel's per-packet loopback path, which runs mostly in the sender's system calls. This row measures the client and the kernel, not the servers.
 - **Where ratio is ahead.** One connection, 1 worker, 16 KB: 1735 against 1326 MB/s, but ratio uses 0.78 of a core to epoll's 0.37. This is a single-connection ping-pong case where the server mostly waits on the client, and ratio's extra CPU doesn't hurt it; it doesn't show ratio being cheaper.
-- **Where ratio is behind, 1 worker.** At 16 KB and 200 KB with 64 or 512 connections both servers saturate their one core, and ratio moves 38–56% of epoll's bytes (the same as before the scheduler fix, which changes nothing with one worker). So ratio spends about twice epoll's CPU per byte echoed. This is not profiled (`perf` can't open events on this machine, `perf_event_paranoid` is 2), but per 4096-byte chunk ratio does several things epoll doesn't: the driver `malloc`s and `memcpy`s each send's bytes into its own buffer and copies each receive's bytes back out (`sys/uring.c`, `push` and `take`); `write_all` drains the sent prefix out of the `Vec` and the example resizes it back; and each read or write is a task wake-up through the run queue and its locks rather than a direct call.
+- **Where ratio is behind, 1 worker.** At 16 KB and 200 KB with 64 or 512 connections both servers saturate their one core, and ratio moves 38–56% of epoll's bytes (the same as before the scheduler fix, which changes nothing with one worker). So ratio spends about twice epoll's CPU per byte echoed. This is not profiled (`perf` can't open events on this machine, `perf_event_paranoid` is 2), but per 4096-byte chunk ratio does several things epoll doesn't: the driver `memcpy`s each send's bytes into its own buffer and copies each receive's bytes back out (`sys/uring.c`, `push` and `take`; it no longer `malloc`s per op, see below); `write_all` drains the sent prefix out of the `Vec` and the example resizes it back; and each read or write is a task wake-up through the run queue and its locks rather than a direct call.
 - **Where ratio is behind, 28 workers.** 40–56% of epoll's bytes, at 18–20 cores against epoll's 7. Most of ratio's threads' samples are in the ring's wait; the rest are task work and contended locks (the run queues against thieves, and the `Idle` lock in `wake_one`). See the next section.
 - **Latency.** Single connection: ratio's p50 is close to epoll's at 64 B and 16 KB (17 against 17 µs, 29 against 28 µs on 1 worker) but 1.6× it at 200 KB (128 against 80 µs). With many connections, latency is queueing behind the slower server, and tracks throughput.
 - **Caveat at 28 workers.** Server and client share the 28 hardware threads, and epoll's client uses up to 7 cores, so epoll's numbers there may be partly client-bound. That only understates the gap. The machine also has two states at 28 workers: in hand runs outside the sweep, the same point (64 × 16 KB) gave ratio about 10200 MB/s and epoll about 17000, then both dropped to about half (5100 and 10400) in the next pair. The sweep ran in the slower state for both. Compare ratio with epoll within one table, not across runs.
@@ -90,7 +90,26 @@ The fix, after tokio's scheduler (the protocol and why it loses no wake are in t
 - A worker out of tasks first submits and reaps its ring without blocking; that usually gives it a task, and it costs no shared lock. Only then does it park, and a parked worker blocks in the ring unless it sees stealable work.
 - Each queue's length is an atomic written under the queue's lock, so looking for work reads 28 words instead of taking 28 locks.
 
-What is left at 28 workers is mostly in the per-byte cost (as with one worker), plus lock contention: tasks still move when a worker gets two ready at once and a sleeper steals one, and every such wake takes the `Idle` lock. A LIFO slot for the task woken last, a lock-free check before `wake_one`, and the driver's global `table_lock` in `ratio_driver_notify` are the next things to try.
+What is left at 28 workers is mostly in the per-byte cost (as with one worker), plus lock contention: tasks still move when a worker gets two ready at once and a sleeper steals one, and every such wake takes the `Idle` lock. A LIFO slot for the task woken last and a lock-free check before `wake_one` are the next things to try; the driver's `table_lock` in `ratio_driver_notify` was tried and isn't one (next section).
+
+## Driver per-op costs: one small gain, two non-causes
+
+Three suspected costs in `sys/uring.c`, each measured with ratio built before and after the change from the same runtime source, alternating with epoll, throughput only, 5 runs, medians (MB/s):
+
+| point | before | after | epoll |
+|---|---:|---:|---:|
+| 1 worker, 64 × 16 KB | 2087 | 2188 (+5%) | 3848 |
+| 1 worker, 512 × 200 KB | 1369 | 1396 (+2%) | 3644 |
+| 28 workers, 64 × 16 KB | 4247 | 4236 (0%) | 9746 |
+| 28 workers, 512 × 200 KB | 3653 | 3720 (+2%) | 10869 |
+
+Another job shared the machine during these runs, so the absolute numbers sit below the tables above; compare within a row. An earlier run on a quieter machine gave the same picture (1 worker: 2209 → 2278 and 1415 → 1448; 28 workers: 4977 → 5023 and 4502 → 4528).
+
+- **Kept: buffer reuse.** `push` took a `malloc` per op with data and `take` a `free`. Now buffers come in power-of-two size classes (64 B to 64 MB) and `take` keeps up to 4 MB of freed ones per driver for `push` to reuse. Only a reaped op's buffer goes back, so the kernel never holds a reused one; the copies in and out stay, since they are the safety boundary. +2–5% with one worker, noise with 28. `take` already copies only the bytes that arrived: `op.rt` passes `&mut bytes[..arrived]`.
+- **Dropped: a lock-free `notify`.** A version that counted notifies into the slot with a CAS on a generation|live|count word (close cleared live and waited for the count to drain) measured within ±0.5% of the locked one at every point, so the global lock isn't contended enough to matter, and the lock stays.
+- **Nothing to do: batching.** `push` never enters the kernel; only `wait` does, once per worker loop with everything queued since, so submissions were already batched.
+
+So the driver is not where ratio's 2× CPU per byte goes. What's left is in the runtime: a task wake-up through the run queue per 4 KB read or write, and `write_all`'s `Vec` drain and the example's resize.
 
 ## Notes
 
