@@ -93,21 +93,31 @@ impl TcpStream {
         let (written, buffer) = self.write(buffer).await;
         // Usually one write sends it all. After a short one, the rest goes from a copy.
         let mut rest = match written {
-            Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buffer),
-            Ok(count) => buffer[count..].to_vec(),
+            Ok(count) => unsent(&buffer, count),
             Err(error) => return (Err(error), buffer),
         };
-        while !rest.is_empty() {
-            let (written, left) = self.write(rest).await;
-            rest = left;
-            match written {
-                Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buffer),
-                Ok(count) => drop(rest.drain(..count)),
-                Err(error) => return (Err(error), buffer),
+        loop {
+            let Some(left) = rest else { return (Err(io::ErrorKind::WriteZero.into()), buffer) };
+            if left.is_empty() {
+                return (Ok(()), buffer);
             }
+            let (written, left) = self.write(left).await;
+            rest = match written {
+                Ok(count) => unsent(&left, count),
+                Err(error) => return (Err(error), buffer),
+            };
         }
-        (Ok(()), buffer)
     }
+}
+
+/// What `write_all` still has to send after a write of `rest` sent `count` bytes of it, or
+/// `None` for a zero write: sending the same bytes again could give 0 forever.
+#[total]
+pub fn unsent(rest: &[u8], count: usize) -> Option<Vec<u8>>
+    requires { count ≤ length rest.now }
+    ensures { elim result [ Some left ↦ (0 < count) × (length left ≡ length rest.now - count) | None ↦ count ≡ 0 ] }
+{
+    if count == 0 { None } else { Some(rest[count..].to_vec()) }
 }
 
 /// Sends or receives `buffer`. The count is clamped to the buffer the op gives back,
