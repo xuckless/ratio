@@ -7,10 +7,11 @@
 #
 # Sanitizers: make test OUT=build/san CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
 # Or with no make at all, on Linux:
-#   cc -std=c11 -O2 -fPIC -c uring.c version.c && ar rcs libratio_driver.a uring.o version.o
+#   cc -std=c11 -O2 -fPIC -c uring.c common.c posix.c version.c && ar rcs libratio_driver.a *.o
 #
-# The backend is chosen by OS. kqueue.c and iocp.c are slots for backends not
-# written yet (CONTRACT.md, "Writing a backend").
+# The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and the BSDs. iocp.c
+# is a slot for a backend not written yet (CONTRACT.md, "Writing a backend"). common.c
+# is every backend's, posix.c every one's but IOCP's.
 
 UNAME := $(shell uname -s)
 BACKEND_Linux := uring.c
@@ -30,12 +31,12 @@ CFLAGS ?= -O2 -g
 WARN := -std=c11 -Wall -Wextra -Werror
 OUT ?= build
 FUZZ_TIME ?= 60
-SRCS := $(BACKEND) version.c
+SRCS := $(BACKEND) common.c $(if $(findstring iocp,$(BACKEND)),,posix.c) version.c
 OBJS := $(SRCS:%.c=$(OUT)/%.o)
 
 all: $(OUT)/libratio_driver.a $(OUT)/libratio_driver.so
 
-$(OUT)/%.o: %.c driver.h | $(OUT)
+$(OUT)/%.o: %.c driver.h common.h | $(OUT)
 	$(CC) $(WARN) $(CFLAGS) -fPIC -c $< -o $@
 
 $(OUT)/libratio_driver.a: $(OBJS)
@@ -51,7 +52,7 @@ test: $(OUT)/driver_test
 	$(OUT)/driver_test
 
 # libFuzzer needs clang. Leak checks are off: close leaks in-flight ops' data by design.
-$(OUT)/driver_fuzz: driver_fuzz.c $(SRCS) driver.h | $(OUT)
+$(OUT)/driver_fuzz: driver_fuzz.c $(SRCS) driver.h common.h | $(OUT)
 	$(FUZZ_CC) -std=c11 -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -pthread \
 		driver_fuzz.c $(SRCS) -o $@
 

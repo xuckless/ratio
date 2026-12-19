@@ -5,14 +5,15 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 # libratio_driver: the OS driver as a standalone C library, with no Rattle in it.
 # The only C in ratio, and the only code that makes syscalls. CONTRACT.md specifies it.
-# The backend is chosen by OS; kqueue.c and iocp.c are slots for backends not written yet.
+# The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and FreeBSD; iocp.c is a
+# slot for a backend not written yet. common.c is every backend's, posix.c every one's but IOCP's.
 cc_library(
     name = "driver",
-    srcs = ["version.c"] + select(
+    srcs = ["common.c", "common.h", "version.c"] + select(
         {
-            "@platforms//os:linux": ["uring.c"],
-            # "@platforms//os:macos": ["kqueue.c"],
-            # "@platforms//os:freebsd": ["kqueue.c"],
+            "@platforms//os:linux": ["uring.c", "posix.c"],
+            "@platforms//os:macos": ["kqueue.c", "posix.c"],
+            "@platforms//os:freebsd": ["kqueue.c", "posix.c"],
             # "@platforms//os:windows": ["iocp.c"],
         },
         no_match_error = "no ratio driver backend for this OS yet (sys/CONTRACT.md, \"Writing a backend\")",
