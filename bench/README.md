@@ -145,6 +145,31 @@ The profile in `PROFILE.md` found about 13 uncontended lock pairs per read or wr
 - The waker change saves no clone in the echo: each op has exactly one pending poll, the one that submits it, and that one has no waker stored yet. It saves a clone on every later pending poll of the same op.
 - `write_all`'s clause changed from "an `Ok` gives back an empty buffer" to "the buffer comes back at the length it was given, `Ok` or not". After a short write the rest is sent from a copy; a test sends 8 MB to take that path.
 
+## The kernel side: poll-first, fewer enters, multishot. Nothing kept
+
+Per MB echoed with one worker (`/proc/PID/stat`, 3 runs, medians), ratio spends 0.108 ms of user time and 0.245 ms of system time at 64 × 16 KB against epoll's 0.011 and 0.200, and 0.138 and 0.418 against 0.010 and 0.218 at 512 × 200 KB. So the system-time gap is small at 64 connections (+22%) and large at 512 (1.9×). `perf` can't sample the kernel here, so three io_uring changes were tried by experiment. Each was measured as ratio before and after, alternating with epoll, throughput, 5 runs, medians, with CPU per MB = server cores / MB/s:
+
+| point | before MB/s, ms/MB | RECV poll-first | RECV and SEND poll-first | before (2nd run) | skip idle enters | epoll |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 w, 64 × 16 KB | 2267, 0.35 | 2207, 0.37 | 2143, 0.38 | 2247, 0.36 | 2290, 0.35 | 3846–3855, 0.21 |
+| 1 w, 512 × 200 KB | 1456, 0.56 | 1438, 0.57 | 1310, 0.64 | 1523, 0.54 | 1523, 0.54 | 3603–3684, 0.22–0.23 |
+| 28 w, 64 × 16 KB | 4883, 3.83 | 4781, 3.97 | 4834, 3.95 | 5044, 3.81 | 4863, 3.94 | 9573–10047, 0.77–0.78 |
+| 28 w, 512 × 200 KB | 5302, 3.37 | 5103, 3.35 | 5265, 3.35 | 5371, 3.39 | 5340, 3.43 | 10721–11164, 0.68 |
+
+Another agent's benchmarks shared the machine during part of these runs; the ratio columns alternate, so compare within a row. Counters in a temporary build of the driver (1 worker) explain the results:
+
+| 1 worker | enters | ops per enter | enters that block | RECVs done in the enter that submitted them | partial RECVs (mean bytes) | partial SENDs |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 × 16 KB | 40000 | 61 | 14 | 99.99% | 3.5% (1105) | 0 |
+| 512 × 200 KB | 30000 | 59 | 49 | 99.93% | 4.1% (1052) | 0 |
+
+- **`IORING_RECVSEND_POLL_FIRST`: not kept.** It makes a RECV arm poll instead of trying first, which pays only when the socket is usually empty. Here it almost never is: 99.9% of RECVs complete inline, so poll-first adds a poll round trip to nearly every one. −1 to −4% on RECV alone, up to −10% with SEND too.
+- **Fewer `io_uring_enter` calls: not kept.** The ring already uses `IORING_SETUP_DEFER_TASKRUN | SINGLE_ISSUER` (a worker owns its ring; notify writes the eventfd that a READ on the ring waits on), so `COOP_TASKRUN` has nothing to add. Each enter already carries about 60 ops, and fewer than 0.2% of them block. Adding `IORING_SETUP_TASKRUN_FLAG` and skipping an enter that has nothing to submit, nothing to wait for, and no `IORING_SQ_TASKRUN` or `CQ_OVERFLOW` bit set fired twice in 40000 enters, and measured as noise.
+- **Multishot RECV with a provided-buffer ring: not tried; small expected win.** It saves one SQE and one issue per RECV, but RECVs already complete inline without a poll, so it saves no poll arming, and the driver's copy out of the buffer ring stays (it owns all kernel-visible memory). The whole kernel gap at 64 × 16 KB is about 0.18 µs per 4 KB echoed (1.0 against 0.82 µs); the RECV issue is part of that, so the bound is under 5% of ratio's CPU there, for a new op kind, a buffer ring in the driver, and new `src/net.rt` proofs.
+- **The echo's own loop: nothing wasted.** A read of 0 bytes happens only at end of stream, SENDs are never short, and the 4% partial RECVs (about 1 KB) come from the client's pipelining; epoll's reads see the same.
+
+So the system-time gap is not syscalls, polls or blocking. At 512 connections it is probably locality: epoll reads and writes one socket until it would block, while ratio's ~60-op batches touch 60 different sockets in turn, so each op meets a colder socket; with 64 connections the gap is much smaller. That's a guess until the kernel can be profiled. The bigger lever at 64 × 16 KB is still user time: 0.108 against 0.011 ms/MB, the runtime's per-op work in `PROFILE.md`.
+
 ## Notes
 
 - **Nagle and delayed ACK.** Without `TCP_QUICKACK` on the client, the latency workload at 16 KB takes about 41 ms per round trip on *both* servers (p50 41.0 ms on each, 64 connections, 1 worker): the server writes back in 4096-byte pieces without `TCP_NODELAY`, Nagle holds the second piece until the first is ACKed, and the client delays that ACK by 40 ms. That measures the timer, not the servers, so the latency runs set `ECHO_QUICKACK=1`. The throughput runs don't (more ACKs cost CPU on both sides). A quick check with quick ACKs in the throughput workload too dropped ratio from 1967 to 867 MB/s and epoll only from 3596 to 3560 MB/s (64 connections, 16 KB, 1 worker), so ratio is far more sensitive to extra packets, which fits a per-wake-up cost; that was one run each, not part of the tables.
