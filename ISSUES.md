@@ -8,6 +8,18 @@ Each entry has what happened, a repro or a pointer, and whether it was filed ups
 2. **No stack switching.** `logic/assembly/README.md`: an `asm fn` must restore `rsp`, calls nothing, and touches only its arguments. `compiler/backend/abi/ffi/README.md`: foreign code mustn't jump past a Rattle frame. So ratio is stackless (Rattle `async`).
 3. **Unproved builds still need Bazel once,** to build the standard library's `.rti` files (`rattle/README.md`, "Building without proofs").
 4. **Verified FFI is an axiom.** A program whose C code calls back into Rattle needs `proved = False`. ratio's C never calls back, so a later proved build can take the driver's contracts as axioms.
+5. **Rattle builds for x86_64 Linux only.** So the driver's kqueue and IOCP backends have no Rattle side yet, and ratio's `#![targets("x86_64-linux")]` can't widen. What is missing, by layer (checkout `3237c1496`):
+
+   | Layer | Today | Missing for macOS, FreeBSD or Windows |
+   |---|---|---|
+   | `#![targets]` | `BuildTarget` has one variant, `X64Linux` (`compiler/resolve/src/collect/options.rt`); `docs/REFERENCE.md`: "That is the only target so far." | any other name is refused |
+   | Code generation | x86-64 only (`compiler/backend/x86/`, `backend/README.md`) | aarch64, for Apple silicon |
+   | Object and link | Rattle's own ELF linker (`compiler/backend/link/src/elf/`) | Mach-O, and PE/COFF |
+   | Runtime and logic | the Linux vDSO (`backend/runtime/theory/lemmas/Vdso/`); every system call is checked against `logic/linux/signatures`, the only OS in `logic/` | BSD/Darwin syscall tables, or a Win32 layer |
+   | `std`, `os` | sockets, files, threads and clocks over `os::linux` (`std/src/net/socket.rt`: "the bytes that Linux takes or gives"); `os` locks and thread locals the same | a second platform layer |
+   | Bazel | `rattle_binary`: "linked into a Linux executable" (`bazel/rules.bzl`); proofs always load `//bazel:linux_logic` | other hosts' rules and toolchains |
+
+   `cc_deps` links C only into that Linux executable, so the driver's other backends have no Rattle program to link into. Until Rattle grows a target, ratio's `check` stays with Linux's numbers, which the driver's `RATIO_E*` codes equal, and there is no CI job for ratio off Linux. Not filed upstream.
 
 ## Bugs and surprises
 
