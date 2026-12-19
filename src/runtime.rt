@@ -157,8 +157,8 @@ impl<T: Drop> Queue<T> {
 #[derive(Drop)]
 struct Remote {
     queue: Queue<Queued>,
-    /// Ops that must go on this worker's ring but were made elsewhere (cancels).
-    submissions: Queue<sys::Op>,
+    /// What must go to this worker's driver but was asked for elsewhere.
+    submissions: Queue<Errand>,
     notifier: OnceLock<Notifier>,
     /// `LOOKING` or `POLLING`.
     activity: AtomicU8,
@@ -172,6 +172,16 @@ impl Remote {
         let len = self.queue.len();
         len - steal::kept(len, self.activity.load(Ordering::Acquire) == POLLING)
     }
+}
+
+/// One thing for a worker's driver from elsewhere: only its own thread may use it.
+#[derive(Drop)]
+enum Errand {
+    /// Push this op: a cancel of one of its ops.
+    Push(sys::Op),
+    /// Free this lent buffer: a `Lease` of its dropped on another thread, or while the driver
+    /// was busy.
+    Free(u64),
 }
 
 #[derive(Drop)]
@@ -325,8 +335,13 @@ impl Local {
         let Ok(mut ops) = self.ops.try_borrow_mut() else { return };
         let Ok(mut driver) = self.driver.try_borrow_mut() else { return };
         let Ok(mut done) = self.done.try_borrow_mut() else { return };
-        for op in self.own.submissions.drain() {
-            driver.push(&op, &[]);
+        for errand in self.own.submissions.drain() {
+            match errand {
+                Errand::Push(op) => {
+                    driver.push(&op, &[]);
+                }
+                Errand::Free(id) => driver.free(id),
+            }
         }
         driver.wait(min_complete);
         self.pushed.set(false);
@@ -590,6 +605,16 @@ where
 }
 
 /// Spawns `future` onto the current runtime. Panics off a worker thread.
+/// A lease of `size` bytes from this worker's driver: EPERM off a worker, EBUSY while its
+/// driver is in use, ENOMEM.
+pub fn lease(size: usize) -> Result<sys::Lease, i32>
+    ensures { elim result [ Ok it ↦ (it.size ≡ size) × (it.len ≡ 0) | Err _ ↦ ⊤ ] }
+{
+    let Some(local) = try_current() else { return Err(-sys::EPERM) };
+    let Ok(mut driver) = local.driver.try_borrow_mut() else { return Err(-sys::EBUSY) };
+    driver.lease(size, local.index)
+}
+
 pub fn spawn<T, F>(future: F) -> JoinHandle<T>
 where
     F: Future<Output = T> + Send + Drop + 'static,
@@ -601,20 +626,31 @@ where
     handle
 }
 
-/// Queues `op` with its input `data` on this worker's ring, and keeps `entry` in the slab
-/// until its completion. Gives the worker's index and the key, or the -errno that refused
-/// it (EAGAIN for a full slab) with `entry` back.
-pub fn submit(mut op: sys::Op, data: &[u8], entry: op::Submitted) -> Result<(usize, u64), (i32, op::Submitted)>
+/// Queues `op` on this worker's ring, with its input `data`, or with `lease` as its buffer,
+/// and keeps `entry` in the slab until its completion. Gives the worker's index and the key,
+/// or the -errno that refused it (EAGAIN for a full slab) with `entry` and `lease` back.
+///
+/// Another worker's lease (its task moved here) can't go to this ring: the op takes a copy
+/// of its bytes instead, or room for `op.len` (`push` ignores `data` for output), and the
+/// lease goes back to its own driver. The op's completion is then a lease of this one's.
+pub fn submit(mut op: sys::Op, data: &[u8], lease: Option<sys::Lease>, entry: op::Submitted) -> Result<(usize, u64), (i32, op::Submitted, Option<sys::Lease>)>
     ensures { elim result [ Ok _ ↦ ⊤ | Err it ↦ it.1 ≡ entry ] }
 {
-    let Some(local) = try_current() else { return Err((-sys::EPERM, entry)) };
-    let Ok(mut ops) = local.ops.try_borrow_mut() else { return Err((-sys::EBUSY, entry)) };
-    let Ok(mut driver) = local.driver.try_borrow_mut() else { return Err((-sys::EBUSY, entry)) };
-    let Some(key) = ops.vacancy() else { return Err((-sys::EAGAIN, entry)) };
+    let Some(local) = try_current() else { return Err((-sys::EPERM, entry, lease)) };
+    let Ok(mut ops) = local.ops.try_borrow_mut() else { return Err((-sys::EBUSY, entry, lease)) };
+    let Ok(mut driver) = local.driver.try_borrow_mut() else { return Err((-sys::EBUSY, entry, lease)) };
+    let Some(key) = ops.vacancy() else { return Err((-sys::EAGAIN, entry, lease)) };
     op.user = key;
-    let refusal = driver.push(&op, data);
+    let refusal = match lease {
+        None => driver.push(&op, data),
+        Some(lease) => match driver.push_lease(&op, lease) {
+            Ok(()) => 0,
+            Err((refusal, lease)) if refusal == -sys::ENOENT => driver.push(&op, lease.bytes()),
+            Err((refusal, lease)) => return Err((refusal, entry, Some(lease))),
+        },
+    };
     if refusal < 0 {
-        return Err((refusal, entry));
+        return Err((refusal, entry, None));
     }
     // `vacancy` named `key`, so this insert gives it. Were it to fail, the op would only
     // wait, and its entry leaks rather than drop a waker while the worker's cells are borrowed.
@@ -623,6 +659,29 @@ pub fn submit(mut op: sys::Op, data: &[u8], entry: op::Submitted) -> Result<(usi
     }
     local.pushed.set(true);
     Ok((local.index, key))
+}
+
+/// Gives lent buffer `id` back to the driver of `worker`, which lent it: at once on that
+/// worker's thread while its driver is free, else through its errands. Off a worker it does
+/// nothing, and the buffer leaks.
+pub fn release(worker: usize, id: u64) {
+    let Some(local) = try_current() else { return };
+    if local.index == worker {
+        if let Ok(mut driver) = local.driver.try_borrow_mut() {
+            driver.free(id);
+            return;
+        }
+    }
+    errand(&local, worker, Errand::Free(id));
+}
+
+/// Queues `errand` for `worker`'s driver and wakes it.
+fn errand(local: &Local, worker: usize, errand: Errand) {
+    let Some(remote) = local.shared.workers.get(worker) else { return };
+    remote.submissions.push(errand);
+    if let Some(notifier) = remote.notifier.get() {
+        notifier.notify();
+    }
 }
 
 /// Queues a cancel on the ring of `worker`, which submitted the op. Off a worker, as when
@@ -638,9 +697,5 @@ pub fn cancel(worker: usize, op: sys::Op) {
             return;
         }
     }
-    let Some(remote) = local.shared.workers.get(worker) else { return };
-    remote.submissions.push(op);
-    if let Some(notifier) = remote.notifier.get() {
-        notifier.notify();
-    }
+    errand(&local, worker, Errand::Push(op));
 }

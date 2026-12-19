@@ -268,6 +268,21 @@ int ratio_driver_take_buf(int64_t driver, uint64_t user, uint64_t *id, uint8_t *
 int ratio_driver_take_buf_msg(int64_t driver, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size, void *msg,
                               size_t msg_len);
 
+// A lent buffer as a binding keeps it: the `ptr` and `size` that alloc or take_buf gave. A
+// binding may put more after them in its own record.
+struct ratio_lent {
+    uint8_t *ptr;
+    uint64_t size;
+};
+struct ratio_bytes {
+    uint8_t *ptr;
+    size_t len;
+};
+// `lent`'s bytes, {ptr, size}, or {a static non-null pointer, 0} for a NULL ptr. It reads only
+// `lent` and touches no table, so it works on any thread. For bindings that can only make a
+// slice of foreign memory through a call (Rattle: CONTRACT.md §6, "Leases"); C needs none.
+struct ratio_bytes ratio_buf_bytes(const struct ratio_lent *lent);
+
 
 // Blocking socket setup; no backend runs these asynchronously yet. Each socket is
 // close-on-exec and blocking; IPv6 ones are IPV6_V6ONLY. `addr` is a struct ratio_addr of

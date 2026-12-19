@@ -9,6 +9,11 @@
 //! never panic: C code can't raise a Rattle panic. They are the imports that `Driver`'s
 //! methods and `Notifier::notify` call for the worker loop; `open` and `close` get the
 //! same clause once something proved panic-free calls them.
+//!
+//! Lent buffers (driver 2.1, CONTRACT.md §6) add the only imports whose results reach memory
+//! the driver owns after the call: `lent_bytes` and `lent_bytes_mut` give a `Lease`'s bytes as
+//! a slice for as long as the `Lease` is borrowed. Their axioms are in their types, and are
+//! true because of how this module makes and spends a `Lease`; see `Lease`.
 
 use std::io;
 
@@ -25,6 +30,7 @@ pub const CANCEL: u32 = 9;
 pub const READABLE: u32 = 10;
 pub const SENDTO: u32 = 11;
 pub const RECVFROM: u32 = 12;
+pub const SEND_ZC: u32 = 13;
 /// RECV of one datagram, whose `ratio_msg` says if it was cut (driver 2.1).
 pub const RECV_DGRAM: u32 = 14;
 
@@ -65,6 +71,12 @@ pub const EPERM: i32 = 1;
 /// RATIO_EMSGSIZE: a datagram longer than the buffer it arrived in.
 pub const EMSGSIZE: i32 = 90;
 
+/// RATIO_ENOENT: push_buf of a lent buffer this driver didn't lend (another worker's).
+pub const ENOENT: i32 = 2;
+
+/// RATIO_ENOMEM: no memory, or no room to lend.
+pub const ENOMEM: i32 = 12;
+
 #[repr(C)]
 #[derive(Clone, Copy, Drop)]
 pub struct Op {
@@ -92,7 +104,58 @@ pub struct Done {
     pub flags: u32,
 }
 
+/// A buffer the driver lent out (CONTRACT.md §6, "Lent buffers"): `size` bytes at `ptr`, of
+/// which the first `len` are the data. Its head is driver.h's `struct ratio_lent`.
+///
+/// It is linear and only this module makes one: `Driver::lease`, from `ratio_buf_alloc`, and
+/// `Driver::take_lease`, from `ratio_driver_take_buf_msg`, each from a buffer the driver has
+/// just made LENT. Its bytes are then the holder's alone until one of two things spends it:
+/// `Driver::push_lease`, which hands it to an op (the driver owns it again, until a take makes
+/// a new `Lease` of it), or the drop, which frees it (`runtime::release`). The driver touches no
+/// LENT buffer, and frees one only at `ratio_buf_free`, not even at close; no other `Lease` has
+/// its id. So while a `Lease` lives, `ptr` is valid for `size` bytes and nothing but the
+/// `Lease` reaches them, on any thread: the axiom of `lent_bytes` and `lent_bytes_mut`.
+#[repr(C)]
+pub struct Lease {
+    ptr: u64,
+    size: usize,
+    len: usize,
+    id: u64,
+    driver: i64,
+    worker: usize,
+}
+
+/// `ratio_buf_bytes`'s result, by the borrow it came from.
+#[repr(C)]
+#[derive(Drop)]
+struct LentBytes<'a> {
+    bytes: &'a [u8],
+}
+
+#[repr(C)]
+#[derive(Drop)]
+struct LentBytesMut<'a> {
+    bytes: &'a mut [u8],
+}
+
 unsafe extern "C" {
+    // axiom (lent buffers): the `Lease`'s `size` bytes at `ptr`, readable for as long as it is
+    // borrowed. True of every `Lease` (see there): C only puts its two fields in a slice.
+    #[link_name = "ratio_buf_bytes"]
+    safe fn lent_bytes<'a>(lease: &'a Lease) -> LentBytes<'a>
+        panics_only_if { ⊥ };
+    // axiom (lent buffers): the same, written too, and by nothing else while it is borrowed:
+    // the `&mut` borrow excludes every other use of this `Lease`, and no other has its bytes.
+    #[link_name = "ratio_buf_bytes"]
+    safe fn lent_bytes_mut<'a>(lease: &'a mut Lease) -> LentBytesMut<'a>
+        panics_only_if { ⊥ };
+    safe fn ratio_buf_alloc(driver: i64, len: usize, id: &mut u64, ptr: &mut u64) -> i32;
+    safe fn ratio_buf_free(driver: i64, id: u64) -> i32
+        panics_only_if { ⊥ };
+    safe fn ratio_driver_push_buf(driver: i64, op: &Op, id: u64, len: usize) -> i32
+        panics_only_if { ⊥ };
+    safe fn ratio_driver_take_buf_msg(driver: i64, user: u64, id: &mut u64, ptr: &mut u64, size: &mut usize, msg: &mut [u8]) -> i32
+        panics_only_if { ⊥ };
     safe fn ratio_driver_open(entries: u32) -> i64;
     safe fn ratio_driver_close(driver: i64) -> i32;
     safe fn ratio_driver_push(driver: i64, op: &Op, data: &[u8]) -> i32
@@ -193,6 +256,62 @@ impl Driver {
         ratio_driver_take_msg(self.handle, user, out, msg);
     }
 
+    /// Lends a buffer of `size` bytes, for worker `worker`'s `Lease`.
+    pub fn lease(&mut self, size: usize, worker: usize) -> Result<Lease, i32>
+        ensures { elim result [ Ok it ↦ (it.size ≡ size) × (it.len ≡ 0) | Err _ ↦ ⊤ ] }
+    {
+        let (mut id, mut ptr) = (0u64, 0u64);
+        let got = ratio_buf_alloc(self.handle, size, &mut id, &mut ptr);
+        if got < 0 {
+            return Err(got);
+        }
+        Ok(Lease { ptr, size, len: 0, id, driver: self.handle, worker })
+    }
+
+    /// Hands `lease` to `op`, which sends its first `op.len` bytes or receives up to `op.len`
+    /// into it, flushing the queue while it is full. The driver keeps the buffer until a take;
+    /// a refusal gives the lease back, with -ENOENT if this driver didn't lend it.
+    pub fn push_lease(&mut self, op: &Op, lease: Lease) -> Result<(), (i32, Lease)>
+        panics_only_if { ⊥ }
+    {
+        loop {
+            let result = ratio_driver_push_buf(self.handle, op, lease.id, op.len as usize);
+            if result == 0 {
+                // The driver has the buffer: the lease is spent without the drop's free.
+                core::mem::forget(lease);
+                return Ok(());
+            }
+            if result != -EBUSY {
+                return Err((result, lease));
+            }
+            self.wait(0);
+        }
+    }
+
+    /// Frees op `user`'s data after its completion as a `Lease` of worker `worker`: the op's
+    /// own buffer, with the bytes that arrived as its data, and a RECV_DGRAM's or SEND_ZC's
+    /// flags in `msg` if it has room (`MSG_BYTES`). With no room to lend, the data is freed as
+    /// `take` frees it, and there is no `Lease`.
+    pub fn take_lease(&mut self, user: u64, msg: &mut [u8], worker: usize) -> (i32, Option<Lease>)
+        ensures { elim result.1 [ Some it ↦ it.len ≤ it.size | None ↦ ⊤ ] }
+        panics_only_if { ⊥ }
+    {
+        let (mut id, mut ptr, mut size) = (0u64, 0u64, 0usize);
+        let got = ratio_driver_take_buf_msg(self.handle, user, &mut id, &mut ptr, &mut size, msg);
+        if got < 0 {
+            self.take(user, &mut [], msg);
+            return (got, None);
+        }
+        (got, Some(Lease { ptr, size, len: count(got, size), id, driver: self.handle, worker }))
+    }
+
+    /// Frees a lent buffer of this driver's; one it didn't lend is left alone.
+    pub fn free(&mut self, id: u64)
+        panics_only_if { ⊥ }
+    {
+        ratio_buf_free(self.handle, id);
+    }
+
     pub fn notifier(&self) -> Notifier {
         Notifier { handle: self.handle }
     }
@@ -214,5 +333,71 @@ impl Notifier {
         panics_only_if { ⊥ }
     {
         ratio_driver_notify(self.handle);
+    }
+}
+
+impl Lease {
+    /// A lease of `size` bytes from this worker's driver, holding none yet. Off a worker it
+    /// fails (EPERM).
+    pub fn new(size: usize) -> io::Result<Lease>
+        ensures { elim result [ Ok it ↦ (it.size ≡ size) × (it.len ≡ 0) | Err _ ↦ ⊤ ] }
+    {
+        match crate::runtime::lease(size) {
+            Ok(lease) => Ok(lease),
+            Err(errno) => Err(io::Error::from_raw_os_error(errno.wrapping_neg())),
+        }
+    }
+
+    /// The bytes it holds.
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.len }
+        panics_only_if { ⊥ }
+    {
+        self.len
+    }
+
+    /// The most bytes it can hold.
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ self.now.size }
+        panics_only_if { ⊥ }
+    {
+        self.size
+    }
+
+    /// Says it holds the first `len` bytes of its buffer, at most its capacity.
+    pub fn set_len(&mut self, len: usize)
+        ensures { (self.new.len ≤ self.new.size) × (self.new.size ≡ self.old.size) × (len ≤ self.old.size → self.new.len ≡ len) }
+        panics_only_if { ⊥ }
+    {
+        self.len = if len < self.size { len } else { self.size };
+    }
+
+    /// The bytes it holds: the first `len`, no more than the buffer has.
+    pub fn bytes(&self) -> &[u8]
+        ensures { length result.now ≤ self.now.len }
+        panics_only_if { ⊥ }
+    {
+        let all = lent_bytes(self).bytes;
+        let len = if self.len < all.len() { self.len } else { all.len() };
+        &all[..len]
+    }
+
+    /// Its whole buffer, to write in place; `set_len` then says how much is data.
+    pub fn buffer(&mut self) -> &mut [u8]
+        ensures { length result.old ≤ self.old.size }
+        panics_only_if { ⊥ }
+    {
+        let size = self.size;
+        let all = lent_bytes_mut(self).bytes;
+        let len = if size < all.len() { size } else { all.len() };
+        &mut all[..len]
+    }
+}
+
+/// A lease no op took goes back to its driver, from any thread: `runtime::release` frees it on
+/// its worker. Off a worker, as after the runtime ended, it leaks; its bytes stay valid.
+impl Drop for Lease {
+    fn drop(&mut self) {
+        crate::runtime::release(self.worker, self.id);
     }
 }

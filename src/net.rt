@@ -3,11 +3,15 @@
 //! result, so one allocation serves a whole connection. An address is a `SocketAddr`,
 //! which crosses to the driver as its portable `struct ratio_addr`: no OS sockaddr is
 //! built here.
+//!
+//! The `_lease` ops take a `Lease` instead, a buffer the driver lent: it goes to the op and
+//! comes back with no copy either way. A lease made on another worker (its task moved) is
+//! copied once and comes back as one of this worker's. On an error the lease is freed.
 
 use std::io;
 
 use crate::op::Op;
-use crate::sys;
+use crate::sys::{self, Lease};
 
 /// A socket address.
 #[derive(Clone, Debug, PartialEq, Drop)]
@@ -170,13 +174,13 @@ impl Listener {
 
     pub async fn accept(&self) -> io::Result<Stream> {
         loop {
-            let (result, _) = Op::new(sys::Op::of(sys::ACCEPT, self.fd.0, 0, 0), Vec::new()).await;
+            let (result, _, _) = Op::new(sys::Op::of(sys::ACCEPT, self.fd.0, 0, 0), Vec::new()).await;
             if result != -sys::EAGAIN {
                 return Ok(Stream { fd: Fd(sys::check(result)?) });
             }
             // ACCEPT never waits: its kernel wait can lose a wakeup to a cancelled accept
             // (ISSUES.md, kernel 1). READABLE's can't, and another accept may win the race.
-            let (ready, _) = Op::new(sys::Op::of(sys::READABLE, self.fd.0, 0, 0), Vec::new()).await;
+            let (ready, _, _) = Op::new(sys::Op::of(sys::READABLE, self.fd.0, 0, 0), Vec::new()).await;
             sys::check(ready)?;
         }
     }
@@ -185,7 +189,7 @@ impl Listener {
 impl Stream {
     pub async fn connect(addr: &SocketAddr) -> io::Result<Stream> {
         let stream = Stream { fd: Fd(sys::check(sys::ratio_socket(addr.family() as u32))?) };
-        let (result, _) = Op::new(sys::Op::of(sys::CONNECT, stream.fd.0, 0, 0), addr.encode()).await;
+        let (result, _, _) = Op::new(sys::Op::of(sys::CONNECT, stream.fd.0, 0, 0), addr.encode()).await;
         sys::check(result)?;
         Ok(stream)
     }
@@ -202,6 +206,36 @@ impl Stream {
         ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
     {
         transfer(sys::SEND, self.fd.0, buffer).await
+    }
+
+    /// Reads into all of `lease`'s buffer, in place: the lease that comes back holds what came.
+    pub async fn read_lease(&self, lease: Lease) -> io::Result<Lease>
+        ensures { elim result [ Ok it ↦ it.len ≤ it.size | Err _ ↦ ⊤ ] }
+    {
+        receive_lease(sys::RECV, self.fd.0, lease, Vec::new()).await.0
+    }
+
+    /// Writes `lease`'s bytes, or a prefix of them, whose length is the count, from its own
+    /// buffer. It comes back holding the same bytes.
+    pub async fn write_lease(&self, lease: Lease) -> io::Result<(usize, Lease)>
+        ensures { elim result [ Ok it ↦ (it.0 ≤ it.1.len) × (it.1.len ≤ it.1.size) | Err _ ↦ ⊤ ] }
+    {
+        send_lease(sys::SEND, self.fd.0, lease).await
+    }
+
+    /// Writes every byte of `lease`, and gives it back holding them. After a short write, the
+    /// rest goes from a copy.
+    pub async fn write_all_lease(&self, lease: Lease) -> io::Result<Lease>
+        ensures { elim result [ Ok it ↦ it.len ≤ it.size | Err _ ↦ ⊤ ] }
+    {
+        let (count, lease) = self.write_lease(lease).await?;
+        let bytes = lease.bytes();
+        if count < bytes.len() {
+            let rest = bytes[count..].to_vec();
+            let (done, _) = self.write_all(rest).await;
+            done?;
+        }
+        Ok(lease)
     }
 
     /// Writes every byte of `buffer`, and gives it back as it was: a reader can reuse it
@@ -294,6 +328,26 @@ impl ConnectedDatagram {
         transfer(sys::SEND, self.fd.0, buffer).await
     }
 
+    /// Sends `lease`'s bytes as one datagram to the peer, from its own buffer. It comes back
+    /// holding the same bytes.
+    pub async fn send_lease(&self, lease: Lease) -> io::Result<(usize, Lease)>
+        ensures { elim result [ Ok it ↦ (it.0 ≤ it.1.len) × (it.1.len ≤ it.1.size) | Err _ ↦ ⊤ ] }
+    {
+        send_lease(sys::SEND, self.fd.0, lease).await
+    }
+
+    /// Receives one datagram from the peer into `lease`'s buffer, in place. One longer than
+    /// the buffer gives `Err` (EMSGSIZE), as `recv` does.
+    pub async fn recv_lease(&self, lease: Lease) -> io::Result<Lease>
+        ensures { elim result [ Ok it ↦ it.len ≤ it.size | Err _ ↦ ⊤ ] }
+    {
+        let (received, msg) = receive_lease(sys::RECV_DGRAM, self.fd.0, lease, vec![0u8; sys::MSG_BYTES]).await;
+        match received {
+            Ok(_) if msg_flags(&msg) & sys::MSG_TRUNC != 0 => Err(io::Error::from_raw_os_error(sys::EMSGSIZE)),
+            other => other,
+        }
+    }
+
     /// Receives one datagram from the peer. One longer than `buffer` fills it and gives
     /// `Err` (EMSGSIZE), never a silent short count. A RECV_DGRAM: the peer is known, so no
     /// sender is asked for, held or decoded (THROUGHPUT_NERFS.md #21).
@@ -331,7 +385,7 @@ async fn transfer(opcode: u32, fd: i32, buffer: Vec<u8>) -> (io::Result<usize>, 
     ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
 {
     let len = buffer.len();
-    let (result, buffer) = Op::new(sys::Op::of(opcode, fd, len as u64, 0), buffer).await;
+    let (result, buffer, _) = Op::new(sys::Op::of(opcode, fd, len as u64, 0), buffer).await;
     match sys::check(result) {
         Ok(_) => {
             let count = sys::count(result, buffer.len());
@@ -351,7 +405,7 @@ async fn transfer_with(opcode: u32, fd: i32, buffer: Vec<u8>, tail: Vec<u8>) -> 
     let len = buffer.len();
     let mut whole = buffer;
     whole.extend_from_slice(&tail);
-    let (result, mut whole) = Op::new(sys::Op::of(opcode, fd, len as u64, 0), whole).await;
+    let (result, mut whole, _) = Op::new(sys::Op::of(opcode, fd, len as u64, 0), whole).await;
     let tail = whole.split_off(len);
     match sys::check(result) {
         Ok(_) => {
@@ -359,5 +413,44 @@ async fn transfer_with(opcode: u32, fd: i32, buffer: Vec<u8>, tail: Vec<u8>) -> 
             (Ok(count), whole, tail)
         }
         Err(error) => (Err(error), whole, tail),
+    }
+}
+
+/// Receives into all of `lease`'s buffer, with `msg` as room for the driver's `ratio_msg`.
+/// Gives the lease back holding what came, and `msg`.
+async fn receive_lease(opcode: u32, fd: i32, lease: Lease, msg: Vec<u8>) -> (io::Result<Lease>, Vec<u8>)
+    ensures { elim result.0 [ Ok it ↦ it.len ≤ it.size | Err _ ↦ ⊤ ] }
+{
+    let size = lease.capacity();
+    let (result, msg, lease) = Op::lent(sys::Op::of(opcode, fd, size as u64, 0), lease, msg).await;
+    match (sys::check(result), lease) {
+        // The driver counted the bytes that came into it, at most its size; said again, so
+        // that the bound is this function's own.
+        (Ok(_), Some(mut lease)) => {
+            let len = lease.len();
+            lease.set_len(len);
+            (Ok(lease), msg)
+        }
+        (Ok(_), None) => (Err(io::Error::from_raw_os_error(sys::ENOMEM)), msg),
+        (Err(error), _) => (Err(error), msg),
+    }
+}
+
+/// Sends `lease`'s bytes from its buffer. Gives the count, clamped to the bytes, and the lease
+/// back holding them.
+async fn send_lease(opcode: u32, fd: i32, lease: Lease) -> io::Result<(usize, Lease)>
+    ensures { elim result [ Ok it ↦ (it.0 ≤ it.1.len) × (it.1.len ≤ it.1.size) | Err _ ↦ ⊤ ] }
+{
+    let len = lease.len();
+    let (result, _, lease) = Op::lent(sys::Op::of(opcode, fd, len as u64, 0), lease, Vec::new()).await;
+    match (sys::check(result), lease) {
+        // The driver lends it back counting no bytes, as for any input: they are as they were.
+        (Ok(_), Some(mut lease)) => {
+            lease.set_len(len);
+            let count = sys::count(result, lease.len());
+            Ok((count, lease))
+        }
+        (Ok(_), None) => Err(io::Error::from_raw_os_error(sys::ENOMEM)),
+        (Err(error), _) => Err(error),
     }
 }

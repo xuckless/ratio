@@ -437,6 +437,12 @@ int ratio_driver_take_buf_msg(int64_t handle, uint64_t user, uint64_t *id, uint8
     return n;
 }
 
+struct ratio_bytes ratio_buf_bytes(const struct ratio_lent *lent) {
+    // A valid empty slice still has a non-null, aligned address.
+    static uint8_t none[1];
+    return lent && lent->ptr ? (struct ratio_bytes){lent->ptr, (size_t)lent->size} : (struct ratio_bytes){none, 0};
+}
+
 int ratio_buf_alloc(int64_t handle, size_t len, uint64_t *id, uint8_t **ptr) {
     struct shared *d = owned(handle);
     if (!d) return -RATIO_EBADF;

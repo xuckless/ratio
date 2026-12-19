@@ -1,5 +1,7 @@
 //! One driver op as a future. The driver owns the memory the kernel uses, so the op keeps
-//! only its own bytes: input to copy in at submit, or room for output to copy out after.
+//! only its own bytes: input to copy in at submit, or room for output to copy out after. Or
+//! a lent buffer (`sys::Lease`) instead, which the driver takes at submit and lends back at
+//! the completion, with no copy.
 
 use core::future::Future;
 use std::algebra::Half;
@@ -34,6 +36,11 @@ pub struct Inner {
     bytes: Vec<u8>,
     /// Their length, until the output takes them.
     len: usize,
+    /// How the op's bytes travel, fixed when it is made.
+    carrier: Carrier,
+    /// A lent op's buffer: to submit while Unsubmitted, the driver's while the kernel holds
+    /// the op, lent back at the completion for the output (or dropped, if Abandoned).
+    lease: Option<sys::Lease>,
     user: Half,
     kernel: Half,
     spare: Option<Half>,
@@ -41,10 +48,21 @@ pub struct Inner {
     ghost held: { (specs.count kernel ≡ 1) ↔ (specs.kernel_holds phase ≡ true) },
     ghost awaited: { (specs.count user % 4 ≡ 0) ↔ (specs.awaited phase ≡ true) },
     ghost sized: { specs.awaited phase ≡ true → length bytes ≡ len },
+    // No `Lease` of the op's buffer exists while the kernel may use it: a dropped future
+    // leaves it with the driver until the completion lends it back.
+    ghost lent: { specs.kernel_holds phase ≡ true → lease ≡ None },
     ghost unsubmitted: {
         phase ≡ types.Unsubmitted →
             elim spare [ Some it ↦ (it.name ≡ kernel.name) × (specs.count it ≡ 0) | None ↦ ⊥ ]
     },
+}
+
+/// How an op's bytes reach the driver: copied in and out (`bytes`), or lent (`lease`), in
+/// which case `bytes` is only room for the driver's `ratio_msg`.
+#[derive(Clone, Copy, Drop)]
+pub enum Carrier {
+    Copied,
+    Lent,
 }
 
 impl HasKey for Inner {
@@ -64,18 +82,18 @@ pub struct Submitted {
 
 /// Each transition is one `lifecycle::op_next`, made by whoever holds the turn it needs.
 impl Inner {
-    /// The result and the bytes, for the future's output.
-    fn output(&mut self) -> (i32, Vec<u8>)
+    /// The result, the bytes and the lease, for the future's output.
+    fn output(&mut self) -> (i32, Vec<u8>, Option<sys::Lease>)
         requires { specs.awaited self.old.phase ≡ false }
         ensures bytes { result.1 ≡ self.old.bytes }
         ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) × (self.new.len ≡ self.old.len) }
         panics_only_if { ⊥ }
     {
-        (self.result, std::mem::replace(&mut self.bytes, Vec::new()))
+        (self.result, std::mem::replace(&mut self.bytes, Vec::new()), self.lease.take())
     }
 
     /// A poll, by the `Op`: submits the op the first time, and gives the output once there is one.
-    fn poll(&mut self, user: &mut Half, cell: &Arc<Cell>, waker: &Waker) -> Option<(i32, Vec<u8>)>
+    fn poll(&mut self, user: &mut Half, cell: &Arc<Cell>, waker: &Waker) -> Option<(i32, Vec<u8>, Option<sys::Lease>)>
         requires {
             (user.old.name ≡ self.old.user.name) × (specs.count user.old % 2 ≡ 0)
             × (cell.now.first.kernel.name ≡ self.old.kernel.name)
@@ -99,15 +117,16 @@ impl Inner {
             prove! { (self.old.spare ≢ None) × (specs.op_table self.old.phase types.Refuse ≢ None) };
             let mut turn = self.spare.take().expect("ratio: an unsubmitted op keeps its turn");
             turn.advance(&mut self.kernel);
-            match runtime::submit(self.op, &self.bytes, Submitted { cell: cell.clone(), turn }) {
+            match runtime::submit(self.op, &self.bytes, self.lease.take(), Submitted { cell: cell.clone(), turn }) {
                 Ok((worker, key)) => {
                     self.worker = worker;
                     self.key = key;
                 }
-                Err((refusal, entry)) => {
+                Err((refusal, entry, lease)) => {
                     let Submitted { cell: _, mut turn } = entry;
                     turn.advance(&mut self.kernel);
                     self.result = refusal;
+                    self.lease = lease;
                     self.phase = lifecycle::op_next(self.phase, OpEvent::Refuse).expect("ratio: an unsubmitted op can be refused");
                     return Some(self.output());
                 }
@@ -134,9 +153,9 @@ impl Inner {
         None
     }
 
-    /// A completion, by the worker whose slab held the turn, once the output is copied out.
-    /// Gives the waker to wake once unlocked.
-    fn reap(&mut self, mut turn: Half, got: i32) -> Option<Waker>
+    /// A completion, by the worker whose slab held the turn, once the output is copied out or
+    /// lent back as `lease`. Gives the waker to wake once unlocked.
+    fn reap(&mut self, mut turn: Half, got: i32, lease: Option<sys::Lease>) -> Option<Waker>
         requires { (turn.name ≡ self.old.kernel.name) × (specs.count turn ≡ 1) }
         ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) × (self.new.len ≡ self.old.len) }
         panics_only_if { ⊥ }
@@ -144,6 +163,7 @@ impl Inner {
         turn.advance(&mut self.kernel);
         self.result = got;
         self.phase = lifecycle::op_next(self.phase, OpEvent::Reap).expect("ratio: only a held op is reaped");
+        self.lease = lease;
         self.waker.take()
     }
 
@@ -178,13 +198,28 @@ pub struct Op {
 }
 
 impl Op {
+    /// An op whose bytes are copied: `bytes` is its input, or room for its output.
     pub fn new(op: sys::Op, bytes: Vec<u8>) -> Op
+        ensures { (result.cell.first.len ≡ length bytes) × elim result.user [ Some it ↦ specs.count it % 4 ≡ 0 | None ↦ ⊥ ] }
+    {
+        Op::carrying(op, bytes, Carrier::Copied, None)
+    }
+
+    /// An op on `lease`'s buffer: it sends its first `op.len` bytes, or receives up to `op.len`
+    /// into it, and gives a lease back. `msg` is room for the driver's `ratio_msg`.
+    pub fn lent(op: sys::Op, lease: sys::Lease, msg: Vec<u8>) -> Op
+        ensures { (result.cell.first.len ≡ length msg) × elim result.user [ Some it ↦ specs.count it % 4 ≡ 0 | None ↦ ⊥ ] }
+    {
+        Op::carrying(op, msg, Carrier::Lent, Some(lease))
+    }
+
+    fn carrying(op: sys::Op, bytes: Vec<u8>, carrier: Carrier, lease: Option<sys::Lease>) -> Op
         ensures { (result.cell.first.len ≡ length bytes) × elim result.user [ Some it ↦ specs.count it % 4 ≡ 0 | None ↦ ⊥ ] }
     {
         let (inside, user) = Half::pair();
         let (kernel, spare) = Half::pair();
         let len = bytes.len();
-        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, key: 0, result: 0, bytes, len, user: inside, kernel, spare: Some(spare) };
+        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, key: 0, result: 0, bytes, len, carrier, lease, user: inside, kernel, spare: Some(spare) };
         Op { cell: Arc::new(KeyedMutex::new(inner)), user: Some(user) }
     }
 }
@@ -197,14 +232,21 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
         requires { (turn.name ≡ it.old.kernel.name) × (specs.count turn ≡ 1) }
         ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
     {
-        // The bytes past the op's `len` are room for a RECVFROM's or RECV_DGRAM's `ratio_msg`
-        // (`sys::MSG_BYTES`); the driver writes none for any other op.
-        let len = it.bytes.len();
-        let room = if it.op.len < len as u64 { it.op.len as usize } else { len };
-        let (data, msg) = it.bytes.split_at_mut(room);
-        let arrived = sys::count(got, data.len());
-        driver.take(it.key, &mut data[..arrived], msg);
-        it.reap(turn, got)
+        // Copied: the bytes past the op's `len` are room for a RECVFROM's or RECV_DGRAM's
+        // `ratio_msg` (`sys::MSG_BYTES`); the driver writes none for any other op. Lent: all of
+        // them are, and the driver lends the buffer back.
+        let lease = match it.carrier {
+            Carrier::Copied => {
+                let len = it.bytes.len();
+                let room = if it.op.len < len as u64 { it.op.len as usize } else { len };
+                let (data, msg) = it.bytes.split_at_mut(room);
+                let arrived = sys::count(got, data.len());
+                driver.take(it.key, &mut data[..arrived], msg);
+                None
+            }
+            Carrier::Lent => driver.take_lease(it.key, &mut it.bytes, it.worker).1,
+        };
+        it.reap(turn, got, lease)
     });
     // Wake after unlocking: the woken task may be polled on another thread at once.
     if let Some(waker) = waker {
@@ -213,7 +255,7 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
 }
 
 impl<level l> Future<l> for Op logic l {
-    type Output = (i32, Vec<u8>);
+    type Output = (i32, Vec<u8>, Option<sys::Lease>);
 
     /// While it awaits its output it keeps its turn at a multiple of 4, and the output it then
     /// gives has as many bytes as it was made with. A start that had given its output already
@@ -229,10 +271,10 @@ impl<level l> Future<l> for Op logic l {
         ])
     };
 
-    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<(i32, Vec<u8>)> {
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<(i32, Vec<u8>, Option<sys::Lease>)> {
         let cell = &self.cell;
         // Only `drop` empties it, and nothing polls a dropped future.
-        let Some(user) = &mut self.user else { return Poll::Ready((-sys::EIO, Vec::new())) };
+        let Some(user) = &mut self.user else { return Poll::Ready((-sys::EIO, Vec::new(), None)) };
         let waker = context.waker();
         let output = self.cell.with(move |it|
             requires {

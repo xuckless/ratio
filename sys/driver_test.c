@@ -810,6 +810,12 @@ static void lent_buffers(int64_t d) {
         case TAKE: CHECK(name, ratio_driver_take(d, op.user, NULL, 0), rows[i].want); break;
         }
     }
+    // ratio_buf_bytes is the slice of a binding's record, and a valid empty one for none.
+    struct ratio_lent rec = {ptrs[OTHER], 8}, empty = {NULL, 8};
+    struct ratio_bytes got = ratio_buf_bytes(&rec), none = ratio_buf_bytes(&empty);
+    CHECK("ratio_buf_bytes", got.ptr == ptrs[OTHER] && got.len == 8, 1);
+    CHECK("ratio_buf_bytes of none", none.ptr != NULL && none.len == 0, 1);
+    CHECK("ratio_buf_bytes of NULL", ratio_buf_bytes(NULL).len, 0);
     // Close leaves a LENT buffer allocated, its pointer valid (CONTRACT.md §11): written and
     // read after, under ASan. Nothing frees it but its owner, here free(3) for LeakSanitizer.
     memcpy(ptrs[OTHER], "kept", 4);

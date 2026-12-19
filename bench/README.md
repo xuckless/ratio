@@ -34,6 +34,19 @@ The remaining gap is probably ratio's per-op user-space cost (about 13 lock pair
 - Load generator: at 1 worker `echo_load` used 1.1–2.2 cores of its 12 E-cores, so it is not the limit. At 28 workers it used 5–7 of its 8 threads (7 at 512 × 200 KB), sharing the machine with the server. Raising it to 16 threads didn't help: it *lowered* every server's throughput (epoll 12392 → 8472, ratio 10393 → 5362 MB/s at 512 × 200 KB) because client and server then fight for the same 28 threads. So at 28 workers the numbers are machine-bound as much as server-bound, which compresses the gaps between servers; the ranking is consistent across all 5 rounds.
 - The machine had swap in use and some background I/O wait during the session; it hit all four servers alike through the interleaving.
 
+## Leases against copies (`echo` and `echo PORT lease`)
+
+The same ratio echo, copying (`read`, `write_all`) or through one `ratio::Lease` per connection (`read_lease`, `write_all_lease`: the driver lends its buffer, so neither the read nor the write copies; `docs/THROUGHPUT_NERFS.md` #3). Built with `bazel build -c opt //examples/echo`. 1 worker: server on CPU 2, `echo_load` with 8 threads on the E-cores 16–27; 28 workers: server unpinned. Each point is a block: 40 s of every CPU spinning (the package drops to its sustained power after about 28 s), then 5 rounds, the two servers in an order rotated each round, each measured over 2 s by `/proc` CPU time and `perf stat` user cycles. Medians [min–max]; every run is in `results-leases.csv`. The machine had other load, so read the per-MB columns first.
+
+| workers | point | MB/s copy | MB/s lease | CPU ms/MB copy | CPU ms/MB lease | change per round |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | 64 × 16 KB | 3647 [3511–3723] | 3852 [3574–3879] | 0.208 [0.204–0.212] | 0.192 [0.191–0.208] | −7.3% [−9.3–0.0] |
+| 1 | 512 × 200 KB | 2414 [2408–2425] | 2510 [2507–2521] | 0.325 [0.323–0.326] | 0.306 [0.305–0.309] | −5.7% [−6.2–−4.8] |
+| 28 | 64 × 16 KB | 8118 [7576–8291] | 8338 [8249–8501] | 0.618 [0.600–0.693] | 0.578 [0.564–0.601] | −5.5% [−16.6–−1.4] |
+| 28 | 512 × 200 KB | 10689 [10406–10898] | 10703 [10494–10849] | 0.445 [0.432–0.452] | 0.465 [0.435–0.487] | +4.6% [−0.7–9.0] |
+
+Leases remove 27–39% of one worker's user cycles per MB, which is 6–7% of its CPU, since the kernel's loopback TCP is most of it. At 28 workers a task that was stolen sends a copy of its lease once and frees it back home, and the kernel's share is larger still, so the gain is 5% at 16 KB and none at 200 KB.
+
 ## Older runs: ratio against epoll at 4 KB reads (superseded)
 
 Everything from here down was measured at 4 KB reads, before later runtime changes, and in sessions whose clock state differed; the table above supersedes its numbers. It is kept for the history of the fixes and the method details.

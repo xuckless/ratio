@@ -22,7 +22,7 @@ Groups:
 |---:|:-:|---|---|---|
 | 1 | C | A busy worker's last task can be stolen | −16–18% MB/s at 28 workers, 0 at 1 (measured) | `src/steal.rt:420` `kept` |
 | 2 | P | A lock (`KeyedMutex`) per op and per task transition, not atomics | est. 8–24% user | `src/op.rt:55`, `src/task.rt:115` |
-| 3 | M | Driver owns all kernel-visible memory: one copy per op | 10–13% user (measured). **Reversible in C, Zig, Rust (driver 2.1, lent buffers)**: −12% CPU per MB at 64 × 16 KB, −25% at 512 × 200 KB on a driver echo (measured) | `ratio_driver_push`, `ratio_driver_take` |
+| 3 | M | Driver owns all kernel-visible memory: one copy per op | 10–13% user (measured). **Reversible in C, Zig, Rust (driver 2.1, lent buffers), and in ratio (`Lease`)**: −12% CPU per MB at 64 × 16 KB, −25% at 512 × 200 KB on a driver echo; ratio's echo with leases −7% and −6% at 1 worker (measured) | `ratio_driver_push`, `ratio_driver_take` |
 | 4 | C | No-lost-wakeup parking: `Idle` lock and SeqCst fences | est. ~7% user at 1 connection | `src/runtime.rt:397` `park`, `:260` `wake_one` |
 | 5 | M | Op state in a heap cell shared by the future and the slab | est. 1–2% user, plus refcounts | `src/op.rt:187`, `:102` |
 | 6 | M | Reads fill an initialized `Vec`, so short reads re-zero | 3.8% user before 7f90772, 0.2% after (measured) | `src/net.rt:331` `read` |
@@ -71,7 +71,17 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
   | copy, 512 × 200 KB | 1461 [1214–1864] | 0.685 [0.537–0.824] | 0.506 |
   | lent, 512 × 200 KB | 1942 [1535–2097] | 0.515 [0.477–0.652] | 0.023 |
 
-  The copies were 92–96% of the driver's user cycles; CPU per MB falls 12% and 25%, more than the account's 7% at 64 × 16 KB since this server has no runtime around the driver. Rattle can't use it: its proofs take a C call as touching its arguments only during the call (`docs/C_DRIVERS.md` §4), so ratio keeps push and take.
+  The copies were 92–96% of the driver's user cycles; CPU per MB falls 12% and 25%, more than the account's 7% at 64 × 16 KB since this server has no runtime around the driver.
+- **Reversed in ratio, opt-in: `ratio::Lease`** (`src/sys.rt`; `read_lease`, `write_lease`, `write_all_lease` on streams, `send_lease`, `recv_lease` on connected datagrams). Rattle's proofs take a C call as touching its arguments only during the call (`docs/C_DRIVERS.md` §4), so this rests on two narrow axioms: `ratio_buf_bytes` gives a lease's bytes as a slice valid while the lease is borrowed, true because a `Lease` is linear and the driver never touches or frees a LENT buffer (`docs/VERIFICATION.md`, stage 6). The copying ops stay, and stay the default. A dropped future's lease stays the driver's until its completion; a lease used on another worker than the one that lent it is copied once there (its task moved), and freed at home. `examples/echo` takes `lease` to echo through one lease per connection, the read's lease going straight into the write. Measured against the copying echo (the same binary, `bench/results-leases.csv`), 1 worker on CPU 2 and `echo_load` with 8 threads on 16–27, 28 workers unpinned; 5 interleaved rounds per point after 40 s of every CPU spinning, `/proc` CPU time and `perf stat` user cycles over the 2 s window, medians [min–max], machine loaded by other work:
+
+  | point | MB/s copy | MB/s lease | CPU ms per MB copy | CPU ms per MB lease | change per round | user kcycles per MB copy → lease |
+  |---|---|---|---|---|---|---|
+  | 1 worker, 64 × 16 KB | 3647 [3511–3723] | 3852 [3574–3879] | 0.208 [0.204–0.212] | 0.192 [0.191–0.208] | −7.3% [−9.3–0.0] | 328 → 241 |
+  | 1 worker, 512 × 200 KB | 2414 [2408–2425] | 2510 [2507–2521] | 0.325 [0.323–0.326] | 0.306 [0.305–0.309] | −5.7% [−6.2–−4.8] | 438 → 265 |
+  | 28 workers, 64 × 16 KB | 8118 [7576–8291] | 8338 [8249–8501] | 0.618 [0.600–0.693] | 0.578 [0.564–0.601] | −5.5% [−16.6–−1.4] | 1470 → 1203 |
+  | 28 workers, 512 × 200 KB | 10689 [10406–10898] | 10703 [10494–10849] | 0.445 [0.432–0.452] | 0.465 [0.435–0.487] | +4.6% [−0.7–9.0] | 905 → 854 |
+
+  At 1 worker the copies' user cycles go (−27% and −39% of them) and CPU per MB falls 6–7%, close to the account's 7% for #3 (5.9% user plus 1.3% kernel). At 28 workers the kernel's share dominates and stolen tasks copy their leases once, so the gain shrinks to nothing at 512 × 200 KB.
 - **In other languages:** C and Zig allow it with no check; the rule above is on you. Rust can do it soundly only with owned buffers moved into the op (tokio-uring's and monoio's `IoBuf`), not with `&mut [u8]`, since a dropped future ends the borrow while the kernel still writes. A provided-buffer ring (`IORING_REGISTER_PBUF_RING`) removes the receive copy differently: the kernel picks a driver-owned buffer and the runtime lends it out.
 
 ### 5. Op state in a shared heap cell
@@ -323,7 +333,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
   | lent, 32 × 16 KB | 3950 [3115–4208] | 0.253 [0.238–0.321] |
   | lent + SEND_ZC, 32 × 16 KB | 3515 [1149–3925] | 0.285 [0.255–0.870] |
 
-  So on loopback it did not pay through the driver: +11% CPU per MB with lent buffers, +2% with copies, and fewer MB/s. With 16 KB reads it stalls as on the bare ring (69–504 MB/s against 4000–4500, three runs each). Two things differ from the bare-ring rows above: 32 connections, not 64 or 512, since io_uring charges the pages a zero-copy send pins to `RLIMIT_MEMLOCK` (8 MB here, hard), and past it SEND_ZC fails with -ENOMEM (512 connections did); and the bare ring was measured in a quieter block. The kernel's 6.10 notes put the win above about 3 KB on real NICs, where the receiver isn't this machine copying the pages out again: measure there before turning it on.
+  So on loopback it did not pay through the driver: +11% CPU per MB with lent buffers, +2% with copies, and fewer MB/s. With 16 KB reads it stalls as on the bare ring (69–504 MB/s against 4000–4500, three runs each). Two things differ from the bare-ring rows above: 32 connections, not 64 or 512, since io_uring charges the pages a zero-copy send pins to `RLIMIT_MEMLOCK` (8 MB here, hard), and past it SEND_ZC failed with -ENOMEM (512 connections did, and the echo reset them; since then the driver sends such a SEND_ZC again as a plain SEND from the same buffer, flagged `RATIO_MSG_COPIED`, so it costs a copy, not the connection); and the bare ring was measured in a quieter block. The kernel's 6.10 notes put the win above about 3 KB on real NICs, where the receiver isn't this machine copying the pages out again: measure there before turning it on.
 - **In other languages:** the same in every language; tokio-uring and monoio expose it as a separate call.
 
 ## The account

@@ -21,4 +21,5 @@ pub mod time;
 mod tests;
 
 pub use runtime::{run, spawn};
+pub use sys::Lease;
 pub use task::JoinHandle;

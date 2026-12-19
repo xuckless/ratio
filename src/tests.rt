@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::net::{Datagram, Listener, SocketAddr, Stream, TcpListener, TcpStream};
 use crate::time::{sleep, timeout};
-use crate::{run, spawn};
+use crate::{run, spawn, Lease};
 
 /// One worker runs everything without stealing; more steal and wake across threads.
 const WORKER_COUNTS: [usize; 3] = [1, 2, 8];
@@ -279,6 +279,134 @@ fn datagrams_keep_their_boundaries_and_name_their_sender() {
             forget(unix_path("unix-dgram-b"));
         }
     }
+}
+
+/// A lease of `size` bytes holding `bytes`.
+fn lease_of(size: usize, bytes: &[u8]) -> Lease {
+    let mut lease = Lease::new(size).expect("lease");
+    lease.buffer()[..bytes.len()].copy_from_slice(bytes);
+    lease.set_len(bytes.len());
+    lease
+}
+
+#[test]
+fn leases_make_a_round_trip_with_no_copy() {
+    // The server echoes into and out of one lease; the client sends from one and reads into
+    // another. Each comes back with its capacity, holding what came or what was sent.
+    for family in ["ipv4", "ipv6", "unix-stream"] {
+        for workers in WORKER_COUNTS {
+            let at = local(family);
+            let (sent, reply, capacity) = run(workers, async move {
+                let listener = Listener::bind(&at).expect("bind");
+                let at = listener.local_addr().expect("address");
+                let server = spawn(async move {
+                    let stream = listener.accept().await.expect("accept");
+                    let lease = stream.read_lease(Lease::new(64).expect("lease")).await.expect("server read");
+                    stream.write_all_lease(lease).await.expect("server write");
+                });
+                let client = Stream::connect(&at).await.expect("connect");
+                let (count, given) = client.write_lease(lease_of(32, b"ping")).await.expect("client write");
+                assert_eq!(count, 4);
+                let reply = client.read_lease(Lease::new(64).expect("lease")).await.expect("client read");
+                server.await;
+                (given.bytes().to_vec(), reply.bytes().to_vec(), (given.capacity(), reply.capacity()))
+            });
+            assert_eq!(sent, b"ping".to_vec(), "{} workers {}", family, workers);
+            assert_eq!(reply, b"ping".to_vec(), "{} workers {}", family, workers);
+            assert_eq!(capacity, (32, 64), "{} workers {}", family, workers);
+            forget(local(family));
+        }
+    }
+}
+
+#[test]
+fn a_lease_receives_datagrams_and_says_when_one_was_cut() {
+    // (sent, lease size, count received or None for EMSGSIZE), in order on a connected pair.
+    let rows: [(&[u8], usize, Option<usize>); 4] = [
+        (b"hello", 16, Some(5)),
+        (b"", 16, Some(0)),
+        (b"0123456789", 4, None),
+        (b"abc", 4, Some(3)),
+    ];
+    for family in ["ipv4", "ipv6", "unix-dgram"] {
+        for workers in WORKER_COUNTS {
+            let (a_at, b_at) = (local(family), if family == "unix-dgram" { unix_path("lease-dgram-b") } else { local(family) });
+            run(workers, async move {
+                let a = Datagram::bind(&a_at).expect("bind a");
+                let b = Datagram::bind(&b_at).expect("bind b");
+                let (a_at, b_at) = (a.local_addr().expect("a's address"), b.local_addr().expect("b's address"));
+                let a = a.connect(&b_at).expect("connect a");
+                let b = b.connect(&a_at).expect("connect b");
+                for (sent, size, count) in rows {
+                    let (written, given) = a.send_lease(lease_of(16, sent)).await.expect("send_lease");
+                    assert_eq!((written, given.bytes()), (sent.len(), sent), "{} {:?}", family, sent);
+                    match (b.recv_lease(Lease::new(size).expect("lease")).await, count) {
+                        (Ok(got), Some(count)) => assert_eq!(got.bytes(), &sent[..count], "{} {:?}", family, sent),
+                        (Err(error), None) => assert_eq!(error.raw_os_error(), Some(crate::sys::EMSGSIZE), "{} {:?}", family, sent),
+                        (got, _) => panic!("{} {:?}: {:?}", family, sent, got.map(|it| it.len())),
+                    }
+                }
+            });
+            forget(local(family));
+            forget(unix_path("lease-dgram-b"));
+        }
+    }
+}
+
+#[test]
+fn a_lease_dropped_in_flight_stays_the_drivers_until_its_completion() {
+    // A read with nothing to read times out, so its future and the lease in it are dropped
+    // while the kernel has the buffer. The cancel's completion frees it; the stream and a new
+    // lease still work after. A lease made on one worker and used on another is copied.
+    for workers in WORKER_COUNTS {
+        let got = run(workers, async move {
+            let listener = TcpListener::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("bind");
+            let port = listener.port().expect("port");
+            let client = spawn(async move { TcpStream::connect(&SocketAddr::V4(LOCALHOST, port)).await.expect("connect") });
+            let server = listener.accept().await.expect("accept");
+            let client = client.await;
+            for _ in 0..8 {
+                let lease = Lease::new(64).expect("lease");
+                assert!(timeout(ms(2), server.read_lease(lease)).await.is_none());
+            }
+            // Leases made here, sent by tasks that any worker may run: on another, the send
+            // takes a copy and the lease goes back here to be freed.
+            let a = Datagram::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("bind a");
+            let b = Datagram::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("bind b");
+            let (a_at, b_at) = (a.local_addr().expect("a's address"), b.local_addr().expect("b's address"));
+            let a = Arc::new(a.connect(&b_at).expect("connect a"));
+            let b = b.connect(&a_at).expect("connect b");
+            let mut tasks = Vec::new();
+            for _ in 0..32 {
+                let (lease, a) = (lease_of(64, b"x"), a.clone());
+                tasks.push(spawn(async move { a.send_lease(lease).await.expect("send_lease").1.bytes().to_vec() }));
+            }
+            for task in tasks {
+                assert_eq!(task.await, b"x".to_vec());
+                let got = b.recv_lease(Lease::new(8).expect("lease")).await.expect("recv_lease");
+                assert_eq!(got.bytes(), b"x");
+            }
+            client.write_lease(lease_of(8, b"late")).await.expect("write");
+            let lease = server.read_lease(Lease::new(64).expect("lease")).await.expect("read");
+            lease.bytes().to_vec()
+        });
+        assert_eq!(got, b"late".to_vec(), "workers {}", workers);
+    }
+}
+
+#[test]
+fn a_lease_needs_a_worker_and_holds_at_most_its_capacity() {
+    assert_eq!(Lease::new(8).err().and_then(|error| error.raw_os_error()), Some(crate::sys::EPERM));
+    let lengths = run(1, async {
+        let mut lease = Lease::new(8).expect("lease");
+        let mut seen = Vec::new();
+        for len in [0, 5, 8, 9, usize::MAX] {
+            lease.set_len(len);
+            seen.push((lease.len(), lease.bytes().len(), lease.buffer().len()));
+        }
+        seen
+    });
+    assert_eq!(lengths, vec![(0, 0, 8), (5, 5, 8), (8, 8, 8), (8, 8, 8), (8, 8, 8)]);
 }
 
 #[test]
