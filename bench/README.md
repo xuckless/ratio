@@ -52,6 +52,8 @@ At 1 worker every server keeps its pinned CPU busy the whole run (task-clock is 
 - **The fair floor** is epoll capped like ratio: `epoll-r4` (4 reads per turn, like ratio's cap of 4) costs 0.231 and 0.331 ms/MB at 1 worker; ratio costs 0.290 and 0.431 (+26%, +30%), lease 0.277 and 0.414 (+20%, +25%). One read per turn (`epoll-r1`) costs what monoio and the driver echo do (FIFO service): 0.263 and 0.447.
 - **At 28 workers** every server's spread is 1.1–3.0, epoll's not far from the others', and the fair variants move about what epoll does: the uneven spread there comes from how connections land on workers, not from per-connection service order.
 
+**Cap 8, tried and not kept.** `FRONT_RUNS` 8 against 4 (`results-cap8.csv`, `compare.py`'s method, ratio and lease each built both ways; median [min–max] of 5). 1 worker, 64 × 16 KB: ratio 0.285 [0.284–0.297] → 0.293 [0.285–0.301] ms/MB, 3507 → 3413 MB/s; lease 0.273 [0.271–0.274] → 0.281 [0.278–0.284], worse beyond noise; spread 1.07 → 1.04. 512 × 200 KB: ratio 0.433 [0.428–0.433] → 0.401 [0.398–0.405] (−7%), 2320 → 2504 MB/s; lease 0.415 → 0.392; spread 1.10 → 1.15 [1.15–1.18]. Latency (1 w p50/p99 373/432 → 371/426) and 28 workers (CPU per MB and spread within noise) moved nothing. Cap 8 wins at 512 connections and loses at 64, at the edge of the fairness bound, so cap 4 stays.
+
 **Noise.** Two medians are called different below only when their [min–max] ranges don't overlap. Within noise: lease and monoio and driver at 1 w × 64 × 16 KB (3609–3639 against 3635); monoio and driver latency at 1 w; epoll and tokio at 28 w × 64 × 16 KB, and at 28 w × 512 × 200 KB (ranges overlap); ratio and lease at both 28 w throughput points; ratio and lease p50 at 28 w.
 
 **Who wins.**
