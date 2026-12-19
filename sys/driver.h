@@ -1,8 +1,11 @@
 // ratio driver ABI: completion-based I/O, one driver per worker thread.
 //
-// This is the portability seam. io_uring implements it natively (uring.c);
-// kqueue and IOCP backends implement the same functions later. Rattle code
-// sees only this file, so backends never leak into the runtime.
+// This is the portability seam, and a standalone C library (libratio_driver)
+// that async runtimes in any language can build on. io_uring implements it
+// natively (uring.c); kqueue and IOCP backends implement the same functions
+// later. Rattle code sees only this file, so backends never leak into the
+// runtime. CONTRACT.md is the full specification: what every backend must do
+// and what every binding may rely on.
 //
 // Every function is safe at any arguments, on any thread, at any time, and
 // touches only the bytes its arguments point to, during the call. Rattle
@@ -24,6 +27,15 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+// The ABI's version: the major changes with any incompatible change, the minor
+// with additions (CONTRACT.md, "Version").
+#define RATIO_DRIVER_VERSION_MAJOR 1
+#define RATIO_DRIVER_VERSION_MINOR 0
+
+// The library's version, major << 16 | minor. A binding refuses a library
+// whose major differs from the header's it was built against.
+uint32_t ratio_driver_version(void);
 
 // What to do, and which ratio_op fields and data each opcode reads. `data`
 // is push's byte slice. Add an opcode as a row here and in uring.c's OPS.

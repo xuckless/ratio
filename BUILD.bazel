@@ -1,21 +1,14 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
-# The OS driver: the only C, and the only code that makes syscalls.
-cc_library(
+# The OS driver, libratio_driver in sys/: the only C, and the only code that makes syscalls.
+alias(
     name = "sys",
-    srcs = ["sys/uring.c"],
-    hdrs = ["sys/driver.h"],
-    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    actual = "//sys:driver",
 )
 
-cc_test(
+test_suite(
     name = "driver_test",
-    size = "small",
-    srcs = ["sys/driver_test.c"],
-    linkopts = ["-pthread"],
-    deps = [":sys"],
+    tests = ["//sys:driver_test"],
 )
 
 # Proved except the modules listed: each stage of docs/VERIFICATION.md takes some off the list.

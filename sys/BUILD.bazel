@@ -1,0 +1,46 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
+load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+# libratio_driver: the OS driver as a standalone C library, with no Rattle in it.
+# The only C in ratio, and the only code that makes syscalls. CONTRACT.md specifies it.
+# The backend is chosen by OS; kqueue.c and iocp.c are slots for backends not written yet.
+cc_library(
+    name = "driver",
+    srcs = ["version.c"] + select(
+        {
+            "@platforms//os:linux": ["uring.c"],
+            # "@platforms//os:macos": ["kqueue.c"],
+            # "@platforms//os:freebsd": ["kqueue.c"],
+            # "@platforms//os:windows": ["iocp.c"],
+        },
+        no_match_error = "no ratio driver backend for this OS yet (sys/CONTRACT.md, \"Writing a backend\")",
+    ),
+    hdrs = ["driver.h"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    linkopts = ["-pthread"],
+    visibility = ["//visibility:public"],
+)
+
+# The library as files to ship: bazel build //sys:ratio_driver //sys:ratio_driver_shared
+# gives bazel-bin/sys/libratio_driver.a and libratio_driver.so.
+cc_static_library(
+    name = "ratio_driver",
+    deps = [":driver"],
+)
+
+cc_shared_library(
+    name = "ratio_driver_shared",
+    shared_lib_name = "libratio_driver.so",
+    deps = [":driver"],
+)
+
+cc_test(
+    name = "driver_test",
+    size = "small",
+    srcs = ["driver_test.c"],
+    linkopts = ["-pthread"],
+    visibility = ["//visibility:public"],
+    deps = [":driver"],
+)

@@ -54,19 +54,19 @@ static const struct {
     int position;
     int closes;
 } OPS[RATIO_OPCODES] = {
-    [RATIO_NOP] = {IORING_OP_NOP, 0, 0, NO_DATA, 0},
-    [RATIO_READ] = {IORING_OP_READ, 0, 0, OUT_LEN, 1},
-    [RATIO_WRITE] = {IORING_OP_WRITE, 0, 0, IN_LEN, 1},
-    [RATIO_ACCEPT] = {IORING_OP_ACCEPT, SOCK_CLOEXEC, IORING_ACCEPT_DONTWAIT, NO_DATA, 0},
-    [RATIO_CONNECT] = {IORING_OP_CONNECT, 0, 0, IN_OFF, 0},
-    [RATIO_RECV] = {IORING_OP_RECV, 0, 0, OUT_LEN, 0},
-    [RATIO_SEND] = {IORING_OP_SEND, MSG_NOSIGNAL, 0, IN_LEN, 0},
+    [RATIO_NOP] = {IORING_OP_NOP, 0, 0, NO_DATA, 0, 0},
+    [RATIO_READ] = {IORING_OP_READ, 0, 0, OUT_LEN, 1, 0},
+    [RATIO_WRITE] = {IORING_OP_WRITE, 0, 0, IN_LEN, 1, 0},
+    [RATIO_ACCEPT] = {IORING_OP_ACCEPT, SOCK_CLOEXEC, IORING_ACCEPT_DONTWAIT, NO_DATA, 0, 0},
+    [RATIO_CONNECT] = {IORING_OP_CONNECT, 0, 0, IN_OFF, 0, 0},
+    [RATIO_RECV] = {IORING_OP_RECV, 0, 0, OUT_LEN, 0, 0},
+    [RATIO_SEND] = {IORING_OP_SEND, MSG_NOSIGNAL, 0, IN_LEN, 0, 0},
     [RATIO_CLOSE] = {IORING_OP_CLOSE, 0, 0, NO_DATA, 0, 1},
-    [RATIO_TIMEOUT] = {IORING_OP_TIMEOUT, 0, 0, IN_TIME, 0},
-    [RATIO_CANCEL] = {IORING_OP_ASYNC_CANCEL, 0, 0, KEY, 0},
+    [RATIO_TIMEOUT] = {IORING_OP_TIMEOUT, 0, 0, IN_TIME, 0, 0},
+    [RATIO_CANCEL] = {IORING_OP_ASYNC_CANCEL, 0, 0, KEY, 0, 0},
     // ACCEPT never waits; READABLE waits instead. ACCEPT's own wait is exclusive, and a
     // connection that lands while one is being cancelled wakes only that one (ISSUES.md, kernel 1).
-    [RATIO_READABLE] = {IORING_OP_POLL_ADD, POLLIN, 0, NO_DATA, 0},
+    [RATIO_READABLE] = {IORING_OP_POLL_ADD, POLLIN, 0, NO_DATA, 0, 0},
 };
 
 // Setup flags to try, best first. The first that the kernel takes wins;
