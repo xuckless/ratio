@@ -1,4 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Net
+pub mod Time
+pub from Rattle.ratio.crate.proofs.Net use net-transfer-returns
+pub from Rattle.ratio.crate.proofs.Time use time-impl-Future-for-Timeout-F-poll-returns-in-Ready
+
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

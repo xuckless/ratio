@@ -54,3 +54,11 @@ kernel_holds Finished = false
 abbrev pub holds : Option lifecycle-OpPhase → Bool
 holds None = false
 holds (Some phase) = kernel_holds phase
+
+-- Whether the `Op` still awaits its output: the op is neither abandoned nor finished.
+abbrev pub awaited : lifecycle-OpPhase → Bool
+awaited Unsubmitted = true
+awaited InFlight = true
+awaited Completed = true
+awaited Abandoned = false
+awaited Finished = false

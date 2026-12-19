@@ -31,12 +31,26 @@ pub struct Timeout<F: Drop> {
     timer: Pin<Box<Op>>,
 }
 
-pub fn timeout<F: Future + Drop>(duration: Duration, future: F) -> Timeout<F> {
+pub fn timeout<F: Future + Drop>(duration: Duration, future: F) -> Timeout<F>
+    ensures { result.future ≡ future }
+{
     Timeout { future: Box::pin(future), timer: Box::pin(timer(duration)) }
 }
 
 impl<F: Future + Drop> Future for Timeout<F> {
     type Output = Option<F::Output>;
+
+    /// It gives `Some` only of an output that its own future reached, and is pending only
+    /// while that future is. `None` says nothing of the future: the timer won.
+    ghost reaches = {
+        λ start now result. elim result [
+            | Poll.Pending ↦ F-Future.reaches start.future now.future Poll.Pending
+            | Poll.Ready it ↦ elim it [
+                | Some output ↦ F-Future.reaches start.future now.future (Poll.Ready output)
+                | None ↦ Unit
+              ]
+        ]
+    };
 
     /// The future first, so one that is ready when the timer fires still wins.
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Option<F::Output>> {
@@ -50,4 +64,13 @@ impl<F: Future + Drop> Future for Timeout<F> {
     }
 
     fn finish(pin self) {}
+}
+
+/// Not called: its proof is the claim that dropping a `Timeout`, as a canceled `await` does,
+/// drops its future.
+#[allow(dead_code)]
+fn cancels<F: Future + Drop>(duration: Duration, future: F)
+    ensures { F-Drop.dropped future }
+{
+    drop(timeout(duration, future));
 }

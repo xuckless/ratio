@@ -1,0 +1,35 @@
+-- A `Timeout`'s output is its own future's.
+from RattleGenerated.Prelude use ThisTarget
+mod Time ⦃this_target : ThisTarget⦄ where
+
+from Rattle.ratio.crate.needs use time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal
+from Rattle.std.contracts use sync-keyed_mutex-KeyedMutex-read-Hidden
+from RattleGenerated.Prelude use Poll
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The future was ready, so the `Timeout` gives `Some` of its output. The start that the
+-- future's own poll names, with this timer, is a start the `Timeout` reached it from.
+pub time-impl-Future-for-Timeout-F-poll-returns-in-Ready {𝓁}
+    : ⦃the-sync-keyed_mutex-KeyedMutex-read : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄
+    → time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal {𝓁}
+time-impl-Future-for-Timeout-F-poll-returns-in-Ready generics known =
+    let reaches = generics.F-Future.reaches in
+    let inner = known.poll.ensures in
+    let output = known.in-Ready.field-0 in
+    let old = ap (λ it. it.old) known.as_mut.ensures.value in
+    let new = ap (λ it. it.new) known.as_mut.ensures.value ∙ sym (ap (λ it. it.future) known.end-self) in
+    let ended : (start : generics.F.Value)
+          → reaches start known.as_mut.result.new known.poll.result
+          → reaches start known.args.self.new.future (Poll.Ready output)
+      = λ start reached.
+        subst (λ now. reaches start now (Poll.Ready output)) new
+          (subst (reaches start known.as_mut.result.new) known.in-Ready.is reached) in
+    record {
+      advances = λ start reached.
+          ended start.future
+            (inner.advances start.future (subst (λ now. reaches start.future now Poll.Pending) (sym old) reached));
+      can_finish = λ _ _.
+          let (start, reached) = inner.can_finish output known.in-Ready.is in
+          (record { future = start; timer = known.args.self.new.timer }, ended start reached);
+      waits = λ _ _. refl;
+    }

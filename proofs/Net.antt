@@ -1,0 +1,14 @@
+-- A transfer gives back as many bytes as it was given.
+from RattleGenerated.Prelude use ThisTarget
+mod Net ⦃this_target : ThisTarget⦄ where
+
+from Rattle.ratio.crate.needs use net-transfer-returns-goal
+from std.Path use refl, ◌∙◌
+
+-- The op was awaited from where `Op::new` left it, which is pending with a turn at 0 mod 4:
+-- so its output has the op's length, which is the buffer's. The rest is the tactic's.
+pub net-transfer-returns {𝓁} : net-transfer-returns-goal {𝓁}
+net-transfer-returns known =
+    let made = known.new.ensures.value in
+    let same = (known.await-result.polled known.new.result (record { lower = (refl, made.1) })).lower made.1 ∙ made.0 in
+    grind_qf (same)

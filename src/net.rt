@@ -69,17 +69,23 @@ impl TcpStream {
     }
 
     /// Reads into all of `buffer`; the count says how much of it is new.
-    pub async fn read(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+    pub async fn read(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
+        ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+    {
         transfer(sys::RECV, self.fd.0, buffer).await
     }
 
     /// Writes all of `buffer` or a prefix of it, whose length is the count.
-    pub async fn write(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+    pub async fn write(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
+        ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+    {
         transfer(sys::SEND, self.fd.0, buffer).await
     }
 
     /// Writes every byte of `buffer`. Gives back its allocation, emptied of what was sent.
-    pub async fn write_all(&self, mut buffer: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+    pub async fn write_all(&self, mut buffer: Vec<u8>) -> (io::Result<()>, Vec<u8>)
+        ensures { elim result.0 [ Ok _ ↦ length result.1 ≡ 0 | Err _ ↦ ⊤ ] }
+    {
         while !buffer.is_empty() {
             let (written, rest) = self.write(buffer).await;
             buffer = rest;
@@ -93,12 +99,18 @@ impl TcpStream {
     }
 }
 
-/// Sends or receives `buffer`. The count is clamped to the buffer, whatever the kernel says.
-async fn transfer(opcode: u32, fd: i32, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+/// Sends or receives `buffer`. The count is clamped to the buffer the op gives back,
+/// whatever the kernel says.
+async fn transfer(opcode: u32, fd: i32, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
+    ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+{
     let len = buffer.len();
     let (result, buffer) = Op::new(sys::Op::of(opcode, fd, len as u64, 0), buffer).await;
     match sys::check(result) {
-        Ok(_) => (Ok(sys::count(result, len)), buffer),
+        Ok(_) => {
+            let count = sys::count(result, buffer.len());
+            (Ok(count), buffer)
+        }
         Err(error) => (Err(error), buffer),
     }
 }

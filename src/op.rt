@@ -14,8 +14,10 @@ use crate::sys;
 /// One op. `phase` is its whole lifecycle and moves only through `lifecycle::op_next`;
 /// the other fields are that phase's data, and two ghost counts say who may act on it.
 /// `user`'s other half is with the `Op`, which only Discard makes odd, so while the `Op`
-/// lives the op isn't Abandoned. `kernel`'s other half is in `spare` until submit, then in
-/// the worker's slab while the kernel holds the op, so a reaped op is one the kernel held.
+/// lives the op isn't Abandoned; it is a multiple of 4 exactly while the `Op` awaits its
+/// output, so the poll that gives it finds the bytes whole. `kernel`'s other half is in
+/// `spare` until submit, then in the worker's slab while the kernel holds the op, so a reaped
+/// op is one the kernel held.
 #[derive(Drop)]
 pub struct Inner {
     phase: OpPhase,
@@ -30,11 +32,15 @@ pub struct Inner {
     result: i32,
     /// Input bytes (writes, sends, addresses, times), or room for output (reads, receives).
     bytes: Vec<u8>,
+    /// Their length, until the output takes them.
+    len: usize,
     user: Half,
     kernel: Half,
     spare: Option<Half>,
     ghost owned: { phase ≡ types.Abandoned → specs.count user % 2 ≡ 1 },
     ghost held: { (specs.count kernel ≡ 1) ↔ (specs.kernel_holds phase ≡ true) },
+    ghost awaited: { (specs.count user % 4 ≡ 0) ↔ (specs.awaited phase ≡ true) },
+    ghost sized: { specs.awaited phase ≡ true → length bytes ≡ len },
     ghost unsubmitted: {
         phase ≡ types.Unsubmitted →
             elim spare [ Some it ↦ (it.name ≡ kernel.name) × (specs.count it ≡ 0) | None ↦ ⊥ ]
@@ -42,8 +48,8 @@ pub struct Inner {
 }
 
 impl HasKey for Inner {
-    ghost Key = { ℕ × ℕ };
-    ghost key = { λ it. (it.user.name, it.kernel.name) };
+    ghost Key = { ℕ × ℕ × ℕ };
+    ghost key = { λ it. (it.user.name, it.kernel.name, it.len) };
 }
 
 pub type Cell = KeyedMutex<Inner>;
@@ -60,7 +66,9 @@ pub struct Submitted {
 impl Inner {
     /// The result and the bytes, for the future's output.
     fn output(&mut self) -> (i32, Vec<u8>)
-        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) }
+        requires { specs.awaited self.old.phase ≡ false }
+        ensures bytes { result.1 ≡ self.old.bytes }
+        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) × (self.new.len ≡ self.old.len) }
         panics_only_if { ⊥ }
     {
         (self.result, std::mem::replace(&mut self.bytes, Vec::new()))
@@ -72,10 +80,17 @@ impl Inner {
             (user.old.name ≡ self.old.user.name) × (specs.count user.old % 2 ≡ 0)
             × (cell.first.kernel.name ≡ self.old.kernel.name)
         }
-        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) }
+        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) × (self.new.len ≡ self.old.len) }
         ensures user { (user.new.name ≡ user.old.name) × (specs.count user.new % 2 ≡ 0) }
+        ensures whole {
+            elim result [
+                | Some it ↦ (specs.count user.old % 4 ≡ 0 → length it.1 ≡ self.old.len) × (specs.count user.new % 4 ≡ 2)
+                | None ↦ specs.count user.new % 4 ≡ specs.count user.old % 4
+            ]
+        }
     {
-        // Twice, so the parity stays even: only Discard makes it odd.
+        // Twice, so the parity stays even: only Discard makes it odd. Twice more below unless
+        // this poll gives the output, so the count is a multiple of 4 until it does.
         user.advance(&mut self.user);
         user.advance(&mut self.user);
         // `submit` may panic, so this can't promise not to; it proves its own steps instead.
@@ -98,7 +113,16 @@ impl Inner {
                 }
             }
         }
-        self.phase = lifecycle::op_next(self.phase, OpEvent::Poll).expect("ratio: an op is polled only while its future lives");
+        let from = self.phase;
+        self.phase = lifecycle::op_next(from, OpEvent::Poll).expect("ratio: an op is polled only while its future lives");
+        // The output is given once, from Completed; a later poll finds it gone.
+        match (from, self.phase) {
+            (OpPhase::Completed, OpPhase::Finished) => {}
+            _ => {
+                user.advance(&mut self.user);
+                user.advance(&mut self.user);
+            }
+        }
         if let OpPhase::Finished = self.phase {
             return Some(self.output());
         }
@@ -110,7 +134,7 @@ impl Inner {
     /// Gives the waker to wake once unlocked.
     fn reap(&mut self, mut turn: Half, got: i32) -> Option<Waker>
         requires { (turn.name ≡ self.old.kernel.name) × (specs.count turn ≡ 1) }
-        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) }
+        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) × (self.new.len ≡ self.old.len) }
         panics_only_if { ⊥ }
     {
         turn.advance(&mut self.kernel);
@@ -124,7 +148,7 @@ impl Inner {
     /// frees the cell.
     fn discard(&mut self, mut user: Half) -> (Option<Waker>, Option<(usize, u64)>)
         requires { (user.name ≡ self.old.user.name) × (specs.count user % 2 ≡ 0) }
-        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) }
+        ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) × (self.new.len ≡ self.old.len) }
         panics_only_if { ⊥ }
     {
         user.advance(&mut self.user);
@@ -149,10 +173,13 @@ pub struct Op {
 }
 
 impl Op {
-    pub fn new(op: sys::Op, bytes: Vec<u8>) -> Op {
+    pub fn new(op: sys::Op, bytes: Vec<u8>) -> Op
+        ensures { (result.cell.first.len ≡ length bytes) × elim result.user [ Some it ↦ specs.count it % 4 ≡ 0 | None ↦ ⊥ ] }
+    {
         let (inside, user) = Half::pair();
         let (kernel, spare) = Half::pair();
-        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, key: 0, result: 0, bytes, user: inside, kernel, spare: Some(spare) };
+        let len = bytes.len();
+        let inner = Inner { phase: OpPhase::Unsubmitted, op, waker: None, worker: 0, key: 0, result: 0, bytes, len, user: inside, kernel, spare: Some(spare) };
         Op { cell: Arc::new(KeyedMutex::new(inner)), user: Some(user) }
     }
 }
@@ -163,7 +190,7 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
     let Submitted { cell, turn } = entry;
     let waker = cell.with(move |it|
         requires { (turn.name ≡ it.old.kernel.name) × (specs.count turn ≡ 1) }
-        ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) }
+        ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
     {
         let arrived = sys::count(got, it.bytes.len());
         driver.take(it.key, &mut it.bytes[..arrived]);
@@ -175,8 +202,22 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
     }
 }
 
-impl Future for Op {
+impl<level l> Future<l> for Op logic l {
     type Output = (i32, Vec<u8>);
+
+    /// While it awaits its output it keeps its turn at a multiple of 4, and the output it then
+    /// gives has as many bytes as it was made with. A start that had given its output already
+    /// (2 mod 4), or had no turn, promises nothing.
+    ghost reaches = {
+        λ start now result. Lift {0, l} (elim result [
+            | Poll.Pending ↦
+                (now.cell.first.len ≡ start.cell.first.len)
+                × elim now.user [ Some it ↦ specs.count it % 4 ≡ 0 | None ↦ ⊥ ]
+            | Poll.Ready output ↦
+                elim start.user [ Some it ↦ specs.count it % 4 ≡ 0 | None ↦ ⊥ ]
+                → length output.1 ≡ start.cell.first.len
+        ])
+    };
 
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<(i32, Vec<u8>)> {
         let cell = self.cell.clone();
@@ -188,8 +229,14 @@ impl Future for Op {
                 (user.old.name ≡ it.old.user.name) × (specs.count user.old % 2 ≡ 0)
                 × (cell.first.kernel.name ≡ it.old.kernel.name)
             }
-            ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) }
+            ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
             ensures user { (user.new.name ≡ user.old.name) × (specs.count user.new % 2 ≡ 0) }
+            ensures whole {
+                elim result [
+                    | Some out ↦ (specs.count user.old % 4 ≡ 0 → length out.1 ≡ it.old.len) × (specs.count user.new % 4 ≡ 2)
+                    | None ↦ specs.count user.new % 4 ≡ specs.count user.old % 4
+                ]
+            }
         { it.poll(user, cell, waker) });
         match output {
             Some(output) => Poll::Ready(output),
@@ -205,7 +252,7 @@ impl Drop for Op {
         let Some(user) = self.user.take() else { return };
         let (waker, held) = self.cell.with(move |it|
             requires { (user.name ≡ it.old.user.name) × (specs.count user % 2 ≡ 0) }
-            ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) }
+            ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
         { it.discard(user) });
         drop(waker);
         let Some((worker, key)) = held else { return };
