@@ -1,14 +1,16 @@
 //! A worker's timers: a hierarchical timing wheel (Varghese and Lauck, 1987), laid out as
 //! tokio's: 6 levels of 64 slots, a slot at level L spanning 64^L ticks of 1 ms, so the top
 //! level reaches about 2.2 years. A timer goes in the lowest level whose 64 slots tell its tick
-//! apart from where the wheel is. As the wheel reaches a slot, its timers fire (level 0) or go
-//! down a level. Insert and remove are O(1), and a timer costs no op in the ring: the worker
-//! sleeps in its ring no longer than to the next slot (`bound`), and reads the clock only while
-//! it holds timers.
+//! apart from where the wheel is. As the wheel reaches a slot, its timers go down a level, and
+//! those due within the tick the wheel is at go to one more list, `soon`, which knows its
+//! earliest deadline. Insert and remove are O(1), and a timer costs no op in the ring: the worker
+//! sleeps in its ring no longer than to `SLACK` past the earliest of `soon`'s deadlines, or to
+//! the next slot (`bound`, in nanoseconds), and reads the clock only while it holds timers. So a
+//! timer fires within `SLACK` of its deadline, as the ring's wait wakes, not a tick late.
 //!
 //! Firing is checked per timer, not trusted to the layout: a timer fires only when
-//! `lifecycle::expiry` says the clock is at or past its deadline, in nanoseconds, and one the
-//! wheel comes to early goes back in. So a misplaced timer could only be late, never early.
+//! `lifecycle::expiry` says the clock is at or past its deadline, in nanoseconds, and one not
+//! due yet stays in `soon`. So a misplaced timer could only be late, never early.
 
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
@@ -20,6 +22,11 @@ use crate::slab::Slab;
 pub const TICK: u64 = 1_000_000;
 const LEVELS: usize = 6;
 const SLOTS: usize = 64;
+/// How long past the earliest deadline a worker sleeps, in nanoseconds, so that timers due
+/// close together fire in one wake-up (Linux's timer slack, 50 µs by default, does the same).
+pub const SLACK: u64 = 50_000;
+/// The list after the levels' slots: timers due within the tick the wheel is at.
+const SOON: usize = 384;
 
 /// What a timer's `time::Sleep` and its wheel share.
 #[derive(Drop)]
@@ -36,7 +43,7 @@ struct Entry {
     /// When it is due, in nanoseconds on `sys::clock_ns`.
     deadline: u64,
     cell: Cell,
-    /// Its slot among all levels' (`index`), and its place in that slot's list.
+    /// Its slot among all levels' (`index`), or `SOON`, and its place in that list.
     index: usize,
     at: usize,
 }
@@ -47,8 +54,11 @@ pub struct Wheel {
     elapsed: u64,
     /// The latest clock reading it was given: if the clock goes back, the wheel doesn't.
     now: u64,
-    /// LEVELS × SLOTS lists of keys into `entries`, level by level.
-    slots: [Vec<u64>; 384],
+    /// LEVELS × SLOTS lists of keys into `entries`, level by level, then `soon`'s.
+    slots: [Vec<u64>; 385],
+    /// No timer in `soon` is due before this (u64::MAX: none is). A removal leaves it as it
+    /// was, so it may be early, never late.
+    soonest: u64,
     /// For each level, a bit for each of its slots whose list isn't empty.
     occupied: [u64; LEVELS],
     entries: Slab<Entry>,
@@ -76,7 +86,15 @@ fn index(level: usize, tick: u64) -> usize
 
 impl Wheel {
     pub fn new() -> Wheel {
-        Wheel { elapsed: 0, now: 0, slots: core::array::from_fn(|_| Vec::new()), occupied: [0; LEVELS], entries: Slab::new(), len: 0 }
+        Wheel {
+            elapsed: 0,
+            now: 0,
+            slots: core::array::from_fn(|_| Vec::new()),
+            soonest: u64::MAX,
+            occupied: [0; LEVELS],
+            entries: Slab::new(),
+            len: 0,
+        }
     }
 
     /// How many timers it holds, cancelled ones whose `Sleep` was dropped elsewhere included.
@@ -111,8 +129,8 @@ impl Wheel {
         }
     }
 
-    /// Fires every timer due at `now` (nanoseconds) and moves the others down, waking each fired
-    /// timer's task.
+    /// Moves the wheel to `now` (nanoseconds), moving timers down as it reaches their slots, and
+    /// fires every timer due by then, waking its task.
     pub fn expire(&mut self, now: u64) {
         if self.now < now {
             self.now = now;
@@ -127,45 +145,59 @@ impl Wheel {
             let index = index(level, start);
             self.elapsed = start;
             self.occupied[level] &= !(1u64 << (index % SLOTS));
-            let keys = core::mem::take(&mut self.slots[index]);
-            for key in keys {
-                let Some(entry) = self.entries.get_mut(key) else { continue };
-                let event = lifecycle::expiry(entry.deadline, self.now);
-                let (phase, waker) = {
-                    let mut timer = entry.cell.lock();
-                    let phase = lifecycle::timer_next(timer.phase, event);
-                    if let Some(next) = phase {
-                        timer.phase = next;
-                    }
-                    let waker = match phase {
-                        Some(TimerPhase::Fired) => timer.waker.take(),
-                        _ => None,
-                    };
-                    (phase, waker)
-                };
-                match phase {
-                    Some(TimerPhase::Armed) => self.place(key),
-                    _ => {
-                        drop(self.entries.take(key));
-                        self.len = self.len.saturating_sub(1);
-                    }
-                }
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
+            for key in core::mem::take(&mut self.slots[index]) {
+                self.place(key);
             }
         }
         if self.elapsed < tick {
             self.elapsed = tick;
         }
+        if self.now < self.soonest {
+            return;
+        }
+        self.soonest = u64::MAX;
+        for key in core::mem::take(&mut self.slots[SOON]) {
+            let Some(entry) = self.entries.get_mut(key) else { continue };
+            let event = lifecycle::expiry(entry.deadline, self.now);
+            let (phase, waker) = {
+                let mut timer = entry.cell.lock();
+                let phase = lifecycle::timer_next(timer.phase, event);
+                if let Some(next) = phase {
+                    timer.phase = next;
+                }
+                let waker = match phase {
+                    Some(TimerPhase::Fired) => timer.waker.take(),
+                    _ => None,
+                };
+                (phase, waker)
+            };
+            match phase {
+                Some(TimerPhase::Armed) => self.place(key),
+                _ => {
+                    drop(self.entries.take(key));
+                    self.len = self.len.saturating_sub(1);
+                }
+            }
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
     }
 
-    /// How long a worker may sleep before the wheel's next slot comes up, from `now`: whole
-    /// milliseconds, rounded up, at most i32::MAX; -1 for no timer.
-    pub fn bound(&self, now: u64) -> i32 {
-        let Some((_, start)) = self.next() else { return -1 };
-        let ticks = start.saturating_sub(now / TICK);
-        if ticks < i32::MAX as u64 { ticks as i32 } else { i32::MAX }
+    /// How long a worker may sleep from `now`, in nanoseconds: until `SLACK` past the earliest
+    /// timer's deadline, or the wheel's next slot, at most i64::MAX; -1 for neither.
+    pub fn bound(&self, now: u64) -> i64 {
+        let next = match self.next() {
+            Some((_, start)) => start.saturating_mul(TICK),
+            None => u64::MAX,
+        };
+        let soon = self.soonest.saturating_add(SLACK);
+        let at = if soon < next { soon } else { next };
+        if at == u64::MAX {
+            return -1;
+        }
+        let left = at.saturating_sub(now);
+        if left < i64::MAX as u64 { left as i64 } else { i64::MAX }
     }
 
     /// The next slot that holds timers: its level and the tick it starts at, whose `index` at
@@ -191,19 +223,26 @@ impl Wheel {
         None
     }
 
-    /// Lists timer `key` in the slot for its deadline, on the tick after the wheel's at the
-    /// earliest.
+    /// Lists timer `key` in the slot of the tick its deadline is in, or in `soon` if the wheel
+    /// is at or past that tick.
     fn place(&mut self, key: u64) {
         let elapsed = self.elapsed;
         let Some(entry) = self.entries.get_mut(key) else { return };
-        let due = entry.deadline / TICK + if entry.deadline % TICK == 0 { 0 } else { 1 };
-        let tick = if due > elapsed { due } else { elapsed.saturating_add(1) };
-        let level = level(elapsed, tick);
-        let index = index(level, tick);
+        let tick = entry.deadline / TICK;
+        let index = if tick > elapsed {
+            let level = level(elapsed, tick);
+            let index = index(level, tick);
+            self.occupied[level] |= 1u64 << (index % SLOTS);
+            index
+        } else {
+            if entry.deadline < self.soonest {
+                self.soonest = entry.deadline;
+            }
+            SOON
+        };
         entry.index = index;
         entry.at = self.slots[index].len();
         self.slots[index].push(key);
-        self.occupied[level] |= 1u64 << (index % SLOTS);
     }
 
     /// Takes the key at `at` out of slot `index`'s list, moving the last into its place.

@@ -937,15 +937,16 @@ uint64_t ratio_clock_ns(void) {
 }
 
 // Waits are in milliseconds: one that would hold a ready completion for less than a
-// millisecond more ends at once, as the contract allows; max_ms is waited out in full.
-int ratio_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int32_t max_ms) {
+// millisecond more ends at once, as the contract allows; max_ns is waited out in full, rounded
+// up to a millisecond.
+int ratio_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
     struct ratio_driver *d = (struct ratio_driver *)owned(handle);
     if (!d) return -RATIO_EBADF;
     uint32_t started = d->queued;
     d->queued = 0;
     for (uint32_t i = 0; i < started; i++) start(d, &d->queue[i]);
     int64_t begun = now_ns(), gather = begun + (int64_t)min_usec * 1000;
-    int64_t end = max_ms >= 0 ? begun + (int64_t)max_ms * 1000000 : INT64_MAX;
+    int64_t end = max_ns >= 0 && max_ns < INT64_MAX - begun ? begun + max_ns : INT64_MAX;
     for (;;) {
         int n;
         while ((n = dequeue(d, 0)) == 64) {}

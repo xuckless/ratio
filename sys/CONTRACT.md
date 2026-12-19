@@ -43,7 +43,7 @@ Errors are negative `RATIO_E*` values from `driver.h`, the same numbers on every
 | 1.0 | First version. |
 | 2.0 | CONNECT's data is a `struct ratio_addr`, not a `sockaddr` ([§3](#3-types)): no OS address layout reaches a binding. New: SENDTO and RECVFROM ([§8](#8-opcodes-and-their-data)), `take_msg`, the socket helpers for every family (IPv4, IPv6, Unix; stream and datagram), `RATIO_MAX_DATAGRAM`. A 1.x binding that never pushes CONNECT runs unchanged. |
 | 2.1 | Lent buffers ([§6](#lent-buffers)): `ratio_buf_alloc`, `ratio_buf_free`, `ratio_driver_push_buf`, `ratio_driver_take_buf`, zero copy without giving up the driver's ownership. `RATIO_SEND_ZC` ([§8](#8-opcodes-and-their-data)): a send the OS makes from the driver's buffer, whose data take frees only after the OS's notification. `ratio_driver_drain` ([§11](#11-close)): close without a leak. `RATIO_RECV_DGRAM` ([§8](#8-opcodes-and-their-data)): one datagram with its truncation flag and no sender, for a connected socket. `ratio_driver_take_buf_msg`: take_buf with take_msg's flags. `ratio_buf_bytes`: a binding's record of a lent buffer as a slice. A SEND_ZC the OS can't pin goes as a copy, flagged `RATIO_MSG_COPIED`. Close frees reaped data it held and leaves LENT buffers allocated. Nothing a 2.0 binding calls changes. |
-| 2.2 | `ratio_driver_wait_min`: a wait that gathers completions, for up to `min_usec` past the start once one is ready, bounded by `max_ms` ([§9](#9-functions)). `ratio_driver_wait` is `wait_min` with no times. `ratio_clock_ns`: the monotonic clock, for a runtime's own timers. Nothing a 2.1 binding calls changes. |
+| 2.2 | `ratio_driver_wait_min`: a wait that gathers completions, for up to `min_usec` past the start once one is ready, bounded by `max_ns` ([§9](#9-functions)). `ratio_driver_wait` is `wait_min` with no times. `ratio_clock_ns`: the monotonic clock, for a runtime's own timers. Nothing a 2.1 binding calls changes. |
 | 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). Errors are the `RATIO_E*` constants, Linux's numbers on every OS ([Errors](#errors)); on Linux nothing changes. |
 
 ## 3. Types
@@ -269,7 +269,7 @@ Returns a count ≥ 0 or -`RATIO_E*`. The count's meaning is backend-specific ([
 
 A wait may return with nothing to reap (a notify, a signal, or [uring] deferred work). Callers loop.
 
-### `int ratio_driver_wait_min(int64_t driver, uint32_t min_complete, uint32_t min_usec, int32_t max_ms)`
+### `int ratio_driver_wait_min(int64_t driver, uint32_t min_complete, uint32_t min_usec, int64_t max_ns)`
 
 Owner only (2.2). `wait`, gathering completions into fewer, larger batches: fewer wake-ups and context switches under load, and none of a busy-polling loop's CPU. Submits every queued op, then blocks until the first of:
 
@@ -277,14 +277,14 @@ Owner only (2.2). `wait`, gathering completions into fewer, larger batches: fewe
 |---|---|
 | `min_complete` ready | as `wait`: a notify counts as one |
 | one ready, and `min_usec` past | at least one completion (or a notify) is ready and `min_usec` µs have passed since the wait began. So no completion, and no notify, waits more than `min_usec` past its arrival |
-| `max_ms` past | `max_ms` ≥ 0 ms have passed since the wait began, whatever is ready. It is no error |
+| `max_ns` past | `max_ns` ≥ 0 ns have passed since the wait began, whatever is ready ([iocp]: rounded up to a millisecond). It is no error |
 
-`min_complete = 0` never blocks. `min_usec = 0` waits for all `min_complete`, as `wait` does: `wait(d, n)` is `wait_min(d, n, 0, -1)`. `max_ms` < 0 sets no bound. It may end sooner, as `wait` may (a signal, deferred work): the rows bound how long it holds what is ready, and the caller reaps and loops. Returns as `wait` does, with its errors.
+`min_complete = 0` never blocks. `min_usec = 0` waits for all `min_complete`, as `wait` does: `wait(d, n)` is `wait_min(d, n, 0, -1)`. `max_ns` < 0 sets no bound; 0 never blocks. It may end sooner, as `wait` may (a signal, deferred work): the rows bound how long it holds what is ready, and the caller reaps and loops. Returns as `wait` does, with its errors.
 
-- [uring]: one `io_uring_enter` with `IORING_ENTER_EXT_ARG` and an `io_uring_getevents_arg` of `min_wait_usec` (Linux 6.12, `IORING_FEAT_MIN_TIMEOUT`, checked at open) and `ts` for `max_ms`, whose -ETIME it turns into a count. The kernel applies `ts` only after `min_wait_usec`, so `min_usec` is cut to `max_ms`. Without `IORING_FEAT_MIN_TIMEOUT` a `min_usec` makes the wait end at the first completion. A TIMEOUT op that fires ends any wait, `wait`'s too: the kernel wakes every waiter on a timeout.
-- [kqueue]: `kevent` in a loop, its timeout the time left to the row that comes first, on `ratio_clock_ns`.
-- [iocp]: `GetQueuedCompletionStatusEx` in a loop, in milliseconds: a wait that would hold a ready completion less than a millisecond more ends at once; `max_ms` is waited out in full.
-- driver_test's `waits_min`: min reached, a ready one held at most `min_usec`, one alone with `min_complete` 8, `max_ms` with none, `max_ms` before `min_usec`, a notify, `min_complete` 0; its io_uring section: gathering past the first with `min_wait_usec`, and ending at the first without (a test hook). driver_fuzz calls it with any arguments, and checks that `max_ms` bounds it.
+- [uring]: one `io_uring_enter` with `IORING_ENTER_EXT_ARG` and an `io_uring_getevents_arg` of `min_wait_usec` (Linux 6.12, `IORING_FEAT_MIN_TIMEOUT`, checked at open) and `ts` for `max_ns`, whose -ETIME it turns into a count. The kernel applies `ts` only after `min_wait_usec`, so `min_usec` is cut to `max_ns`. Without `IORING_FEAT_MIN_TIMEOUT` a `min_usec` makes the wait end at the first completion. A TIMEOUT op that fires ends any wait, `wait`'s too: the kernel wakes every waiter on a timeout.
+- [kqueue]: `kevent` in a loop, its timeout the time left to the row that comes first, on `ratio_clock_ns`, in nanoseconds.
+- [iocp]: `GetQueuedCompletionStatusEx` in a loop, in milliseconds: a wait that would hold a ready completion less than a millisecond more ends at once; `max_ns` is waited out in full, rounded up to a millisecond.
+- driver_test's `waits_min`: min reached, a ready one held at most `min_usec`, one alone with `min_complete` 8, `max_ns` with none, `max_ns` before `min_usec`, `max_ns` under a millisecond, `max_ns` 0, a notify, `min_complete` 0; its io_uring section: gathering past the first with `min_wait_usec`, and ending at the first without (a test hook). driver_fuzz calls it with any arguments, with bounds from below a millisecond to 19 ms, and checks that `max_ns` bounds it.
 
 ### `uint64_t ratio_clock_ns(void)`
 

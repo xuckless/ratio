@@ -1040,15 +1040,17 @@ static void notify_wakes_wait(int64_t d) {
 // wait_min (CONTRACT.md §9): one row's arrivals, a byte on each of two socket pairs at so
 // many ms (0: none), each for a RECV pushed first (users 1 and 2), and a notify at
 // `notify_ms` (0: none), all from another thread; then one wait_min, which must reap
-// `reaped` of the RECVs and take between `low` and `high` ms. The rest are then waited out.
+// `reaped` of the RECVs and take between `low` and `high` µs. The rest are then waited out.
 // Bytes, not TIMEOUTs: [uring] a TIMEOUT that fires ends any wait. Timings have room for a
 // loaded machine.
+#define MS(n) ((int64_t)(n) * 1000000)
+
 struct gather {
     const char *name;
     int arrivals[2];
     int notify_ms;
     uint32_t min_complete, min_usec;
-    int32_t max_ms;
+    int64_t max_ns;
     int reaped;
     uint64_t low, high;
 };
@@ -1094,8 +1096,8 @@ static void gathers(int64_t d, const struct gather *rows, size_t n) {
         pthread_t thread;
         pthread_create(&thread, NULL, feeder, &f);
         uint64_t start = ratio_clock_ns();
-        CHECK(row->name, ratio_driver_wait_min(d, row->min_complete, row->min_usec, row->max_ms) >= 0, 1);
-        uint64_t took = (ratio_clock_ns() - start) / 1000000;
+        CHECK(row->name, ratio_driver_wait_min(d, row->min_complete, row->min_usec, row->max_ns) >= 0, 1);
+        uint64_t took = (ratio_clock_ns() - start) / 1000;
         struct ratio_done done[4];
         int got = ratio_driver_reap(d, done, 4);
         for (int k = 0; k < got; k++) {
@@ -1105,7 +1107,7 @@ static void gathers(int64_t d, const struct gather *rows, size_t n) {
         CHECK(row->name, got, row->reaped);
         if (took < row->low || took > row->high) {
             __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);
-            fprintf(stderr, "FAIL %s: took %llu ms, want %llu to %llu\n", row->name, (unsigned long long)took, (unsigned long long)row->low, (unsigned long long)row->high);
+            fprintf(stderr, "FAIL %s: took %llu us, want %llu to %llu\n", row->name, (unsigned long long)took, (unsigned long long)row->low, (unsigned long long)row->high);
         }
         until(d, results, 2, 0, NULL, 0);
         pthread_join(thread, NULL);
@@ -1118,13 +1120,16 @@ static void gathers(int64_t d, const struct gather *rows, size_t n) {
 
 static void waits_min(int64_t d) {
     static const struct gather rows[] = {
-        {"wait_min: min_complete reached", {5, 30}, 0, 2, 0, 5000, 2, 25, 1000},
-        {"wait_min: a ready one waits at most min_usec", {5, 500}, 0, 2, 20000, 5000, 1, 4, 400},
-        {"wait_min: one alone wakes within min_usec", {30}, 0, 8, 5000, 5000, 1, 25, 400},
-        {"wait_min: max_ms ends it with none", {0}, 0, 1, 1000, 30, 0, 29, 400},
-        {"wait_min: max_ms ends it before min_usec", {0}, 0, 8, 500000, 30, 0, 29, 400},
-        {"wait_min: a notify ends it", {0}, 20, 8, 1000, 5000, 0, 15, 1000},
-        {"wait_min: min_complete 0 never blocks", {200}, 0, 0, 1000, 1000, 0, 0, 150},
+        {"wait_min: min_complete reached", {5, 30}, 0, 2, 0, MS(5000), 2, 25000, 1000000},
+        {"wait_min: a ready one waits at most min_usec", {5, 500}, 0, 2, 20000, MS(5000), 1, 4000, 400000},
+        {"wait_min: one alone wakes within min_usec", {30}, 0, 8, 5000, MS(5000), 1, 25000, 400000},
+        {"wait_min: max_ns ends it with none", {0}, 0, 1, 1000, MS(30), 0, 29000, 400000},
+        {"wait_min: max_ns ends it before min_usec", {0}, 0, 8, 500000, MS(30), 0, 29000, 400000},
+        {"wait_min: a notify ends it", {0}, 20, 8, 1000, MS(5000), 0, 15000, 1000000},
+        // Under a millisecond: [iocp] rounds up to one, so only the floor is exact everywhere.
+        {"wait_min: max_ns ends it within a millisecond", {0}, 0, 1, 0, 400000, 0, 400, 150000},
+        {"wait_min: max_ns 0 never blocks", {0}, 0, 8, 1000, 0, 0, 0, 150000},
+        {"wait_min: min_complete 0 never blocks", {200}, 0, 0, 1000, MS(1000), 0, 0, 150000},
     };
     gathers(d, rows, sizeof rows / sizeof *rows);
     uint64_t before = ratio_clock_ns();
@@ -1391,10 +1396,10 @@ static void uring_only(void) {
     int min_wait = ring >= 0 && (params.features & IORING_FEAT_MIN_TIMEOUT);
     if (ring >= 0) close(ring);
     static const struct gather kernel[] = {
-        {"wait_min gathers past the first", {2, 10}, 0, 8, 30000, 5000, 2, 25, 400},
+        {"wait_min gathers past the first", {2, 10}, 0, 8, 30000, MS(5000), 2, 25000, 400000},
     };
     static const struct gather fallback[] = {
-        {"wait_min without min_wait_usec ends at the first", {2, 10}, 0, 8, 30000, 5000, 1, 1, 25},
+        {"wait_min without min_wait_usec ends at the first", {2, 10}, 0, 8, 30000, MS(5000), 1, 1000, 25000},
     };
     int64_t d = ratio_driver_open(8);
     if (min_wait) gathers(d, kernel, 1);

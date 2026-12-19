@@ -47,7 +47,7 @@ Groups:
 | 24 | P | Each worker's run queue is a `Mutex<VecDeque>`, not a lock-free deque | 2 of the 9 lock pairs per op, about 5% user plus 2% queue work (measured share) | `src/runtime.rt` `Queue` |
 | 25 | P | A new `Waker` (an `Arc` clone and drop) per task run, and one kept per pending op | 2% user, plus part of the 4% `Arc` drops (measured) | `src/task.rt` `Queued::run`, `src/op.rt` `Inner::poll` |
 | 26 | N | No zero-copy send (`SEND_ZC`) | server CPU per MB −35% to −53% with 64 KB sends on the bare ring, but MB/s −13% at 64 connections; unusable at 16 KB (measured). **Reversible (driver 2.1, `RATIO_SEND_ZC`)**, but through the driver on loopback it cost +2–11% CPU per MB (measured) | `ratio_driver_push`, SEND row of `OPS` |
-| 27 | L | Timers have 1 ms resolution (the wheel's tick and the wait's `max_ms`) | `sleep` wakes 1.1–1.3 ms past its deadline (p50), against 4–7 µs with a TIMEOUT op per timer; CPU per timer op 4–9× less (measured) | `src/wheel.rt` `TICK`, `Wheel::bound` |
+| 27 | L | Timer slack: a worker sleeps to 50 µs past its earliest timer's deadline, so timers due close together fire in one wake-up | `sleep` p50 lateness 21–61 µs against 4–16 µs with none. Saves CPU, does not cost it: with no slack, CPU per timer op is 1.6–3.3× higher at 1 worker and 1.2–1.4× at 16 (measured) | `src/wheel.rt` `SLACK` |
 
 Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); multishot receive over a provided-buffer ring, 15–27% slower. Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
 
@@ -343,14 +343,13 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
 ## Latency for CPU
 
-### 27. Timers have 1 ms resolution
+### 27. Timer slack
 
-- **What:** `sleep` and `timeout` sit in their worker's timing wheel (`src/wheel.rt`), whose slots are 1 ms ticks, and a worker with timers sleeps in its ring for whole milliseconds (`ratio_driver_wait_min`'s `max_ms`). A timer is due at its deadline rounded up to a tick, and the worker wakes up to 1 ms after that: about 1 ms late on average, under 2.1 ms at p99. Before (to 303db43) each timer was a TIMEOUT op in the ring, exact to the kernel's hrtimer.
-- **Protects against:** nothing; it buys CPU. A TIMEOUT op per timer costs an SQE, a completion, an op cell and slab slot, and a CANCEL op when it is dropped first, which is the usual end of a `timeout`. Measured with `examples/timers` (`bench/README.md`, "Timers"): CPU per timer op 1.02 → 0.26 µs (sleep, 1 worker) and 1.51 → 0.17 µs (timeout), 2.47 → 0.70 and 2.50 → 0.43 µs at 16 workers. A sleep never ends early either way (`lifecycle::expiry`, `timer_next`).
-- **Where:** `src/wheel.rt` `TICK` and `Wheel::bound`; `ratio_driver_wait_min`'s `max_ms`.
-- **To reverse:** a finer wait bound (a `max_usec`, or one TIMEOUT op for the earliest deadline, re-armed when it changes) and a finer tick; IOCP's wait is in milliseconds anyway. Must hold: a timer fires only at or after its deadline, by the clock (`expiry`), whatever the wheel's layout.
-- **In other languages:** tokio has the same 1 ms wheel; libuv and libxev keep heaps with millisecond poll timeouts.
-
+- **What:** `sleep` and `timeout` sit in their worker's timing wheel (`src/wheel.rt`), and a worker with timers sleeps in its ring until `SLACK` (50 µs) past the earliest timer's deadline (`ratio_driver_wait_min`'s `max_ns`), then fires every timer due by then. So timers due within 50 µs of each other cost one wake-up, and each fires up to 50 µs late, never early.
+- **Protects against:** nothing; it buys CPU. Without slack the worker wakes once per distinct deadline. Measured with `examples/timers` (`bench/README.md`, "Timers"), CPU per timer op, slack 0 → 50 µs: 0.80 → 0.29 µs (sleep, 1 worker), 0.46 → 0.21 (timeout, 1 worker), 2.57 → 1.83 (sleep, 16 workers), 1.31 → 1.08 (timeout, 16 workers); p50 lateness 8–16 → 21–61 µs. 100 µs of slack would give 1.27 and 0.80 µs at 16 workers for p50 44–118 µs; 1 ms ticks with no exact bound (5ec9197) gave 0.17–0.76 µs for 1.0–1.3 ms.
+- **Where:** `src/wheel.rt` `SLACK`, `Wheel::bound`.
+- **To reverse:** `SLACK = 0`. On IOCP the wait is in milliseconds anyway, so there a timer is up to 1 ms late whatever the slack. Must hold: a timer fires only at or after its deadline, by the clock (`lifecycle::expiry`).
+- **In other languages:** Linux's timer slack is 50 µs by default for the same reason; tokio rounds to 1 ms.
 
 ## The account
 

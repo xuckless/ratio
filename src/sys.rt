@@ -162,7 +162,7 @@ unsafe extern "C" {
         panics_only_if { ⊥ };
     safe fn ratio_driver_wait(driver: i64, min_complete: u32) -> i32
         panics_only_if { ⊥ };
-    safe fn ratio_driver_wait_min(driver: i64, min_complete: u32, min_usec: u32, max_ms: i32) -> i32
+    safe fn ratio_driver_wait_min(driver: i64, min_complete: u32, min_usec: u32, max_ns: i64) -> i32
         panics_only_if { ⊥ };
     // Claims nothing of its result: the wheel keeps its own time from going back.
     safe fn ratio_clock_ns() -> u64
@@ -252,11 +252,11 @@ impl Driver {
     }
 
     /// `wait`, gathering: blocks until `min_complete` completions, or until one is ready and
-    /// `min_usec` passed since the start, or until `max_ms` passed (< 0: no bound), or a notify.
-    pub fn wait_min(&mut self, min_complete: u32, min_usec: u32, max_ms: i32)
+    /// `min_usec` passed since the start, or until `max_ns` passed (< 0: no bound), or a notify.
+    pub fn wait_min(&mut self, min_complete: u32, min_usec: u32, max_ns: i64)
         panics_only_if { ⊥ }
     {
-        ratio_driver_wait_min(self.handle, min_complete, min_usec, max_ms);
+        ratio_driver_wait_min(self.handle, min_complete, min_usec, max_ns);
     }
 
     /// Fills the front of `out` with completions and says how many.

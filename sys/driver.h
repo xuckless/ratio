@@ -205,12 +205,13 @@ int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *
 int ratio_driver_wait(int64_t driver, uint32_t min_complete);
 
 // wait, gathering completions (2.2): blocks until `min_complete` are ready, or until at least one
-// is ready and `min_usec` has passed since the wait began, or until `max_ms` has passed (< 0: no
-// bound). A notify counts as a completion, as in wait. So a completion, or a notify, is held at
-// most `min_usec` past its arrival, and with none the wait ends by `max_ms`; it may end sooner
-// (CONTRACT.md §9). min_usec = 0 waits for all min_complete, as wait does: wait(d, n) is
-// wait_min(d, n, 0, -1). The time bound passing is no error. Returns as wait does.
-int ratio_driver_wait_min(int64_t driver, uint32_t min_complete, uint32_t min_usec, int32_t max_ms);
+// is ready and `min_usec` has passed since the wait began, or until `max_ns` nanoseconds have
+// passed (< 0: no bound; IOCP rounds it up to a millisecond). A notify counts as a completion, as
+// in wait. So a completion, or a notify, is held at most `min_usec` past its arrival, and with
+// none the wait ends by `max_ns`; it may end sooner (CONTRACT.md §9). min_usec = 0 waits for all
+// min_complete, as wait does: wait(d, n) is wait_min(d, n, 0, -1). The time bound passing is no
+// error. Returns as wait does.
+int ratio_driver_wait_min(int64_t driver, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
 
 // A monotonic clock, in nanoseconds since some fixed point in the past (2.2): the one TIMEOUT and
 // wait_min count on. For a runtime's own timers. Any thread.

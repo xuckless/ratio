@@ -332,7 +332,7 @@ The base of these numbers (main, 88ef96f) is the 3f694ba table above within nois
 
 ## Gathering completions (`ratio_driver_wait_min`): in the driver, not in ratio's loop
 
-Driver 2.2 adds `ratio_driver_wait_min(d, min_complete, min_usec, max_ms)` (`sys/CONTRACT.md`): on io_uring 6.12+ the kernel's `min_wait_usec` (`IORING_ENTER_EXT_ARG`, feature `IORING_FEAT_MIN_TIMEOUT`), so a waiter can take 8 completions in one wake-up instead of one, as `proxy.c -w8 -t250` does. Tried in ratio's park (the only place the worker blocks, with nothing to run), measured on the echo server with `perf stat` and `/proc` context switches, interleaved, after 40 s of load on every CPU; server on P-cores (1 worker on CPU 2, 28 on 0–15 and 16–27 shared with the client as before). MB/s, CPU ms per MB, context switches per MB, ping-pong p50:
+Driver 2.2 adds `ratio_driver_wait_min(d, min_complete, min_usec, max_ns)` (`sys/CONTRACT.md`): on io_uring 6.12+ the kernel's `min_wait_usec` (`IORING_ENTER_EXT_ARG`, feature `IORING_FEAT_MIN_TIMEOUT`), so a waiter can take 8 completions in one wake-up instead of one, as `proxy.c -w8 -t250` does. Tried in ratio's park (the only place the worker blocks, with nothing to run), measured on the echo server with `perf stat` and `/proc` context switches, interleaved, after 40 s of load on every CPU; server on P-cores (1 worker on CPU 2, 28 on 0–15 and 16–27 shared with the client as before). MB/s, CPU ms per MB, context switches per MB, ping-pong p50:
 
 | park waits for | 28 w 64 × 16 KB | 28 w 512 × 200 KB | 28 w ping-pong 8 × 64 B p50 | 1 w ping-pong 1 × 64 B p50 |
 |---|---:|---:|---:|---:|
@@ -359,20 +359,36 @@ All within noise, spread within earlier levels. A worker with I/O in flight rare
 
 ## Timers: a timing wheel per worker instead of a TIMEOUT op per timer
 
-`sleep` and `timeout` used to push a TIMEOUT op each, and a dropped `timeout` a CANCEL. Now each worker has a hierarchical timing wheel (`src/wheel.rt`, tokio's layout: 6 levels × 64 slots of 1 ms ticks), and a worker with timers sleeps in its ring no longer than to the wheel's next slot (`ratio_driver_wait_min`'s `max_ms`). Measured with `examples/timers` (`timers sleep|timeout TASKS ROUNDS`: each task sleeps 1–5 ms per round, or awaits that sleep under a 1 s timeout that never fires), 5 interleaved rounds after 40 s of load on every CPU, `perf stat` task-clock of the whole process over timer ops, medians [min–max]; lateness is how long past its duration each sleep took, measured by the task:
+`sleep` and `timeout` used to push a TIMEOUT op each, and a dropped `timeout` a CANCEL. Now each worker has a hierarchical timing wheel (`src/wheel.rt`, tokio's layout: 6 levels × 64 slots of 1 ms ticks, plus a list of the timers due within the current tick that knows its earliest deadline). A worker with timers sleeps in its ring until `SLACK` past the earliest deadline, or to the wheel's next slot (`ratio_driver_wait_min`'s `max_ns`). Measured with `examples/timers` (`timers sleep|timeout TASKS ROUNDS`: each task sleeps 1–5 ms per round, or awaits that sleep under a 1 s timeout that never fires; a timer op is a sleep, or a timeout and its sleep), 5 interleaved rounds after 40 s of load on every CPU, `perf stat` task-clock of the whole process over timer ops, medians [min–max]; lateness is how long past its duration each sleep took, measured by the task. "1 ms wheel" is 5ec9197, which slept to whole milliseconds; "exact" is the wheel with a nanosecond bound, by slack:
 
-| point | | CPU µs per timer op | lateness p50 µs | p99 µs | seconds |
-|---|---|---|---|---|---|
-| 1 worker, sleep, 2000 × 100 | TIMEOUT op | 1.02 [1.02–1.03] | 4 [3–4] | 212 [191–220] | 0.305 |
-| | wheel | 0.26 [0.25–0.26] | 1305 [1290–1306] | 1833 [1722–1875] | 0.414 |
-| 1 worker, timeout, 2000 × 100 | TIMEOUT op | 1.51 [1.51–1.51] | 2925 [2907–2944] | 3745 [3726–4011] | 0.601 |
-| | wheel | 0.17 [0.17–0.18] | 1079 [990–1228] | 1976 [1928–1999] | 0.419 |
-| 16 workers, sleep, 20000 × 50 | TIMEOUT op | 2.47 [2.45–2.50] | 7 [6–7] | 130 [65–140] | 0.168 |
-| | wheel | 0.70 [0.70–0.72] | 1120 [1071–1144] | 2048 [2020–2091] | 0.226 |
-| 16 workers, timeout, 20000 × 50 | TIMEOUT op | 2.50 [2.37–2.53] | 678 [556–1420] | 19030 [7054–25830] | 0.358 |
-| | wheel | 0.43 [0.41–0.51] | 1161 [1125–1194] | 2116 [2050–2216] | 0.230 |
+| point | | CPU µs per timer op | lateness p50 µs | p99 µs |
+|---|---|---|---|---|
+| 1 worker, sleep, 2000 × 100 | TIMEOUT op | 1.03 [1.02–1.05] | 4 [3–4] | 250 [193–295] |
+| | 1 ms wheel | 0.25 [0.24–0.25] | 1308 [1281–1312] | 1730 [1709–1836] |
+| | exact, no slack | 0.80 [0.77–0.84] | 8 [8–8] | 122 [81–143] |
+| | **exact, 50 µs** | **0.29 [0.29–0.30]** | **61 [59–61]** | **167 [148–197]** |
+| | exact, 100 µs | 0.27 [0.27–0.28] | 118 [112–119] | 261 [193–299] |
+| | exact, 250 µs | 0.26 [0.26–0.27] | 259 [241–268] | 447 [400–454] |
+| 1 worker, timeout, 2000 × 100 | TIMEOUT op | 1.51 [1.51–1.52] | 2920 [2916–2966] | 3745 [3706–4080] |
+| | 1 ms wheel | 0.17 [0.17–0.17] | 1021 [955–1237] | 1954 [1917–1997] |
+| | exact, no slack | 0.46 [0.46–0.48] | 9 [9–10] | 92 [74–123] |
+| | **exact, 50 µs** | **0.21 [0.20–0.21]** | **58 [57–58]** | **195 [171–213]** |
+| | exact, 100 µs | 0.19 [0.19–0.19] | 110 [110–111] | 236 [221–289] |
+| | exact, 250 µs | 0.18 [0.18–0.18] | 237 [225–262] | 457 [441–477] |
+| 16 workers, sleep, 20000 × 50 | TIMEOUT op | 2.49 [2.47–2.56] | 8 [7–8] | 104 [76–175] |
+| | 1 ms wheel | 0.76 [0.73–0.78] | 1105 [1056–1121] | 2028 [1992–2041] |
+| | exact, no slack | 2.57 [2.55–2.58] | 16 [16–17] | 56 [53–112] |
+| | **exact, 50 µs** | **1.83 [1.72–2.16]** | **23 [21–26]** | **87 [80–260]** |
+| | exact, 100 µs | 1.27 [1.15–1.39] | 48 [41–52] | 164 [144–197] |
+| | exact, 250 µs | 1.02 [0.99–1.15] | 90 [77–99] | 380 [371–389] |
+| 16 workers, timeout, 20000 × 50 | TIMEOUT op | 2.51 [2.43–2.54] | 434 [362–1159] | 19192 [10040–33975] |
+| | 1 ms wheel | 0.46 [0.44–0.48] | 1152 [1083–1172] | 2091 [2033–2152] |
+| | exact, no slack | 1.31 [1.29–1.32] | 16 [16–17] | 66 [61–82] |
+| | **exact, 50 µs** | **1.08 [1.05–1.15]** | **21 [19–23]** | **93 [77–104]** |
+| | exact, 100 µs | 0.80 [0.74–0.85] | 44 [40–51] | 163 [136–165] |
+| | exact, 250 µs | 0.62 [0.58–0.64] | 115 [89–123] | 408 [400–460] |
 
-(A timer op is a sleep, or a timeout and its sleep: two per round in `timeout`.) The wheel takes 4–9× less CPU per timer, and where timers are dropped, as most timeouts are, it is also more punctual: the TIMEOUT ops and their CANCELs queued in the ring behind each other, up to 26 ms late at p99. The cost is resolution: a lone `sleep` wakes about 1 ms late instead of a few µs (`docs/THROUGHPUT_NERFS.md` #27), as tokio's does.
+ratio uses 50 µs (Linux's default timer slack). With it, CPU per timer op is 3.5× (sleep) and 7× (timeout) less than with TIMEOUT ops at 1 worker, and 1.4× and 2.3× less at 16, at tens of µs of lateness. Most of the cost left at 16 workers is waking: each worker sleeps and wakes per batch of timers. Where timers are dropped, as most timeouts are, the wheel is also far more punctual: the TIMEOUT ops and their CANCELs queued behind each other in the ring, up to 34 ms late at p99. The 1 ms wheel was cheapest, at a millisecond of lateness (`docs/THROUGHPUT_NERFS.md` #27 has the trade).
 
 ## Notes
 
