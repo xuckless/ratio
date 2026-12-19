@@ -226,7 +226,7 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
         if (!held) return (uint32_t)op->user >= RATIO_MAX_HELD ? -RATIO_EINVAL : -RATIO_ENOMEM;
         if (held->bytes) return -RATIO_EEXIST;
     }
-    int room = backend_room(d);
+    int room = backend_room(d, op);
     if (room < 0) return room;
     if (held) {
         unsigned k = class_of(len);

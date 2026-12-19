@@ -517,7 +517,8 @@ int backend_notify(struct shared *s) {
     return error_of((int)GetLastError());
 }
 
-int backend_room(struct shared *s) {
+int backend_room(struct shared *s, const struct ratio_op *op) {
+    (void)op;
     struct ratio_driver *d = (struct ratio_driver *)s;
     if (d->queued == d->entries) return -RATIO_EBUSY;
     if (d->owed < d->ready_cap) return 0;

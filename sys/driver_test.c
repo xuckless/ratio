@@ -339,35 +339,43 @@ static void tcp_round_trip(int64_t d) {
     for (int i = 0; i < 3; i++) CHECK("close", results[i], 0);
 }
 
-// An op in flight on an fd that a CLOSE closes is cut off with -ECANCELED: at the CLOSE
-// ([kqueue], [iocp]), or, as [uring] keeps it on the open file, once the CANCEL pushed after
-// the CLOSE finds it (0). A CANCEL that finds it gone gives -ENOENT (CONTRACT.md §10).
+// A CLOSE cuts off the ops in flight on its fd: each completes with -ECANCELED, or with its
+// own result if it finished first, on every backend (CONTRACT.md §10). An op that already
+// completed completes once, and a CLOSE that fails cuts nothing: a CANCEL (user 3) pushed
+// after it still finds the op. A completion the driver keeps for itself ([uring]: the cancel ahead of the CLOSE)
+// fails `until`'s check.
 static void close_cuts_off(int64_t d) {
     static const struct {
         const char *name;
-        struct ratio_op op; // user 1, on a socket with nothing to read
+        struct ratio_op op; // user 1, on a socket
+        int ready;          // "hello" waits on the socket before the op starts
+        int closes;         // the CLOSE (user 2) names the op's socket, or else fd 9999
+        int32_t op_result, close_result;
     } rows[] = {
-        {"recv cut off by close", {.user = 1, .opcode = RATIO_RECV, .len = 8}},
-        {"readable cut off by close", {.user = 1, .opcode = RATIO_READABLE}},
+        {"recv cut off by close", {.user = 1, .opcode = RATIO_RECV, .len = 8}, 0, 1, -RATIO_ECANCELED, 0},
+        {"readable cut off by close", {.user = 1, .opcode = RATIO_READABLE}, 0, 1, -RATIO_ECANCELED, 0},
+        {"recv done before close", {.user = 1, .opcode = RATIO_RECV, .len = 8}, 1, 1, 5, 0},
+        {"failed close cuts nothing", {.user = 1, .opcode = RATIO_RECV, .len = 8}, 0, 0, -RATIO_ECANCELED, -RATIO_EBADF},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         int pair[2];
         CHECK("socket pair", t_socketpair(pair), 0);
-        struct ratio_op ops[3] = {
-            rows[i].op,
-            {.user = 2, .opcode = RATIO_CLOSE, .fd = pair[0]},
-            {.user = 3, .opcode = RATIO_CANCEL, .addr = 1},
-        };
-        ops[0].fd = pair[0];
-        CHECK(rows[i].name, ratio_driver_push(d, &ops[0], NULL, 0), 0);
-        ratio_driver_wait(d, 0);
-        CHECK(rows[i].name, ratio_driver_push(d, &ops[1], NULL, 0), 0);
-        CHECK(rows[i].name, ratio_driver_push(d, &ops[2], NULL, 0), 0);
-        int32_t results[4] = {0, NOT_YET, NOT_YET, NOT_YET};
+        if (rows[i].ready) CHECK(rows[i].name, t_write(pair[1], "hello", 5), 5);
+        struct ratio_op op = rows[i].op, close = {.user = 2, .opcode = RATIO_CLOSE, .fd = rows[i].closes ? pair[0] : 9999};
+        struct ratio_op cancel = {.user = 3, .opcode = RATIO_CANCEL, .addr = 1};
+        op.fd = pair[0];
+        int32_t results[4] = {0, NOT_YET, NOT_YET, rows[i].closes ? 0 : NOT_YET};
+        CHECK(rows[i].name, ratio_driver_push(d, &op, NULL, 0), 0);
+        if (rows[i].ready) until(d, results, 1, 0, NULL, 0);
+        else ratio_driver_wait(d, 0);
+        CHECK(rows[i].name, ratio_driver_push(d, &close, NULL, 0), 0);
+        // After a failed CLOSE, a CANCEL still finds the op (0, not -ENOENT).
+        if (!rows[i].closes) CHECK(rows[i].name, ratio_driver_push(d, &cancel, NULL, 0), 0);
         until(d, results, 3, 0, NULL, 0);
-        CHECK(rows[i].name, results[1], -RATIO_ECANCELED);
-        CHECK(rows[i].name, results[2], 0);
-        CHECK(rows[i].name, results[3] == 0 || results[3] == -RATIO_ENOENT, 1);
+        CHECK(rows[i].name, results[1], rows[i].op_result);
+        CHECK(rows[i].name, results[2], rows[i].close_result);
+        CHECK(rows[i].name, results[3], 0);
+        if (!rows[i].closes) t_close(pair[0]);
         t_close(pair[1]);
     }
 }
@@ -629,14 +637,15 @@ static void notify_races_close(void) {
 #ifdef __linux__
 // Each row opens a driver with `entries`, fills its queue until push refuses, and waits
 // once with nothing to wait for: the queue is the submission ring, `entries` rounded up to
-// a power of two, and wait counts the ops it handed the kernel, the notify read included.
+// a power of two (two at least), and wait counts the ops it handed the kernel, the notify
+// read included. A CLOSE takes two SQEs: with one free it gives -EBUSY.
 static void uring_only(void) {
     static const struct {
         const char *name;
         uint32_t entries;
         int queued, submitted;
     } rows[] = {
-        {"one entry", 1, 1, 2},
+        {"one entry rounds up to two, for a CLOSE", 1, 2, 3},
         {"five round up to eight", 5, 8, 9},
         {"eight", 8, 8, 9},
     };
@@ -648,6 +657,16 @@ static void uring_only(void) {
         CHECK(rows[i].name, queued, rows[i].queued);
         CHECK(rows[i].name, ratio_driver_wait(d, 0), rows[i].submitted);
         struct ratio_done done[64];
+        for (int left = queued; left > 0;) {
+            ratio_driver_wait(d, 1);
+            left -= ratio_driver_reap(d, done, 64);
+        }
+        // One SQE free: a CLOSE waits for the next wait to make room.
+        struct ratio_op close = {.opcode = RATIO_CLOSE, .fd = 9999};
+        for (int k = 1; k < queued; k++) CHECK(rows[i].name, ratio_driver_push(d, &nop, NULL, 0), 0);
+        CHECK(rows[i].name, ratio_driver_push(d, &close, NULL, 0), -RATIO_EBUSY);
+        ratio_driver_wait(d, 0);
+        CHECK(rows[i].name, ratio_driver_push(d, &close, NULL, 0), 0);
         for (int left = queued; left > 0;) {
             ratio_driver_wait(d, 1);
             left -= ratio_driver_reap(d, done, 64);

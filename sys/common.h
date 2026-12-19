@@ -34,6 +34,10 @@ extern const struct opcode {
 // own completion is told apart from another op's with the same user. Every backend
 // refuses the users it makes, so a binding runs on all (CONTRACT.md §7).
 #define DATA_TAG (UINT64_C(1) << 31)
+// [uring]: the user of the cancel a CLOSE queues ahead of itself; reap drops its completion.
+// User 0 tagged: push refuses tagged users, and user 0 holds no data, so no op of a
+// binding's has it in the kernel and no held slot is its.
+#define CUT_USER DATA_TAG
 #define TAGGED(user) (((user) & DATA_TAG) && ((uint32_t)(user) & ~(uint32_t)DATA_TAG) < RATIO_MAX_HELD)
 
 // Op buffers come in size classes: class k holds 2^(MIN_SHIFT + k) bytes, up to
@@ -99,9 +103,9 @@ struct shared *backend_open(uint32_t entries, int *err);
 void backend_close(struct shared *d);
 // Under `table_lock`: ends the owner's current or next wait. 0 or -RATIO_E*.
 int backend_notify(struct shared *d);
-// Whether one more op fits: 0, -RATIO_EBUSY (queue full) or -RATIO_ENOMEM. Changes nothing
-// a binding can see.
-int backend_room(struct shared *d);
+// Whether `op`, checked by push, fits: 0, -RATIO_EBUSY (queue full) or -RATIO_ENOMEM.
+// Changes nothing a binding can see.
+int backend_room(struct shared *d, const struct ratio_op *op);
 // Queues `op`, which push has checked and backend_room made room for. `held` is its slot,
 // with the bytes, or NULL for an op without data.
 void backend_queue(struct shared *d, const struct ratio_op *op, struct held *held);

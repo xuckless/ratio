@@ -101,7 +101,8 @@ struct shared *backend_open(uint32_t entries, int *err) {
     for (size_t i = 0; i < sizeof SETUP_FLAGS / sizeof *SETUP_FLAGS && fd == -RATIO_EINVAL; i++) {
         memset(&params, 0, sizeof params);
         params.flags = SETUP_FLAGS[i];
-        fd = sys_setup(entries, &params);
+        // Two at least, so a CLOSE (two SQEs) fits; 0 stays 0, which the kernel refuses.
+        fd = sys_setup(entries == 1 ? 2 : entries, &params);
     }
     if (fd < 0) {
         *err = fd;
@@ -155,22 +156,40 @@ int backend_notify(struct shared *d) {
     return write(d->fds[EVENT], &one, sizeof one) < 0 && errno != EAGAIN ? -errno : 0;
 }
 
+// How many SQEs are free.
+static uint32_t free_sqes(struct ratio_driver *d) {
+    return d->sq_entries - (d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE));
+}
+
 // Takes the next SQE, or NULL if the queue is full.
 static struct io_uring_sqe *next_sqe(struct ratio_driver *d) {
-    uint32_t head = __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE);
-    if (d->sq_local_tail - head >= d->sq_entries) return NULL;
+    if (!free_sqes(d)) return NULL;
     struct io_uring_sqe *sqe = &d->sqes[d->sq_local_tail & d->sq_mask];
     memset(sqe, 0, sizeof *sqe);
     return sqe;
 }
 
-int backend_room(struct shared *d) {
-    return next_sqe((struct ratio_driver *)d) ? 0 : -RATIO_EBUSY;
+// A CLOSE takes two SQEs: the cancel that cuts its fd's ops off, then the close.
+int backend_room(struct shared *d, const struct ratio_op *op) {
+    return free_sqes((struct ratio_driver *)d) > (uint32_t)OPCODES[op->opcode].closes ? 0 : -RATIO_EBUSY;
 }
 
 void backend_queue(struct shared *shared, const struct ratio_op *op, struct held *held) {
     struct ratio_driver *d = (struct ratio_driver *)shared;
     struct io_uring_sqe *sqe = next_sqe(d);
+    // A CLOSE first cancels every op of this ring on its fd's file, as kqueue and IOCP cut
+    // them off (CONTRACT.md §10). Hard-linked, so the close runs after it whatever it finds
+    // (-ENOENT: nothing; -EBADF: no such fd, and the close gives -EBADF too); reap drops its
+    // completion. CUT_USER holds no data, so no held slot is touched.
+    if (OPCODES[op->opcode].closes) {
+        sqe->opcode = IORING_OP_ASYNC_CANCEL;
+        sqe->flags = IOSQE_IO_HARDLINK;
+        sqe->fd = op->fd;
+        sqe->cancel_flags = IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_ALL;
+        sqe->user_data = CUT_USER;
+        d->sq_local_tail++;
+        sqe = next_sqe(d);
+    }
     sqe->opcode = OPS[op->opcode].op;
     sqe->rw_flags = (__kernel_rwf_t)OPS[op->opcode].op_flags;
     sqe->ioprio = OPS[op->opcode].ioprio;
@@ -237,6 +256,7 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
             d->notify_armed = 0;
             continue;
         }
+        if (cqe->user_data == CUT_USER) continue;
         uint64_t user = TAGGED(cqe->user_data) ? cqe->user_data & ~DATA_TAG : cqe->user_data;
         if (TAGGED(cqe->user_data)) reaped(&d->shared, user, cqe->res);
         out[n++] = (struct ratio_done){.user = user, .result = cqe->res, .flags = cqe->flags};
