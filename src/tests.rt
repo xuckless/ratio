@@ -263,8 +263,8 @@ fn datagrams_keep_their_boundaries_and_name_their_sender() {
                     assert_eq!(buffer.len(), room, "recv_from gives its buffer back whole");
                     assert_eq!(got.from, a_at, "{} {:?}", family, sent);
                 }
-                a.connect(&b_at).expect("connect a");
-                b.connect(&a_at).expect("connect b");
+                let a = a.connect(&b_at).expect("connect a");
+                let b = b.connect(&a_at).expect("connect b");
                 for (sent, room, count, truncated) in rows {
                     a.send(sent.to_vec()).await.0.expect("send");
                     let (received, buffer) = b.recv(vec![0u8; room]).await;

@@ -134,8 +134,18 @@ pub type TcpListener = Listener;
 pub type TcpStream = Stream;
 pub type UnixListener = Listener;
 pub type UnixStream = Stream;
+/// A datagram socket connected to one peer: it sends only there and receives only from it.
+/// It has no `send_to`, which the BSDs refuse on a connected socket and Linux and Windows
+/// don't (sys/CONTRACT.md §8), so ratio behaves the same everywhere.
+#[derive(Drop)]
+pub struct ConnectedDatagram {
+    fd: Fd,
+}
+
 pub type UdpSocket = Datagram;
 pub type UnixDatagram = Datagram;
+pub type ConnectedUdp = ConnectedDatagram;
+pub type ConnectedUnixDatagram = ConnectedDatagram;
 
 impl Listener {
     /// Listens on `addr`; port 0 picks a free one (see `local_addr`). A Unix path must not
@@ -230,17 +240,18 @@ impl Datagram {
         Ok(Datagram { fd: Fd(fd) })
     }
 
-    /// From now on sends to `addr` with `send`, and receives only from it.
-    pub fn connect(&self, addr: &SocketAddr) -> io::Result<()> {
+    /// The socket connected to `addr`: it sends there with `send`, and receives only from
+    /// it. On an error the socket is closed.
+    pub fn connect(self, addr: &SocketAddr) -> io::Result<ConnectedDatagram> {
         sys::check(sys::ratio_connect_datagram(self.fd.0, &addr.encode()))?;
-        Ok(())
+        Ok(ConnectedDatagram { fd: self.fd })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         local_addr(self.fd.0)
     }
 
-    /// Sends `buffer` as one datagram to `addr`. The BSDs refuse it on a connected socket.
+    /// Sends `buffer` as one datagram to `addr`.
     pub async fn send_to(&self, buffer: Vec<u8>, addr: &SocketAddr) -> (io::Result<usize>, Vec<u8>)
         ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
     {
@@ -260,36 +271,57 @@ impl Datagram {
             ]
         }
     {
-        let (received, buffer, msg) = transfer_with(sys::RECVFROM, self.fd.0, buffer, vec![0u8; sys::MSG_BYTES]).await;
-        match received {
-            Ok(count) => {
-                // The driver's `struct ratio_msg`: the sender, then its flags.
-                let flags = if msg.len() < sys::MSG_BYTES { 0 } else { u32::from_ne_bytes([msg[120], msg[121], msg[122], msg[123]]) };
-                let got = Received { count, from: SocketAddr::decode(&msg), truncated: flags & sys::MSG_TRUNC != 0 };
-                (Ok(got), buffer)
-            }
-            Err(error) => (Err(error), buffer),
-        }
+        receive(self.fd.0, buffer).await
+    }
+}
+
+impl ConnectedDatagram {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        local_addr(self.fd.0)
     }
 
-    /// Sends `buffer` as one datagram to the connected peer.
+    /// Sends `buffer` as one datagram to the peer.
     pub async fn send(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
         ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
     {
         transfer(sys::SEND, self.fd.0, buffer).await
     }
 
-    /// Receives one datagram from the connected peer. One longer than `buffer` fills it and
-    /// gives `Err` (EMSGSIZE), never a silent short count.
+    /// Receives one datagram from the peer. One longer than `buffer` fills it and gives
+    /// `Err` (EMSGSIZE), never a silent short count.
     pub async fn recv(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
         ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
     {
-        let (received, buffer) = self.recv_from(buffer).await;
+        let (received, buffer) = receive(self.fd.0, buffer).await;
         match received {
             Ok(got) if got.truncated => (Err(io::Error::from_raw_os_error(sys::EMSGSIZE)), buffer),
             Ok(got) => (Ok(got.count), buffer),
             Err(error) => (Err(error), buffer),
         }
+    }
+}
+
+/// One datagram received on `fd` (RECVFROM), for `recv_from` and a connected socket's
+/// `recv`, which turns truncation into an error.
+async fn receive(fd: i32, buffer: Vec<u8>) -> (io::Result<Received>, Vec<u8>)
+    ensures {
+        (length result.1 ≡ length buffer)
+        × elim result.0 [
+            | Ok got ↦ (got.count ≤ length result.1)
+                × elim got.from [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ]
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (received, buffer, msg) = transfer_with(sys::RECVFROM, fd, buffer, vec![0u8; sys::MSG_BYTES]).await;
+    match received {
+        Ok(count) => {
+            // The driver's `struct ratio_msg`: the sender, then its flags.
+            let flags = if msg.len() < sys::MSG_BYTES { 0 } else { u32::from_ne_bytes([msg[120], msg[121], msg[122], msg[123]]) };
+            let got = Received { count, from: SocketAddr::decode(&msg), truncated: flags & sys::MSG_TRUNC != 0 };
+            (Ok(got), buffer)
+        }
+        Err(error) => (Err(error), buffer),
     }
 }
 

@@ -40,7 +40,7 @@ Groups:
 | 18 | P | `prove!`s, `expect`s and ghost turns | 0: ghost state takes no room | `src/op.rt`, `src/task.rt` |
 | 19 | M | Windows: the IOCP router takes the global `table_lock` per batch of completions | one lock per batch of up to 64 on every completion's path (not measured) | `route` in `sys/iocp.c` |
 | 20 | M | Datagram ops hold a 256-byte head (the peer's `sockaddr`, the `msghdr`) in the driver's buffer | a larger size class and an address conversion per SENDTO or RECVFROM (not measured) | `ratio_driver_push`, `ratio_driver_take_msg` |
-| 21 | C | `Datagram::recv` is a RECVFROM, so truncation is reported | a sender's address written and decoded per datagram it didn't need (not measured) | `src/net.rt` `recv` |
+| 21 | C | `ConnectedDatagram::recv` is a RECVFROM, so truncation is reported | a sender's address written and decoded per datagram it didn't need (not measured) | `src/net.rt` `recv` |
 | 22 | P | `send_to` and `recv_from` append their address to the buffer and `split_off` it back | one or two allocations per datagram (not measured) | `src/net.rt` `transfer_with` |
 | 23 | C | A woken task runs again at most 4 times in a row (`FRONT_RUNS`); FIFO before 5fe50a0 | **reversed in ratio (cap 4, 5fe50a0)**: FIFO cost 21–23% CPU per MB. The cap still costs 14% CPU per MB at 64 × 16 KB against a cap of 16, 33% at 512 × 200 KB against no cap (measured) | `src/runtime.rt` `FRONT_RUNS` |
 | 24 | P | Each worker's run queue is a `Mutex<VecDeque>`, not a lock-free deque | 2 of the 9 lock pairs per op, about 5% user plus 2% queue work (measured share) | `src/runtime.rt` `Queue` |
@@ -185,10 +185,10 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
 ### 21. `recv` reports truncation
 
-- **What:** `Datagram::recv`, for a connected socket, is a RECVFROM whose sender it drops, so that a datagram longer than the buffer gives `Err(EMSGSIZE)` instead of a short count that looks whole.
+- **What:** `ConnectedDatagram::recv`, for a connected socket, is a RECVFROM whose sender it drops, so that a datagram longer than the buffer gives `Err(EMSGSIZE)` instead of a short count that looks whole.
 - **Protects against:** silently cut datagrams: a RECV truncates with no sign on every OS (Linux only reports it with `MSG_TRUNC` asked for, which macOS lacks).
 - **Cost:** not measured: the head (#20), a 128-byte `ratio_msg` tail on the buffer (#22) and a sender written and decoded per datagram.
-- **Where:** `src/net.rt` `Datagram::recv`.
+- **Where:** `src/net.rt` `ConnectedDatagram::recv`.
 - **To reverse:** `transfer(sys::RECV, ...)`, as `Stream::read` is. Must hold: the caller's buffer fits every datagram, or it accepts losing tails unseen.
 - **In other languages:** Rust's `UdpSocket::recv` truncates silently; Go's `ReadMsgUDP` reports `MSG_TRUNC` in its flags.
 
