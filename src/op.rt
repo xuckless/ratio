@@ -75,10 +75,10 @@ impl Inner {
     }
 
     /// A poll, by the `Op`: submits the op the first time, and gives the output once there is one.
-    fn poll(&mut self, user: &mut Half, cell: Arc<Cell>, waker: &Waker) -> Option<(i32, Vec<u8>)>
+    fn poll(&mut self, user: &mut Half, cell: &Arc<Cell>, waker: &Waker) -> Option<(i32, Vec<u8>)>
         requires {
             (user.old.name ≡ self.old.user.name) × (specs.count user.old % 2 ≡ 0)
-            × (cell.first.kernel.name ≡ self.old.kernel.name)
+            × (cell.now.first.kernel.name ≡ self.old.kernel.name)
         }
         ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) × (self.new.len ≡ self.old.len) }
         ensures user { (user.new.name ≡ user.old.name) × (specs.count user.new % 2 ≡ 0) }
@@ -99,7 +99,7 @@ impl Inner {
             prove! { (self.old.spare ≢ None) × (specs.op_table self.old.phase types.Refuse ≢ None) };
             let mut turn = self.spare.take().expect("ratio: an unsubmitted op keeps its turn");
             turn.advance(&mut self.kernel);
-            match runtime::submit(self.op, &self.bytes, Submitted { cell, turn }) {
+            match runtime::submit(self.op, &self.bytes, Submitted { cell: cell.clone(), turn }) {
                 Ok((worker, key)) => {
                     self.worker = worker;
                     self.key = key;
@@ -126,7 +126,11 @@ impl Inner {
         if let OpPhase::Finished = self.phase {
             return Some(self.output());
         }
-        self.waker = Some(waker.clone());
+        // The same task's waker, as on every poll but a moved task's, is kept: no clone.
+        match &self.waker {
+            Some(kept) if kept.will_wake(waker) => {}
+            _ => self.waker = Some(waker.clone()),
+        }
         None
     }
 
@@ -220,14 +224,14 @@ impl<level l> Future<l> for Op logic l {
     };
 
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<(i32, Vec<u8>)> {
-        let cell = self.cell.clone();
+        let cell = &self.cell;
         // Only `drop` empties it, and nothing polls a dropped future.
         let Some(user) = &mut self.user else { return Poll::Ready((-sys::EIO, Vec::new())) };
         let waker = context.waker();
         let output = self.cell.with(move |it|
             requires {
                 (user.old.name ≡ it.old.user.name) × (specs.count user.old % 2 ≡ 0)
-                × (cell.first.kernel.name ≡ it.old.kernel.name)
+                × (cell.now.first.kernel.name ≡ it.old.kernel.name)
             }
             ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
             ensures user { (user.new.name ≡ user.old.name) × (specs.count user.new % 2 ≡ 0) }
