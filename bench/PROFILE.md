@@ -1,5 +1,24 @@
 # Where ratio's echo spends its CPU (1 worker, 64 conns × 16 KB)
 
+## At fe0e4f1: ratio's fair gap, split (2026-12-19)
+
+The fair floor is `epoll_echo PORT 1 4` (`epoll-r4`: at most 4 reads per readiness event, then round-robin; `README.md`, "Fairness"). Its io_uring twin is `driver_echo le4` / `le8`: depth-first, but once a connection has had 4 (8) completions in a row handled at the head, its next goes to the tail. An echo is two completions per message, so `le8` matches `epoll-r4`'s 4 reads, and `le4` matches ratio's cap of 4 task runs (each run of the echo task handles one completion, and its follow-up op goes in the same enter: 125 enters per MB, as `le4`'s 123). `bench/decompose.py`, 5 interleaved rounds, 1 worker, ms/MB of the core (`task-clock`), medians [min–max]:
+
+| server | 64 × 16 KB MB/s | core | user | sys + irq | spread | 512 × 200 KB MB/s | core | user | sys + irq | spread |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| epoll-r4 | 4285 | 0.234 [0.231–0.236] | 0.004 | 0.229 | 1.05 | 3014 | 0.332 [0.332–0.334] | 0.005 | 0.327 | 1.06 |
+| driver `le4` | 4108 | 0.244 [0.242–0.249] | 0.009 | 0.236 | 1.04 | 2592 | 0.387 [0.384–0.391] | 0.011 | 0.376 | 1.10 |
+| driver `le8` | 4069 | 0.246 [0.240–0.252] | 0.009 | 0.237 | 1.04 | 2903 | 0.346 [0.342–0.349] | 0.011 | 0.334 | 1.11 |
+| ratio (cap 4) | 3465 | 0.288 [0.285–0.296] | 0.050 | 0.239 | 1.07 | 2320 | 0.432 [0.429–0.434] | 0.065 | 0.365 | 1.10 |
+| ratio, lease | 3587 | 0.279 [0.274–0.286] | 0.035 | 0.242 | 1.06 | 2422 | 0.414 [0.409–0.423] | 0.040 | 0.373 | 1.09 |
+
+ratio's gap to the fair floor, 0.055 ms/MB at 64 × 16 KB and 0.100 at 512 × 200 KB, splits into:
+
+- **(a) io_uring against epoll under the same fairness** (`le4` − `epoll-r4`): 0.010 and 0.055. With the matched cap (`le8`), 0.012 and 0.014: io_uring costs 4–5% more than epoll per MB at equal fairness.
+- **(b) the runtime under the same policy** (ratio − `le4`): 0.045 and 0.045, of which user time is 0.041 and 0.054 (kernel time is the same or lower). lease − `le4`: 0.035 and 0.027.
+- **Not the policy.** ratio's kernel time per MB equals `le4`'s (0.239 against 0.236; 0.365 against 0.376), and so do its enters per MB: its cap counts the same steps and submits each follow-up in the same enter. (b) is the runtime's per-op user work already in the account (copies #3, locks #2 and #24, wakers #25, op cells #5), not scheduling. No change to `src/`.
+- **The cap's size matters at 512 connections:** `le8` costs 11% less than `le4` there (0.346 against 0.387) at the same spread (1.11 against 1.10); at 64 connections they tie. A cap of 8 runs in ratio may be worth measuring; 16 was 1.47 (`README.md`).
+
 ## At 4e71b99: epoll → bare ring → the driver's C echo, and the softirq time /proc misses (2026-12-19)
 
 **The question.** In the six-server table (`README.md`), the driver's own C echo (`driver_echo l`: no Rattle, lent buffers) cost 0.277 ms/MB at 1 worker, 64 × 16 KB, the same as ratio and monoio and 40% above epoll's 0.198, while a bare ring served depth-first had come within 8% of epoll. Where does that 40% go?
