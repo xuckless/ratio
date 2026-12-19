@@ -38,7 +38,7 @@ Groups:
 | 16 | M | Size caps and clamps: `RATIO_MAX_DATA`, `sys::count` | ~0 (est.) | `sys/driver.h`, `src/sys.rt:486` |
 | 17 | P | Push before insert (`Slab::vacancy`) | ~0 (est.) | `src/runtime.rt:568` |
 | 18 | P | `prove!`s, `expect`s and ghost turns | 0: ghost state takes no room | `src/op.rt`, `src/task.rt` |
-| 19 | M | Windows: the IOCP router takes the global `table_lock` per batch of completions | one lock per batch of up to 64 on every completion's path (not measured) | `route` in `sys/iocp.c` |
+| 19 | M | Windows: the IOCP router takes the global `table_lock` per batch of completions | one lock per batch of up to 64 on every completion's path (not measured). **Reversed (driver 2.1)**: an epoch close waits on instead | `route` in `sys/iocp.c` |
 | 20 | M | Datagram ops hold a 256-byte head (the peer's `sockaddr`, the `msghdr`) in the driver's buffer | a larger size class and an address conversion per SENDTO or RECVFROM (not measured). **Reversible for a connected socket (driver 2.1, `RATIO_RECV_DGRAM`)** | `ratio_driver_push`, `ratio_driver_take_msg` |
 | 21 | C | `ConnectedDatagram::recv` is a RECVFROM, so truncation is reported | a sender's address written and decoded per datagram it didn't need. **Reversed (driver 2.1, `RATIO_RECV_DGRAM`)**: user cycles per MB −10% (1400 B) and −19% (64 B); total CPU within noise (measured) | `src/net.rt` `recv` |
 | 22 | P | `send_to` and `recv_from` append their address to the buffer and `split_off` it back | one or two allocations per datagram (not measured) | `src/net.rt` `transfer_with` |
@@ -146,13 +146,13 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **To reverse:** raise the cap up to `UINT32_MAX`; keep the clamps.
 - **In other languages:** a slice-checked language does the clamp anyway.
 
-### 19. Windows: the IOCP router under the table lock
+### 19. Windows: the IOCP router under the table lock (reversed)
 
 - **What:** every completion on Windows passes the router thread (`sys/CONTRACT.md`, "IOCP"), which takes the process-wide `table_lock` for each batch of up to 64 packets it dequeues from the shared port, to look up each op's driver and repost to its port. Every worker's open, close, notify, CLOSE and `ratio_close` contend for the same lock.
 - **Protects against:** reposting to a driver's port that a close is freeing, freeing a record its driver still links, and missing a packet at close: `backend_close` runs under the lock, so it sees every packet already reposted to its port and every record on its pending stack, and the router sees the driver gone before it touches it.
 - **Cost:** not measured: a lock and unlock per batch, on the single router thread that every worker's completions share, plus waits behind other holders.
 - **Where:** `route` in `sys/iocp.c` (`lock_table()` around the batch).
-- **To reverse:** look drivers up without the lock (an entry per driver with an atomic serial or a reference count), and make close wait out the router (a router-side epoch the close waits for, or a per-driver count of packets in transit) before it frees the port and the records. Must hold: no repost to a freed port, no free of a record still linked, no packet left behind at close.
+- **Reversed since driver 2.1:** the router takes no lock for a batch. `ports` holds atomic driver pointers, and an io's serial is checked against its driver's; the router makes a counter, `routing`, odd for each batch and even after it (seq_cst). Close stores NULL in its entry, reads `routing`, and if a batch is running waits for that one batch to end; a later batch loads NULL, or a newer driver whose serial isn't the io's, and frees the record. Then it drains its port and `pending` as before. The protocol is a table in `sys/iocp.c` above `routing`. The router takes the lock only for a ROUTER_STOP, between batches, so close's wait, under the lock, can't wait on it. Not measured (Windows only): CI's timing at most; driver_test's `close_races_router` opens and closes drivers on 4 threads while their READABLEs complete.
 - **In other languages:** the same with any shared-port design; per-driver ports avoid the router but break moving sockets between workers.
 
 ### 20. Datagram ops carry their peer in the driver's buffer

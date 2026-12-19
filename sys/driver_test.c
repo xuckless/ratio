@@ -1127,6 +1127,38 @@ static void notify_races_close(void) {
     for (int i = 0; i < HAMMERS; i++) pthread_join(hammers[i], NULL);
 }
 
+// Drivers opened and closed on several threads while their ops complete: [iocp] the
+// router hands each completion to a driver that may be closing, so a close must not free
+// one a batch still uses (THROUGHPUT_NERFS.md #19). READABLEs hold no data, so the closes
+// leak nothing; on odd turns a byte makes one complete as its driver closes.
+#define CHURNERS 4
+static void *churn(void *unused) {
+    (void)unused;
+    for (int turn = 0; turn < 200; turn++) {
+        int fds[2];
+        int64_t d = ratio_driver_open(8);
+        if (d < 0 || t_socketpair(fds) < 0) {
+            CHECK("churn: open", 0, 1);
+            return NULL;
+        }
+        for (int k = 0; k < 2; k++) {
+            struct ratio_op ready = {.user = (uint64_t)k + 1, .fd = fds[k], .opcode = RATIO_READABLE};
+            ratio_driver_push(d, &ready, NULL, 0);
+        }
+        ratio_driver_wait(d, 0);
+        if (turn % 2) t_write(fds[1], "x", 1);
+        CHECK("churn: close with ops in flight", ratio_driver_close(d), 0);
+        for (int k = 0; k < 2; k++) t_close(fds[k]);
+    }
+    return NULL;
+}
+
+static void close_races_router(void) {
+    pthread_t churners[CHURNERS];
+    for (int i = 0; i < CHURNERS; i++) pthread_create(&churners[i], NULL, churn, NULL);
+    for (int i = 0; i < CHURNERS; i++) pthread_join(churners[i], NULL);
+}
+
 // ---- io_uring only -------------------------------------------------------------------
 // How the Linux backend meets the contract, not the contract itself: a binding may not
 // rely on these, and other backends skip them.
@@ -1254,6 +1286,7 @@ int main(void) {
     handles(d);
     driver_fds();
     notify_races_close();
+    close_races_router();
     drains();
     uring_only();
     CHECK("close", ratio_driver_close(d), 0);

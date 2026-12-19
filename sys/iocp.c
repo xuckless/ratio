@@ -248,19 +248,37 @@ struct ratio_driver {
     struct link ios;    // ops in the OS, in start order
     struct link timers; // TIMEOUTs not fired, in start order
     // Completions the router couldn't repost to `port`, newest first, linked through
-    // `pending`: still in `ios` until wait finishes them. The router pushes (under
-    // `table_lock`), the owner takes the whole stack (without it).
+    // `pending`: still in `ios` until wait finishes them. The router pushes (inside a
+    // batch, see `routing`), the owner takes the whole stack.
     struct io *pending;
 };
 
-// Live drivers as the router finds them, set and cleared under `table_lock` by
-// backend_open and backend_close. The serial tells a reopened entry from the old one.
+// Live drivers as the router finds them: written under `table_lock` by backend_open (a
+// whole driver, released) and backend_close (NULL), read by the router without it. An
+// io's serial against its driver's tells a reopened entry from the old one.
 #define PORTS 1025
-static struct port_entry {
-    struct ratio_driver *driver;
-    uint64_t serial;
-} ports[PORTS];
+static struct ratio_driver *ports[PORTS];
 static uint64_t last_serial;
+
+// The router's batches, so close can free a driver without the router taking `table_lock`
+// for each (THROUGHPUT_NERFS.md #19). Odd while a batch runs, even between; seq_cst on
+// both sides, so of a close's NULL store and a batch's odd store one comes first:
+//
+//   | router                                   | close (under table_lock)                       |
+//   |------------------------------------------|------------------------------------------------|
+//   |                                          | CancelIoEx each record in d->ios               |
+//   | routing++ (odd), seq_cst                 | ports[i] = NULL, seq_cst                       |
+//   | d = ports[i]; d->serial; post to d->port, | e = routing; if e is odd, wait while           |
+//   |   or push on d->pending                  |   routing == e                                 |
+//   | routing++ (even), seq_cst                | drain d->port and d->pending, free d           |
+//
+// A batch that loaded d began before close's store, so close saw its odd value and waits
+// for its end; a batch that begins after the store loads NULL, or a newer driver whose
+// serial isn't the io's, and frees the record: so close walks d->ios, whose records the
+// router frees once it can't find d, before the NULL. Close waits on one batch at most:
+// the next can't see d. A ROUTER_STOP is handled between batches, under `table_lock`, so close,
+// which waits under it, never waits on a router that waits for the lock.
+static uint64_t routing;
 
 // Made once, under `table_lock`, and never closed: every handle an op touched stays bound
 // to the shared port for life, and the router may use them any time.
@@ -357,8 +375,9 @@ static void free_orphan(struct io *io) {
 }
 
 // The router: hands each completion of the shared port to its driver's port, or frees
-// its record if the driver has closed. Under `table_lock`, so backend_close, which runs
-// under it too, finds every packet posted to its port and every record on its `pending`.
+// its record if the driver has closed. Each batch inside `routing`, so backend_close,
+// which waits for it, finds every packet posted to its port and every record on its
+// `pending`.
 // It exits through FreeLibraryAndExitThread, dropping the hold start_router took on this
 // module, so a DLL unloaded after its last driver closed never runs code that is gone.
 static DWORD WINAPI route(void *module) {
@@ -367,17 +386,16 @@ static DWORD WINAPI route(void *module) {
         ULONG n = 0;
         if (!GetQueuedCompletionStatusEx(shared_port, got, 64, &n, INFINITE, FALSE)) continue;
         struct io *orphans = NULL;
-        lock_table();
+        int stopping = 0;
+        __atomic_add_fetch(&routing, 1, __ATOMIC_SEQ_CST);
         for (ULONG i = 0; i < n; i++) {
             struct io *io = (struct io *)got[i].lpOverlapped;
-            if (got[i].lpCompletionKey == ROUTER_STOP) {
-                stop = stop || !drivers;
-                continue;
-            }
+            stopping |= got[i].lpCompletionKey == ROUTER_STOP;
             // A packet that names no entry of `ports` isn't ratio's (the caller's own I/O on
             // a bound handle, against CONTRACT.md's IOCP rules): left alone, never freed.
             if (got[i].lpCompletionKey != PORT_IO || !io || io->index >= PORTS) continue;
-            struct ratio_driver *d = ports[io->index].serial == io->serial ? ports[io->index].driver : NULL;
+            struct ratio_driver *d = __atomic_load_n(&ports[io->index], __ATOMIC_SEQ_CST);
+            if (d && d->serial != io->serial) d = NULL;
             if (!d) {
                 io->link.next = (struct link *)orphans;
                 orphans = io;
@@ -391,8 +409,13 @@ static DWORD WINAPI route(void *module) {
                 PostQueuedCompletionStatus(d->port, 0, PORT_PENDING, NULL);
             }
         }
-        if (stop) router = STOPPED;
-        unlock_table();
+        __atomic_add_fetch(&routing, 1, __ATOMIC_SEQ_CST);
+        if (stopping) {
+            lock_table();
+            stop = !drivers;
+            if (stop) router = STOPPED;
+            unlock_table();
+        }
         while (orphans) {
             struct io *next = (struct io *)orphans->link.next;
             free_orphan(orphans);
@@ -468,7 +491,7 @@ struct shared *backend_open(uint32_t entries, int *err) {
         return NULL;
     }
     uint32_t index = 0;
-    while (index < PORTS && ports[index].driver) index++;
+    while (index < PORTS && ports[index]) index++;
     *err = !winsock() ? -RATIO_ENOSYS : index == PORTS ? -RATIO_EMFILE : 0;
     if (*err) return NULL;
     struct ratio_driver *d = calloc(1, sizeof *d);
@@ -490,23 +513,28 @@ struct shared *backend_open(uint32_t entries, int *err) {
     d->shared.fds[1] = fd_of(shared_port);
     d->index = index;
     d->serial = ++last_serial;
-    ports[index] = (struct port_entry){d, d->serial};
+    __atomic_store_n(&ports[index], d, __ATOMIC_RELEASE);
     drivers++;
     return &d->shared;
 }
 
-// Close, under `table_lock`, so the router waits: the OS keeps going with the ops it
-// holds, so each is cancelled and its record, with its buffer, left to the router, which
-// frees it when its completion comes. Those already posted to the port, or on `pending`,
-// are freed here. The last driver to close stops the router; if the post fails it runs on.
+// Close, under `table_lock`: once the router's batch that may have found this driver ends
+// (`routing`), it can't reach it. The OS keeps going with the ops it holds, so each is
+// cancelled and its record, with its buffer, left to the router, which frees it when its
+// completion comes. Those already posted to the port, or on `pending`, are freed here. The
+// last driver to close stops the router; if the post fails it runs on.
 void backend_close(struct shared *s) {
     struct ratio_driver *d = (struct ratio_driver *)s;
-    ports[d->index] = (struct port_entry){0};
-    if (!--drivers) PostQueuedCompletionStatus(shared_port, 0, ROUTER_STOP, NULL);
+    // Cancel while the router still finds this driver: it reposts a record that completes
+    // now, never frees it, so the walk reads no freed link. Once the entry is NULL it may.
     for (struct link *l = d->ios.next; l != &d->ios; l = l->next) {
         struct io *io = io_of(l);
         CancelIoEx(io->handle, &io->ov);
     }
+    __atomic_store_n(&ports[d->index], NULL, __ATOMIC_SEQ_CST);
+    uint64_t batch = __atomic_load_n(&routing, __ATOMIC_SEQ_CST);
+    while (batch % 2 && __atomic_load_n(&routing, __ATOMIC_SEQ_CST) == batch) SwitchToThread();
+    if (!--drivers) PostQueuedCompletionStatus(shared_port, 0, ROUTER_STOP, NULL);
     OVERLAPPED_ENTRY got[64];
     ULONG n;
     while (GetQueuedCompletionStatusEx(d->port, got, 64, &n, 0, FALSE)) {
