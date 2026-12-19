@@ -111,7 +111,9 @@ enum ratio_opcode {
     RATIO_SEND_ZC = 13,  // fd, data: SEND, from the driver's buffer without the OS's copy where it can
                          // (io_uring); take frees the data only after the OS's notification. Pays
                          // off for sends of 64 KB and up (CONTRACT.md §8)
-    RATIO_OPCODES = 14,
+    RATIO_RECV_DGRAM = 14, // fd, len: RECV of one datagram on a datagram socket; take_msg says if
+                           // it was cut (RATIO_MSG_TRUNC), with no sender. Not for stream sockets
+    RATIO_OPCODES = 15,
 };
 
 // The most bytes one op may carry in or out. SENDTO and RECVFROM carry 256 fewer: the
@@ -138,10 +140,10 @@ struct ratio_addr {
     uint8_t bytes[RATIO_PATH_MAX];
 };
 
-// What take_msg gives of a RECVFROM besides its bytes.
+// What take_msg gives of a RECVFROM or RECV_DGRAM besides its bytes.
 #define RATIO_MSG_TRUNC 1u // the datagram was longer than the op's len: the rest is lost
 struct ratio_msg {
-    struct ratio_addr from; // the sender; family RATIO_AF_NONE if unnamed or the op failed
+    struct ratio_addr from; // the sender; family RATIO_AF_NONE if unnamed, the op failed, or a RECV_DGRAM
     uint32_t flags;         // RATIO_MSG_*
     uint32_t reserved;      // 0
 };
@@ -199,9 +201,9 @@ int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *
 // Returns the number of ops submitted, or -RATIO_E* (-EINTR is harmless).
 int ratio_driver_wait(int64_t driver, uint32_t min_complete);
 
-// take, also giving a RECVFROM's sender and flags: for a RECVFROM, if `msg_len` is at
-// least sizeof(struct ratio_msg), writes one struct ratio_msg to `msg` (all zero if the op
-// failed). For any other op `msg` is left alone. take(d, u, out, n) is
+// take, also giving a RECVFROM's sender and flags: for a RECVFROM or a RECV_DGRAM, if `msg_len`
+// is at least sizeof(struct ratio_msg), writes one struct ratio_msg to `msg` (all zero if the op
+// failed; a RECV_DGRAM's names no sender). For any other op `msg` is left alone. take(d, u, out, n) is
 // take_msg(d, u, out, n, NULL, 0).
 int ratio_driver_take_msg(int64_t driver, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len);
 

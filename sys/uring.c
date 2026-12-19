@@ -44,6 +44,9 @@ static const struct {
     // Two CQEs: the result (IORING_CQE_F_MORE if a notification follows), then the
     // notification (IORING_CQE_F_NOTIF) once the kernel is done with the buffer.
     [RATIO_SEND_ZC] = {IORING_OP_SEND_ZC, MSG_NOSIGNAL, 0, 0},
+    // MSG_TRUNC: the result is the datagram's whole length, which reap cuts and flags. On a
+    // TCP socket it would drop the bytes it counts (tcp(7)), so RECV_DGRAM is for datagrams.
+    [RATIO_RECV_DGRAM] = {IORING_OP_RECV, MSG_TRUNC, 0, 0},
 };
 
 // A datagram op's msghdr and iovec, in its head's `os`, where they stay while the kernel
@@ -288,16 +291,25 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
             if (zc) zc->phase = FREED;
             continue;
         }
-        struct held *held = TAGGED(cqe->user_data) ? reaped(&d->shared, user, cqe->res) : NULL;
-        if (held && (cqe->flags & IORING_CQE_F_MORE)) held->phase = NOTIFYING;
+        struct held *held = TAGGED(cqe->user_data) ? held_of(&d->shared, user) : NULL;
+        int32_t result = cqe->res;
+        uint32_t flags = 0;
         // A RECVFROM's sender and truncation, from the msghdr the kernel wrote back.
-        if (held && held->msg && held->output) {
-            struct head *head = (struct head *)held->bytes;
-            struct msg *m = (struct msg *)head->os;
-            head->addr_len = (int32_t)m->hdr.msg_namelen;
-            head->flags = m->hdr.msg_flags & MSG_TRUNC ? RATIO_MSG_TRUNC : 0;
+        if (held && held->opcode == RATIO_RECVFROM) {
+            struct head *h = (struct head *)held->bytes;
+            struct msg *m = (struct msg *)h->os;
+            h->addr_len = (int32_t)m->hdr.msg_namelen;
+            flags = m->hdr.msg_flags & MSG_TRUNC ? RATIO_MSG_TRUNC : 0;
         }
-        out[n++] = (struct ratio_done){.user = user, .result = cqe->res, .flags = cqe->flags};
+        // MSG_TRUNC made a RECV_DGRAM's result the datagram's whole length: cut to the buffer,
+        // and flagged.
+        if (held && held->opcode == RATIO_RECV_DGRAM && result > (int64_t)held->len) {
+            flags = RATIO_MSG_TRUNC;
+            result = (int32_t)held->len;
+        }
+        if (held) reaped(&d->shared, user, result, flags);
+        if (held && (cqe->flags & IORING_CQE_F_MORE)) held->phase = NOTIFYING;
+        out[n++] = (struct ratio_done){.user = user, .result = result, .flags = cqe->flags};
     }
     __atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE);
     return (int)n;

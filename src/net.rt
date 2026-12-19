@@ -271,7 +271,14 @@ impl Datagram {
             ]
         }
     {
-        receive(self.fd.0, buffer).await
+        let (received, buffer, msg) = transfer_with(sys::RECVFROM, self.fd.0, buffer, vec![0u8; sys::MSG_BYTES]).await;
+        match received {
+            Ok(count) => {
+                let got = Received { count, from: SocketAddr::decode(&msg), truncated: msg_flags(&msg) & sys::MSG_TRUNC != 0 };
+                (Ok(got), buffer)
+            }
+            Err(error) => (Err(error), buffer),
+        }
     }
 }
 
@@ -288,42 +295,25 @@ impl ConnectedDatagram {
     }
 
     /// Receives one datagram from the peer. One longer than `buffer` fills it and gives
-    /// `Err` (EMSGSIZE), never a silent short count.
+    /// `Err` (EMSGSIZE), never a silent short count. A RECV_DGRAM: the peer is known, so no
+    /// sender is asked for, held or decoded (THROUGHPUT_NERFS.md #21).
     pub async fn recv(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
         ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
     {
-        let (received, buffer) = receive(self.fd.0, buffer).await;
+        let (received, buffer, msg) = transfer_with(sys::RECV_DGRAM, self.fd.0, buffer, vec![0u8; sys::MSG_BYTES]).await;
         match received {
-            Ok(got) if got.truncated => (Err(io::Error::from_raw_os_error(sys::EMSGSIZE)), buffer),
-            Ok(got) => (Ok(got.count), buffer),
+            Ok(_) if msg_flags(&msg) & sys::MSG_TRUNC != 0 => (Err(io::Error::from_raw_os_error(sys::EMSGSIZE)), buffer),
+            Ok(count) => (Ok(count), buffer),
             Err(error) => (Err(error), buffer),
         }
     }
 }
 
-/// One datagram received on `fd` (RECVFROM), for `recv_from` and a connected socket's
-/// `recv`, which turns truncation into an error.
-async fn receive(fd: i32, buffer: Vec<u8>) -> (io::Result<Received>, Vec<u8>)
-    ensures {
-        (length result.1 ≡ length buffer)
-        × elim result.0 [
-            | Ok got ↦ (got.count ≤ length result.1)
-                × elim got.from [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ]
-            | Err _ ↦ ⊤
-        ]
-    }
-{
-    let (received, buffer, msg) = transfer_with(sys::RECVFROM, fd, buffer, vec![0u8; sys::MSG_BYTES]).await;
-    match received {
-        Ok(count) => {
-            // The driver's `struct ratio_msg`: the sender, then its flags.
-            let flags = if msg.len() < sys::MSG_BYTES { 0 } else { u32::from_ne_bytes([msg[120], msg[121], msg[122], msg[123]]) };
-            let got = Received { count, from: SocketAddr::decode(&msg), truncated: flags & sys::MSG_TRUNC != 0 };
-            (Ok(got), buffer)
-        }
-        Err(error) => (Err(error), buffer),
-    }
+/// The flags of the driver's `struct ratio_msg`, after its sender; 0 if `msg` is short.
+fn msg_flags(msg: &[u8]) -> u32 {
+    if msg.len() < sys::MSG_BYTES { 0 } else { u32::from_ne_bytes([msg[120], msg[121], msg[122], msg[123]]) }
 }
+
 
 /// What `write_all` still has to send after a write of `rest` sent `count` bytes of it, or
 /// `None` for a zero write: sending the same bytes again could give 0 forever.

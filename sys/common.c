@@ -17,20 +17,21 @@
 #endif
 
 const struct opcode OPCODES[RATIO_OPCODES] = {
-    [RATIO_NOP] = {NO_DATA, 0},
-    [RATIO_READ] = {OUT_LEN, 0},
-    [RATIO_WRITE] = {IN_LEN, 0},
-    [RATIO_ACCEPT] = {NO_DATA, 0},
-    [RATIO_CONNECT] = {IN_PEER, 0},
-    [RATIO_RECV] = {OUT_LEN, 0},
-    [RATIO_SEND] = {IN_LEN, 0},
-    [RATIO_CLOSE] = {NO_DATA, 1},
-    [RATIO_TIMEOUT] = {IN_TIME, 0},
-    [RATIO_CANCEL] = {KEY, 0},
-    [RATIO_READABLE] = {NO_DATA, 0},
-    [RATIO_SENDTO] = {IN_MSG, 0},
-    [RATIO_RECVFROM] = {OUT_MSG, 0},
-    [RATIO_SEND_ZC] = {IN_LEN, 0},
+    [RATIO_NOP] = {NO_DATA, 0, 0},
+    [RATIO_READ] = {OUT_LEN, 0, 0},
+    [RATIO_WRITE] = {IN_LEN, 0, 0},
+    [RATIO_ACCEPT] = {NO_DATA, 0, 0},
+    [RATIO_CONNECT] = {IN_PEER, 0, 0},
+    [RATIO_RECV] = {OUT_LEN, 0, 0},
+    [RATIO_SEND] = {IN_LEN, 0, 0},
+    [RATIO_CLOSE] = {NO_DATA, 1, 0},
+    [RATIO_TIMEOUT] = {IN_TIME, 0, 0},
+    [RATIO_CANCEL] = {KEY, 0, 0},
+    [RATIO_READABLE] = {NO_DATA, 0, 0},
+    [RATIO_SENDTO] = {IN_MSG, 0, 0},
+    [RATIO_RECVFROM] = {OUT_MSG, 0, 1},
+    [RATIO_SEND_ZC] = {IN_LEN, 0, 0},
+    [RATIO_RECV_DGRAM] = {OUT_LEN, 0, 1},
 };
 
 _Static_assert((size_t)1 << (MIN_SHIFT + CLASSES - 1) == RATIO_MAX_DATA, "the last class fits the largest op");
@@ -345,7 +346,6 @@ static int push(struct shared *d, const struct ratio_op *op, const uint8_t *data
             if (kind == IN_MSG) memcpy(h->addr, head.addr, (size_t)head.addr_len);
             else memset(h->addr, 0, 2);
             h->addr_len = head.addr_len;
-            h->flags = 0;
         }
         if (!lent && input && kind != IN_PEER && len) memcpy(bytes + (msg ? sizeof head : 0), data, len);
         *held = (struct held){.user = op->user, .bytes = bytes, .len = kind == IN_PEER ? size : len, .output = output, .msg = msg,
@@ -371,11 +371,12 @@ int ratio_driver_push_buf(int64_t handle, const struct ratio_op *op, uint64_t id
     return id ? push(d, op, NULL, len, id) : -RATIO_ENOENT;
 }
 
-struct held *reaped(struct shared *d, uint64_t user, int32_t result) {
+struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t flags) {
     struct held *held = held_of(d, user);
     if (!held) return NULL;
     held->phase = FREED;
     held->result = result;
+    held->flags = flags;
     return held;
 }
 
@@ -392,13 +393,12 @@ int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t ou
     size_t n = out_len < arrived(held) ? out_len : arrived(held);
     struct head *head = held->msg ? (struct head *)held->bytes : NULL;
     if (n && out) memcpy(out, held->bytes + (head ? sizeof *head : 0), n);
-    if (msg && msg_len >= sizeof(struct ratio_msg) && head && held->output) {
-        // The sender only of a RECVFROM that succeeded: its head holds no other op's.
+    if (msg && msg_len >= sizeof(struct ratio_msg) && OPCODES[held->opcode].reports) {
+        // Only of an op that succeeded: a reused head holds another op's sender. A RECV_DGRAM
+        // names none.
         struct ratio_msg m = {0};
-        if (held->result >= 0) {
-            from_sockaddr(head->addr, head->addr_len, &m.from);
-            m.flags = head->flags & RATIO_MSG_TRUNC;
-        }
+        if (held->result >= 0 && head) from_sockaddr(head->addr, head->addr_len, &m.from);
+        if (held->result >= 0) m.flags = held->flags & RATIO_MSG_TRUNC;
         memcpy(msg, &m, sizeof m);
     }
     release(d, held);

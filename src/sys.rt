@@ -25,6 +25,8 @@ pub const CANCEL: u32 = 9;
 pub const READABLE: u32 = 10;
 pub const SENDTO: u32 = 11;
 pub const RECVFROM: u32 = 12;
+/// RECV of one datagram, whose `ratio_msg` says if it was cut (driver 2.1).
+pub const RECV_DGRAM: u32 = 14;
 
 /// driver.h's `struct ratio_addr`, as bytes: family (u16), port (u16), scope (u32), path
 /// length (u32), then `PATH_MAX` bytes of address or path, all in the host's byte order.

@@ -36,6 +36,7 @@ static const short FILTER[RATIO_OPCODES] = {
     [RATIO_SENDTO] = EVFILT_WRITE,
     [RATIO_RECVFROM] = EVFILT_READ,
     [RATIO_SEND_ZC] = EVFILT_WRITE,
+    [RATIO_RECV_DGRAM] = EVFILT_READ,
 };
 
 // SEND never raises SIGPIPE: FreeBSD has MSG_NOSIGNAL; macOS sets SO_NOSIGPIPE first.
@@ -70,6 +71,7 @@ struct op {
     uint32_t opcode;
     uint32_t next;  // the next op in its fd's list, or in the free list
     uintptr_t seq;  // moves on at each use of the record, so a timer's event names one use
+    uint32_t msg_flags; // RECVFROM, RECV_DGRAM: RATIO_MSG_TRUNC, for reaped
     enum phase phase;
 };
 
@@ -91,7 +93,8 @@ struct ratio_driver {
     // By fd: [0] the ops waiting for EVFILT_READ, [1] for EVFILT_WRITE.
     struct watch (*watches)[2];
     uint32_t watches_cap;
-    // Completions ready to reap, from done[done_head]; flags 1 marks an op with data's own.
+    // Completions ready to reap, from done[done_head]; flags bit 0 marks an op with data's own,
+    // the bits above its RATIO_MSG_* flags.
     // There is always room for one per live op, so finishing never fails.
     struct ratio_done *done;
     size_t done_head, done_len, done_cap;
@@ -118,7 +121,7 @@ static int kq(const struct ratio_driver *d) {
 // Queues the op's completion and frees its record.
 static void finish(struct ratio_driver *d, uint32_t i, int32_t result) {
     struct op *o = &d->ops[i];
-    d->done[d->done_len++] = (struct ratio_done){.user = o->user, .result = result, .flags = o->bytes != NULL};
+    d->done[d->done_len++] = (struct ratio_done){.user = o->user, .result = result, .flags = (o->bytes != NULL) | o->msg_flags << 1};
     o->phase = FREE;
     o->next = d->free;
     d->free = i;
@@ -284,14 +287,17 @@ static int32_t attempt(struct ratio_driver *d, uint32_t i, const struct kevent *
         struct msghdr m = {.msg_name = h->addr, .msg_namelen = (socklen_t)h->addr_len, .msg_iov = &iov, .msg_iovlen = 1};
         return result(sendmsg(o->fd, &m, SEND_FLAGS), EAGAIN);
     }
-    case RATIO_RECVFROM: {
-        // The sender and truncation go to the head at once: the call is done here.
-        struct head *h = (struct head *)o->bytes;
-        struct iovec iov = {o->bytes + sizeof *h, o->len};
-        struct msghdr m = {.msg_name = h->addr, .msg_namelen = sizeof h->addr, .msg_iov = &iov, .msg_iovlen = 1};
+    // One datagram: a RECVFROM's sender goes to its head and either's truncation to the op at
+    // once, since the call is done here. A RECV_DGRAM asks for no sender.
+    case RATIO_RECVFROM:
+    case RATIO_RECV_DGRAM: {
+        int from = o->opcode == RATIO_RECVFROM;
+        struct head *h = from ? (struct head *)o->bytes : NULL;
+        struct iovec iov = {o->bytes + (from ? sizeof *h : 0), o->len};
+        struct msghdr m = {.msg_name = from ? h->addr : NULL, .msg_namelen = from ? sizeof h->addr : 0, .msg_iov = &iov, .msg_iovlen = 1};
         ssize_t n = recvmsg(o->fd, &m, MSG_DONTWAIT);
-        h->addr_len = n < 0 ? 0 : (int32_t)m.msg_namelen;
-        h->flags = n >= 0 && (m.msg_flags & MSG_TRUNC) ? RATIO_MSG_TRUNC : 0;
+        if (from) h->addr_len = n < 0 ? 0 : (int32_t)m.msg_namelen;
+        o->msg_flags = n >= 0 && (m.msg_flags & MSG_TRUNC) ? RATIO_MSG_TRUNC : 0;
         return result(n, EAGAIN);
     }
     case RATIO_CLOSE: {
@@ -513,7 +519,7 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
     size_t n = 0;
     for (; d->done_head < d->done_len && n < cap && n < INT32_MAX; d->done_head++) {
         struct ratio_done done = d->done[d->done_head];
-        if (done.flags) reaped(&d->shared, done.user, done.result);
+        if (done.flags & 1) reaped(&d->shared, done.user, done.result, done.flags >> 1);
         out[n++] = (struct ratio_done){.user = done.user, .result = done.result};
     }
     if (d->done_head == d->done_len) d->done_head = d->done_len = 0;

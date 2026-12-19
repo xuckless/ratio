@@ -22,12 +22,14 @@ enum data {
     KEY,       // op->addr is a user value (CANCEL's target)
 };
 
-// What the contract says of each opcode, whatever the backend: where its bytes go and
-// whether it closes op->fd. A new opcode is one row here, one in driver.h and one in
-// each backend's own table.
+// What the contract says of each opcode, whatever the backend: where its bytes go, whether
+// it closes op->fd, and whether take_msg reports it in a ratio_msg (the flags; RECVFROM's
+// sender too). A new opcode is one row here, one in driver.h and one in each backend's own
+// table.
 extern const struct opcode {
     enum data data;
     int closes;
+    int reports;
 } OPCODES[RATIO_OPCODES];
 
 // The user value the driver keeps for its own wake. reap never returns it, and push
@@ -45,12 +47,11 @@ extern const struct opcode {
 
 // The start of the held bytes of an op with a peer (SENDTO, RECVFROM), before its payload:
 // the peer as the OS's sockaddr, and room for the backend's own records of the call, which
-// must stay put while the OS has the op. Backends write `addr_len` and `flags` of a
-// RECVFROM by the time its completion is reaped; take_msg reads them.
+// must stay put while the OS has the op. Backends write `addr_len` of a RECVFROM by the
+// time its completion is reaped; take_msg reads it.
 struct head {
     _Alignas(16) uint8_t addr[128]; // a sockaddr: SENDTO's destination, RECVFROM's sender
     int32_t addr_len;               // its length; RECVFROM: the room, then the sender's
-    uint32_t flags;                 // RECVFROM: RATIO_MSG_TRUNC
     _Alignas(16) uint8_t os[112];   // uring, kqueue: a msghdr and an iovec; iocp: unused
 };
 _Static_assert(sizeof(struct head) == RATIO_MAX_DATA - RATIO_MAX_DATAGRAM, "a head is what a datagram op gives up");
@@ -86,6 +87,7 @@ struct held {
     uint32_t op;    // the backend's own name for the op holding the bytes, if it needs one
     uint32_t lent;  // the bytes are lent buffer `lent - 1` (push_buf), or 0: the driver's own
     uint32_t opcode;
+    uint32_t flags; // RATIO_MSG_* of an op that reports them, from reaped
 };
 
 // A lent buffer's life (CONTRACT.md §6, "Lent buffers"): UNLENT entries are free and linked
@@ -143,10 +145,11 @@ struct shared *owned(int64_t handle);
 // The held slot of the op with data under exactly `user`, or NULL.
 struct held *held_of(struct shared *d, uint64_t user);
 
-// Records that the completion of the op with data under `user` was reaped with `result`,
+// Records that the completion of the op with data under `user` was reaped with `result`
+// and, for an op that reports them, `flags` (RATIO_MSG_TRUNC),
 // so take may free its bytes. Backends call it only for that op's own completion. Gives
 // its held slot, or NULL if none holds `user`.
-struct held *reaped(struct shared *d, uint64_t user, int32_t result);
+struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t flags);
 
 // The native error `e` (errno), as -RATIO_E* (posix.c).
 int error_of(int e);

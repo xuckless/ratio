@@ -197,8 +197,8 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
         requires { (turn.name ≡ it.old.kernel.name) × (specs.count turn ≡ 1) }
         ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
     {
-        // The bytes past the op's `len` are room for a RECVFROM's sender (`sys::MSG_BYTES`);
-        // the driver writes none for any other op.
+        // The bytes past the op's `len` are room for a RECVFROM's or RECV_DGRAM's `ratio_msg`
+        // (`sys::MSG_BYTES`); the driver writes none for any other op.
         let len = it.bytes.len();
         let room = if it.op.len < len as u64 { it.op.len as usize } else { len };
         let (data, msg) = it.bytes.split_at_mut(room);

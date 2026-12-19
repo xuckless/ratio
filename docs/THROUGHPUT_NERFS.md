@@ -39,8 +39,8 @@ Groups:
 | 17 | P | Push before insert (`Slab::vacancy`) | ~0 (est.) | `src/runtime.rt:568` |
 | 18 | P | `prove!`s, `expect`s and ghost turns | 0: ghost state takes no room | `src/op.rt`, `src/task.rt` |
 | 19 | M | Windows: the IOCP router takes the global `table_lock` per batch of completions | one lock per batch of up to 64 on every completion's path (not measured) | `route` in `sys/iocp.c` |
-| 20 | M | Datagram ops hold a 256-byte head (the peer's `sockaddr`, the `msghdr`) in the driver's buffer | a larger size class and an address conversion per SENDTO or RECVFROM (not measured) | `ratio_driver_push`, `ratio_driver_take_msg` |
-| 21 | C | `ConnectedDatagram::recv` is a RECVFROM, so truncation is reported | a sender's address written and decoded per datagram it didn't need (not measured) | `src/net.rt` `recv` |
+| 20 | M | Datagram ops hold a 256-byte head (the peer's `sockaddr`, the `msghdr`) in the driver's buffer | a larger size class and an address conversion per SENDTO or RECVFROM (not measured). **Reversible for a connected socket (driver 2.1, `RATIO_RECV_DGRAM`)** | `ratio_driver_push`, `ratio_driver_take_msg` |
+| 21 | C | `ConnectedDatagram::recv` is a RECVFROM, so truncation is reported | a sender's address written and decoded per datagram it didn't need. **Reversed (driver 2.1, `RATIO_RECV_DGRAM`)**: user cycles per MB −10% (1400 B) and −19% (64 B); total CPU within noise (measured) | `src/net.rt` `recv` |
 | 22 | P | `send_to` and `recv_from` append their address to the buffer and `split_off` it back | one or two allocations per datagram (not measured) | `src/net.rt` `transfer_with` |
 | 23 | C | A woken task runs again at most 4 times in a row (`FRONT_RUNS`); FIFO before 5fe50a0 | **reversed in ratio (cap 4, 5fe50a0)**: FIFO cost 21–23% CPU per MB. The cap still costs 14% CPU per MB at 64 × 16 KB against a cap of 16, 33% at 512 × 200 KB against no cap (measured) | `src/runtime.rt` `FRONT_RUNS` |
 | 24 | P | Each worker's run queue is a `Mutex<VecDeque>`, not a lock-free deque | 2 of the 9 lock pairs per op, about 5% user plus 2% queue work (measured share) | `src/runtime.rt` `Queue` |
@@ -161,7 +161,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Protects against:** the kernel reading a `msghdr` or `sockaddr`, or writing the sender, into memory freed or moved after push returned: io_uring reads the `msghdr` when the op runs, and IOCP writes the sender at completion. The same rule as #3, for the address. Also keeps every OS's `sockaddr` layout out of the bindings.
 - **Cost:** not measured: each datagram op's buffer is 256 bytes larger (a size class up for small ones), plus a `sockaddr` conversion at push or take, and a payload limit 256 bytes under `RATIO_MAX_DATA`.
 - **Where:** `ratio_driver_push` (the `IN_MSG`/`OUT_MSG` arms), `ratio_driver_take_msg`, `to_sockaddr`/`from_sockaddr` in `sys/socket.c`.
-- **To reverse:** point the `msghdr` at the caller's `sockaddr` and buffer, which then must stay put until the completion is reaped, as #3 describes. A connected socket's SEND and RECV need no address at all.
+- **To reverse:** point the `msghdr` at the caller's `sockaddr` and buffer, which then must stay put until the completion is reaped, as #3 describes. A connected socket's SEND and RECV need no address at all; since driver 2.1 `RATIO_RECV_DGRAM` receives one there with its truncation flag and no head (#21).
 - **In other languages:** C and Zig pass a `msghdr` on the stack of a frame that outlives the op; Rust's io_uring runtimes own it in the op, as here.
 
 ## Correctness and liveness
@@ -197,9 +197,19 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
 - **What:** `ConnectedDatagram::recv`, for a connected socket, is a RECVFROM whose sender it drops, so that a datagram longer than the buffer gives `Err(EMSGSIZE)` instead of a short count that looks whole.
 - **Protects against:** silently cut datagrams: a RECV truncates with no sign on every OS (Linux only reports it with `MSG_TRUNC` asked for, which macOS lacks).
-- **Cost:** not measured: the head (#20), a 128-byte `ratio_msg` tail on the buffer (#22) and a sender written and decoded per datagram.
+- **Cost:** the head (#20), a 128-byte `ratio_msg` tail on the buffer (#22) and a sender written and decoded per datagram.
+- **Reversed since driver 2.1**, truncation still reported: `recv` is a `RATIO_RECV_DGRAM` (`sys/CONTRACT.md` §8), which asks the OS for one datagram and its truncation and for no sender: io_uring's RECV with `MSG_TRUNC`, whose result, the datagram's whole length, reap cuts and flags; `recvmsg` with no name on kqueue; `WSARecv` on IOCP. It keeps the `ratio_msg` tail (#22) for the flag. Measured with `bench/driver_udp.c`: one driver thread with 64 receives in flight on a connected UDP socket, taking each with `take_msg` as the runtime does, against two sender threads; 5 interleaved rounds, medians [min–max]:
+
+  | | MB/s | CPU ms per MB | user Mcycles per MB |
+  |---|---|---|---|
+  | RECVFROM, 1400 B | 371 [317–442] | 2.66 [2.24–3.10] | 0.312 [0.306–0.358] |
+  | RECV_DGRAM, 1400 B | 322 [301–371] | 3.05 [2.63–3.25] | 0.281 [0.266–0.285] |
+  | RECVFROM, 64 B | 17.3 [16.0–19.8] | 56.9 [49.6–61.8] | 5.65 [5.41–5.73] |
+  | RECV_DGRAM, 64 B | 14.8 [11.7–18.8] | 66.4 [52.3–84.1] | 4.58 [4.53–5.05] |
+
+  The user cycles fall as expected (−10%, −19%: no `from_sockaddr`, no head). They are 2–8% of the receiver's time, which is the kernel's per datagram, and the receiver ran saturated, so CPU per MB is 1000 / MB/s: the totals overlap and their medians lean the other way, which this noisy machine can't settle. Read it as: the user-side cost is gone; the kernel cost of a datagram is unchanged.
 - **Where:** `src/net.rt` `ConnectedDatagram::recv`.
-- **To reverse:** `transfer(sys::RECV, ...)`, as `Stream::read` is. Must hold: the caller's buffer fits every datagram, or it accepts losing tails unseen.
+- **To reverse further:** `transfer(sys::RECV, ...)`, as `Stream::read` is, which drops the `ratio_msg` tail too. Must hold: the caller's buffer fits every datagram, or it accepts losing tails unseen.
 - **In other languages:** Rust's `UdpSocket::recv` truncates silently; Go's `ReadMsgUDP` reports `MSG_TRUNC` in its flags.
 
 ### 23. A woken task runs again at most 4 times in a row

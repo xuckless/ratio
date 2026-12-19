@@ -287,7 +287,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (r != 0 && spare >= 0) t_close(spare);
             int input = opcode == RATIO_WRITE || opcode == RATIO_CONNECT || opcode == RATIO_SEND || opcode == RATIO_TIMEOUT ||
                         opcode == RATIO_SENDTO || opcode == RATIO_SEND_ZC;
-            int output = opcode == RATIO_READ || opcode == RATIO_RECV || opcode == RATIO_RECVFROM;
+            int output = opcode == RATIO_READ || opcode == RATIO_RECV || opcode == RATIO_RECVFROM || opcode == RATIO_RECV_DGRAM;
             int msg = opcode == RATIO_SENDTO || opcode == RATIO_RECVFROM;
             size_t addr = sizeof(struct ratio_addr), payload = opcode == RATIO_SENDTO && data_len >= addr ? data_len - addr : data_len;
             // In push's order: what it refuses before reading the address, the address, then the rest.
@@ -315,7 +315,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     EXPECT(model[u].data == NONE);
                     model[u].data = IN_FLIGHT;
                     model[u].len = input ? data_len : (size_t)op.len;
-                    model[u].plain = opcode == RATIO_READ || opcode == RATIO_WRITE || opcode == RATIO_RECV || opcode == RATIO_SEND || opcode == RATIO_SEND_ZC;
+                    model[u].plain = opcode == RATIO_READ || opcode == RATIO_WRITE || opcode == RATIO_RECV || opcode == RATIO_SEND || opcode == RATIO_SEND_ZC ||
+                                     opcode == RATIO_RECV_DGRAM;
                     model[u].zc = opcode == RATIO_SEND_ZC;
                 }
             }
@@ -414,9 +415,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             break;
         }
         case 10: { // push_buf: the bytes of a lent buffer, or of an id that names none
-            static const uint32_t PLAIN[] = {RATIO_READ, RATIO_WRITE, RATIO_RECV, RATIO_SEND, RATIO_SEND_ZC, RATIO_CONNECT};
+            static const uint32_t PLAIN[] = {RATIO_READ, RATIO_WRITE, RATIO_RECV, RATIO_SEND, RATIO_SEND_ZC, RATIO_RECV_DGRAM, RATIO_CONNECT};
             int k = (int)(next(&in, 1) % NBUFS), u = (int)(next(&in, 1) % NUSERS);
-            uint32_t opcode = PLAIN[next(&in, 1) % 6];
+            uint32_t opcode = PLAIN[next(&in, 1) % 7];
             struct ratio_op op = {.user = USERS[u].user, .offset = UINT64_MAX, .fd = fds[next(&in, 1) % 5], .opcode = opcode};
             uint64_t ids[] = {bufs[k].id, dead, foreign};
             int which = (int)(next(&in, 1) % 3);

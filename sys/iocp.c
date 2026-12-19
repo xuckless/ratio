@@ -143,6 +143,7 @@ static const int32_t AT_END[RATIO_OPCODES] = {
     [RATIO_SENDTO] = END_FAILS,
     [RATIO_RECVFROM] = 0,
     [RATIO_SEND_ZC] = END_FAILS,
+    [RATIO_RECV_DGRAM] = 0,
 };
 
 // The most queued ops a driver takes, as io_uring's limit.
@@ -208,6 +209,7 @@ struct io {
     WSABUF buf;
     DWORD flags;
     struct afd_poll poll;
+    uint32_t msg_flags; // RECVFROM, RECV_DGRAM: RATIO_MSG_TRUNC, for reaped
     struct io *pending; // on its driver's `pending` stack: the next record there
     DWORD moved;        // on that stack: the completion's byte count
 };
@@ -219,7 +221,8 @@ struct queued {
     size_t len;
 };
 
-// A completion ready to reap. `held`: the op had data, so reaping it lets take free it.
+// A completion ready to reap. `held` bit 0: the op had data, so reaping it lets take free it;
+// the bits above: its RATIO_MSG_* flags.
 struct ready {
     uint64_t user;
     int32_t result;
@@ -587,7 +590,8 @@ static int32_t started(uint32_t opcode, NTSTATUS status) {
 // STATUS_BUFFER_OVERFLOW, and its packet comes as any warning's does.
 static int32_t wsa_started(uint32_t opcode, int ok) {
     int e = ok ? 0 : WSAGetLastError();
-    return ok || e == WSA_IO_PENDING || (e == WSAEMSGSIZE && opcode == RATIO_RECVFROM) ? STARTED : failed(opcode, (DWORD)e);
+    int datagram = opcode == RATIO_RECVFROM || opcode == RATIO_RECV_DGRAM;
+    return ok || e == WSA_IO_PENDING || (e == WSAEMSGSIZE && datagram) ? STARTED : failed(opcode, (DWORD)e);
 }
 
 // Polls socket `s` through AFD for `events` (and its local close), as READABLE and a Unix
@@ -643,13 +647,17 @@ static int32_t overlap(struct io *io, int32_t fd, uint64_t offset) {
                                        : NtReadFile(h, NULL, NULL, &io->ov, iosb, bytes, (ULONG)io->len, &at, NULL));
     }
     // SEND_ZC is SEND: Winsock has no zero-copy send with a notification of its own.
+    // RECV_DGRAM is RECV: a datagram it cuts ends with STATUS_BUFFER_OVERFLOW (outcome).
     case RATIO_RECV:
+    case RATIO_RECV_DGRAM:
     case RATIO_SEND:
-    case RATIO_SEND_ZC:
+    case RATIO_SEND_ZC: {
         if ((r = bind_port(h))) return r;
         io->buf = (WSABUF){(ULONG)io->len, (char *)io->bytes};
-        return wsa_started(io->opcode, (io->opcode == RATIO_RECV ? WSARecv(s, &io->buf, 1, NULL, &io->flags, &io->ov, NULL)
-                                                                 : WSASend(s, &io->buf, 1, NULL, 0, &io->ov, NULL)) == 0);
+        int sends = io->opcode == RATIO_SEND || io->opcode == RATIO_SEND_ZC;
+        return wsa_started(io->opcode, (sends ? WSASend(s, &io->buf, 1, NULL, 0, &io->ov, NULL)
+                                              : WSARecv(s, &io->buf, 1, NULL, &io->flags, &io->ov, NULL)) == 0);
+    }
     case RATIO_SENDTO:
     case RATIO_RECVFROM: {
         // The head's sockaddr and its length stay put until the packet comes.
@@ -713,8 +721,9 @@ static int32_t outcome(struct io *io, DWORD bytes) {
         return err ? error_of(err) : -RATIO_ECONNREFUSED;
     }
     case RATIO_RECVFROM:
+    case RATIO_RECV_DGRAM:
         // A datagram longer than the buffer ends with NT's warning, its head received.
-        ((struct head *)io->bytes)->flags = status == STATUS_BUFFER_OVERFLOW ? RATIO_MSG_TRUNC : 0;
+        io->msg_flags = status == STATUS_BUFFER_OVERFLOW ? RATIO_MSG_TRUNC : 0;
         return (int32_t)bytes;
     default:
         return (int32_t)bytes;
@@ -725,7 +734,7 @@ static int32_t outcome(struct io *io, DWORD bytes) {
 // cancelled, -EALREADY if it ran to its own result anyway.
 static void finish(struct ratio_driver *d, struct io *io, int32_t result) {
     unlink_io(io);
-    complete(d, io->user, result, io->bytes != NULL);
+    complete(d, io->user, result, (io->bytes != NULL) | (int)io->msg_flags << 1);
     while (io->cancels) {
         struct io *next = io->cancels->cancels;
         complete(d, io->cancels->user, result == -RATIO_ECANCELED ? 0 : -RATIO_EALREADY, 0);
@@ -913,7 +922,7 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
     size_t n = 0;
     for (; d->ready_head < d->ready_end && n < cap && n < INT32_MAX; n++) {
         struct ready r = d->ready[d->ready_head++];
-        if (r.held) reaped(&d->shared, r.user, r.result);
+        if (r.held & 1) reaped(&d->shared, r.user, r.result, (uint32_t)r.held >> 1);
         out[n] = (struct ratio_done){.user = r.user, .result = r.result, .flags = 0};
     }
     if (d->ready_head == d->ready_end) d->ready_head = d->ready_end = 0;

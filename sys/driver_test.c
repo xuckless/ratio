@@ -479,14 +479,15 @@ static void datagrams(int64_t d) {
         {"udp6", RATIO_AF_INET6, 0},
         {"unix datagram", RATIO_AF_UNIX, -RATIO_EAFNOSUPPORT},
     };
-    enum to { TO_B, CONNECTED, RECV_B };
+    enum to { TO_B, CONNECTED, RECV_B, DGRAM_B };
     static const struct {
         const char *name;
-        enum to to;       // TO_B: SENDTO a→b; CONNECTED: SEND on a, connected to b; RECV_B: RECVFROM on b
+        enum to to;       // TO_B: SENDTO a→b; CONNECTED: SEND on a, connected to b; RECV_B: RECVFROM on b;
+                          // DGRAM_B: RECV_DGRAM on b, which names no sender
         const char *bytes; // what a sends
         size_t len;       // the bytes sent, or RECVFROM's len
         int32_t result;   // the op's result, and take's
-        uint32_t flags;   // RECVFROM's msg flags
+        uint32_t flags;   // RECVFROM's or RECV_DGRAM's msg flags
     } rows[] = {
         {"first of two datagrams", TO_B, "hello", 5, 5, 0},
         {"second of two datagrams", TO_B, "abc", 3, 3, 0},
@@ -500,6 +501,12 @@ static void datagrams(int64_t d) {
         {"its datagram arrives", RECV_B, "ping", 16, 4, 0},
         {"sendto on a connected socket", TO_B, "pong", 4, CONNECTED_SENDTO(4), 0},
         {"sendto's datagram arrives", RECV_B, "pong", 16, CONNECTED_SENDTO(4), 0},
+        {"send for recv_dgram", CONNECTED, "hello world", 11, 11, 0},
+        {"recv_dgram: a whole datagram", DGRAM_B, "hello world", 16, 11, 0},
+        {"send a long one", CONNECTED, "0123456789", 10, 10, 0},
+        {"recv_dgram: cut, and flagged", DGRAM_B, "0123", 4, 4, RATIO_MSG_TRUNC},
+        {"send an empty one", CONNECTED, "", 0, 0, 0},
+        {"recv_dgram: zero-length", DGRAM_B, "", 16, 0, 0},
     };
     for (size_t f = 0; f < sizeof families / sizeof *families; f++) {
         struct ratio_addr at[2] = {address(families[f].family, "dgram-a"), address(families[f].family, "dgram-b")};
@@ -513,13 +520,14 @@ static void datagrams(int64_t d) {
         CHECK(families[f].name, fds[0] >= 0 && fds[1] >= 0, 1);
         for (int k = 0; k < 2; k++) CHECK("bound address", ratio_local_addr(fds[k], &at[k], sizeof at[k]), 0);
         for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
-            if (rows[i].to == RECV_B && rows[i].result < 0) continue; // nothing was sent
+            int receives = rows[i].to == RECV_B || rows[i].to == DGRAM_B;
+            if (receives && rows[i].result < 0) continue; // nothing was sent
             uint8_t in[256], out[32] = {0};
             struct ratio_msg msg;
             memset(&msg, 0xff, sizeof msg);
-            struct call call = {.op = {.fd = fds[rows[i].to == RECV_B]}, .out = out, .out_len = sizeof out, .msg = &msg};
-            if (rows[i].to == RECV_B) {
-                call.op.opcode = RATIO_RECVFROM;
+            struct call call = {.op = {.fd = fds[receives]}, .out = out, .out_len = sizeof out, .msg = &msg};
+            if (receives) {
+                call.op.opcode = rows[i].to == RECV_B ? RATIO_RECVFROM : RATIO_RECV_DGRAM;
                 call.op.len = rows[i].len;
             } else if (rows[i].to == TO_B) {
                 call.op.opcode = RATIO_SENDTO;
@@ -537,13 +545,14 @@ static void datagrams(int64_t d) {
             char name[96];
             snprintf(name, sizeof name, "%s, %s", families[f].name, rows[i].name);
             CHECK(name, result, rows[i].result);
-            CHECK(name, taken, rows[i].to == RECV_B ? rows[i].result : 0);
-            // take_msg writes a msg for a RECVFROM only.
-            CHECK(name, msg.flags, rows[i].to == RECV_B ? rows[i].flags : UINT32_MAX);
-            if (rows[i].to != RECV_B) continue;
+            CHECK(name, taken, receives ? rows[i].result : 0);
+            // take_msg writes a msg for a RECVFROM or RECV_DGRAM only.
+            CHECK(name, msg.flags, receives ? rows[i].flags : UINT32_MAX);
+            if (!receives) continue;
             CHECK(name, memcmp(out, rows[i].bytes, strlen(rows[i].bytes)), 0);
             CHECK(name, out[strlen(rows[i].bytes)], 0);
-            CHECK("the sender's address", same_addr(&msg.from, &at[0]), 1);
+            if (rows[i].to == RECV_B) CHECK("the sender's address", same_addr(&msg.from, &at[0]), 1);
+            else CHECK("recv_dgram names no sender", msg.from.family, RATIO_AF_NONE);
         }
         // Nothing to receive: the RECVFROM waits until cancelled, then gives no sender.
         struct ratio_msg msg;
