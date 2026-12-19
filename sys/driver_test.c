@@ -18,7 +18,7 @@ static int failures;
     do {                                                                                          \
         long long g_ = (long long)(got), w_ = (long long)(want);                                  \
         if (g_ != w_) {                                                                           \
-            failures++;                                                                           \
+            __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);                                   \
             fprintf(stderr, "FAIL %s: %s = %lld, want %lld\n", name, #got, g_, w_);              \
         }                                                                                         \
     } while (0)
@@ -105,6 +105,10 @@ static void rejects(int64_t d) {
         {"data too large", {.opcode = RATIO_RECV, .len = RATIO_MAX_DATA + 1}, NULL, 0, -EINVAL},
         {"user out of range", {.opcode = RATIO_RECV, .len = 1, .user = RATIO_MAX_HELD}, NULL, 0, -EINVAL},
         {"input without bytes", {.opcode = RATIO_SEND}, NULL, 4, -EINVAL},
+        // reap would swallow its completion as the driver's own notify read.
+        {"notify's user", {.opcode = RATIO_NOP, .user = UINT64_MAX}, NULL, 0, -EINVAL},
+        // The user the kernel sees for an op with data in slot 3.
+        {"tagged user", {.opcode = RATIO_NOP, .user = (1ull << 31) | 3}, NULL, 0, -EINVAL},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         CHECK(rows[i].name, ratio_driver_push(d, &rows[i].op, rows[i].in, rows[i].in_len), rows[i].want);
@@ -149,6 +153,32 @@ static void owns_data(int64_t d) {
     CHECK("cancelled read", results[0], -ECANCELED);
     CHECK("cancel finds it", results[1], 0);
     CHECK("cancelled read frees on take", taken[0], 0);
+
+    // A NOP with the user of a read in flight: its completion must not let take free
+    // the read's buffer while the kernel still holds it. Both orders of push.
+    struct ratio_op read = {.user = 5, .opcode = RATIO_READ, .fd = pipe_fds[0], .len = 1, .offset = -1};
+    struct ratio_op nop = {.user = 5, .opcode = RATIO_NOP};
+    struct ratio_op cancel = {.opcode = RATIO_CANCEL, .addr = 5};
+    for (int nop_first = 0; nop_first < 2; nop_first++) {
+        if (nop_first) CHECK("push nop", ratio_driver_push(d, &nop, NULL, 0), 0);
+        CHECK("push read", ratio_driver_push(d, &read, NULL, 0), 0);
+        if (!nop_first) CHECK("push nop", ratio_driver_push(d, &nop, NULL, 0), 0);
+        ratio_driver_wait(d, 1);
+        CHECK("only the nop completes", ratio_driver_reap(d, done, 4), 1);
+        CHECK("nop's user", done[0].user, 5);
+        CHECK("take after the nop", ratio_driver_take(d, 5, NULL, 0), -EBUSY);
+        CHECK("cancel the read by its user", ratio_driver_push(d, &cancel, NULL, 0), 0);
+        for (int left = 2; left > 0;) {
+            ratio_driver_wait(d, 1);
+            int got = ratio_driver_reap(d, done, 4);
+            for (int i = 0; i < got; i++) {
+                if (done[i].user == 5) CHECK("read cancelled", done[i].result, -ECANCELED);
+                if (done[i].user == 0) CHECK("cancel finds the read", done[i].result, 0);
+            }
+            left -= got;
+        }
+        CHECK("take after the read", ratio_driver_take(d, 5, NULL, 0), 0);
+    }
 }
 
 static void tcp_round_trip(int64_t d) {
@@ -225,15 +255,34 @@ static void *notify_later(void *driver) {
 }
 
 static void notify_wakes_wait(int64_t d) {
-    // Twice, to show the driver re-arms its wake after one is used.
-    for (int round = 0; round < 2; round++) {
+    // In order: the second row shows the driver re-arms its wake after one is used, and
+    // the third that a wait on a full queue still arms it (it hangs if not).
+    static const struct {
+        const char *name;
+        int fill; // queue reads of the empty pipe until push refuses
+    } rows[] = {{"notify wakes wait", 0}, {"and again", 0}, {"with the queue full", 1}};
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        int queued = 0;
+        while (rows[i].fill && queued < 64) {
+            struct ratio_op read = {.user = 100 + (uint64_t)queued, .opcode = RATIO_READ, .fd = pipe_fds[0], .len = 1, .offset = -1};
+            if (ratio_driver_push(d, &read, NULL, 0) != 0) break;
+            queued++;
+        }
         pthread_t thread;
         pthread_create(&thread, NULL, notify_later, &d);
         int r = ratio_driver_wait(d, 1);
-        CHECK("wait returns after notify", r >= 0 || r == -EINTR, 1);
-        struct ratio_done done[4];
-        CHECK("notify is not a completion", ratio_driver_reap(d, done, 4), 0);
+        CHECK(rows[i].name, r >= 0 || r == -EINTR, 1);
+        struct ratio_done done[16];
+        CHECK("notify is not a completion", ratio_driver_reap(d, done, 16), 0);
         pthread_join(thread, NULL);
+        // Let the reads finish.
+        CHECK("feed the reads", write(pipe_fds[1], "12345678", (size_t)queued), queued);
+        for (int left = queued; left > 0;) {
+            ratio_driver_wait(d, 1);
+            int got = ratio_driver_reap(d, done, 16);
+            for (int k = 0; k < got; k++) CHECK("fed read takes", ratio_driver_take(d, done[k].user, NULL, 0), 0);
+            left -= got;
+        }
     }
 }
 
@@ -279,27 +328,49 @@ static void handles(int64_t d) {
     CHECK("close reopened", ratio_driver_close(again), 0);
 }
 
-// notify racing close: hammer notify from a thread while the owner closes.
-static void *hammer(void *driver) {
-    for (int i = 0; i < 100000; i++) {
-        int r = ratio_driver_notify(*(int64_t *)driver);
-        if (r != 0 && r != -EBADF) {
-            CHECK("notify during close", r, 0);
-            break;
+// notify racing close, many at once: owner threads each open, use and close drivers in a
+// loop, publishing each handle, while hammer threads notify every published handle. Run
+// under TSan too: clang -fsanitize=thread -pthread sys/uring.c sys/driver_test.c.
+#define OWNERS 8
+#define HAMMERS 4
+static int64_t published[OWNERS];
+static int stop;
+
+static void *own(void *index) {
+    int64_t *slot = &published[(intptr_t)index];
+    struct ratio_op nop = {.opcode = RATIO_NOP};
+    struct ratio_done done[4];
+    for (int round = 0; round < 200; round++) {
+        int64_t d = ratio_driver_open(4);
+        CHECK("open under notify", d >= 0, 1);
+        __atomic_store_n(slot, d, __ATOMIC_RELAXED);
+        CHECK("push under notify", ratio_driver_push(d, &nop, NULL, 0), 0);
+        ratio_driver_wait(d, 1);
+        ratio_driver_reap(d, done, 4);
+        CHECK("close under notify", ratio_driver_close(d), 0);
+    }
+    return NULL;
+}
+
+static void *hammer(void *unused) {
+    (void)unused;
+    while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
+        for (int i = 0; i < OWNERS; i++) {
+            int r = ratio_driver_notify(__atomic_load_n(&published[i], __ATOMIC_RELAXED));
+            if (r != 0 && r != -EBADF) CHECK("notify during close", r, 0);
         }
     }
     return NULL;
 }
 
 static void notify_races_close(void) {
-    for (int round = 0; round < 20; round++) {
-        int64_t d = ratio_driver_open(8);
-        pthread_t thread;
-        pthread_create(&thread, NULL, hammer, &d);
-        usleep(100);
-        CHECK("close under notify", ratio_driver_close(d), 0);
-        pthread_join(thread, NULL);
-    }
+    for (int i = 0; i < OWNERS; i++) published[i] = -1;
+    pthread_t owners[OWNERS], hammers[HAMMERS];
+    for (int i = 0; i < HAMMERS; i++) pthread_create(&hammers[i], NULL, hammer, NULL);
+    for (intptr_t i = 0; i < OWNERS; i++) pthread_create(&owners[i], NULL, own, (void *)i);
+    for (int i = 0; i < OWNERS; i++) pthread_join(owners[i], NULL);
+    __atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
+    for (int i = 0; i < HAMMERS; i++) pthread_join(hammers[i], NULL);
 }
 
 int main(void) {

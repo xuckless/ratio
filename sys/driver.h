@@ -37,14 +37,16 @@ enum ratio_opcode {
     RATIO_SEND = 6,      // fd, data
     RATIO_CLOSE = 7,     // fd
     RATIO_TIMEOUT = 8,   // data (16 bytes: seconds, nanoseconds; i64 each); result is -ETIME when it fires
-    RATIO_CANCEL = 9,    // addr (user value of the op to cancel)
+    RATIO_CANCEL = 9,    // addr (user value of the op to cancel; while an op with data holds it, that op)
     RATIO_READABLE = 10, // fd; completes when the fd has data or a connection waiting
     RATIO_OPCODES = 11,
 };
 
 // The most bytes one op may carry in or out.
 #define RATIO_MAX_DATA (64u << 20)
-// Ops with data are keyed by `user`: its low 32 bits are below this.
+// Ops with data are keyed by `user`: its low 32 bits are below this. The driver
+// keeps two kinds of user for itself, and push refuses them for any op: UINT64_MAX,
+// and those whose low 32 bits are 2^31 plus a number below RATIO_MAX_HELD.
 #define RATIO_MAX_HELD (1u << 20)
 
 // One request. `user` comes back unchanged in its completion. `addr` is read
@@ -75,11 +77,12 @@ int ratio_driver_close(int64_t driver);
 // Queues one op, copying `data` (input ops) or allocating `op->len` bytes
 // (output ops). Returns 0, -EBUSY when the queue is full (call wait, then
 // retry), -EEXIST if an op with data already holds this user's slot, or
-// -EINVAL for an unknown opcode or bad sizes.
+// -EINVAL for an unknown opcode, bad sizes or a user the driver keeps.
 int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *data, size_t data_len);
 
 // Submits queued ops and blocks until at least `min_complete` completions
-// are ready, or a notify arrives. min_complete = 0 never blocks.
+// are ready, or a notify arrives; a notify counts as one, so above 1 it ends the
+// wait only with min_complete - 1 others. min_complete = 0 never blocks.
 // Returns the number of ops submitted, or -errno (-EINTR is harmless).
 int ratio_driver_wait(int64_t driver, uint32_t min_complete);
 

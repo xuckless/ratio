@@ -20,8 +20,14 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-// The user value of the driver's own read on its eventfd. reap never returns it.
+// The user value of the driver's own read on its eventfd. reap never returns it, and
+// push refuses it.
 #define NOTIFY_USER UINT64_MAX
+// An op with data goes to the kernel with this bit set in its user value, so its own
+// completion is told apart from another op's that has the same user: only that one
+// lets take free the bytes. Users whose low 32 bits are a tagged slot are refused.
+#define DATA_TAG (UINT64_C(1) << 31)
+#define TAGGED(user) (((user) & DATA_TAG) && ((uint32_t)(user) & ~(uint32_t)DATA_TAG) < RATIO_MAX_HELD)
 
 // Where an op's bytes go, by opcode.
 enum data {
@@ -214,7 +220,8 @@ int64_t ratio_driver_open(uint32_t entries) {
     for (uint32_t slot = 0; slot < DRIVERS; slot++) {
         if (table[slot].driver) continue;
         table[slot].driver = d;
-        table[slot].generation++;
+        // 1 ..= INT32_MAX, so the handle stays non-negative.
+        table[slot].generation = table[slot].generation % INT32_MAX + 1;
         __atomic_store_n(&table[slot].owner, &thread_tag, __ATOMIC_RELEASE);
         handle = (int64_t)((uint64_t)table[slot].generation << 32 | slot);
         break;
@@ -287,6 +294,7 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
     size_t len = input ? data_len : kind == OUT_LEN ? op->len : 0;
     if (len > RATIO_MAX_DATA || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -EINVAL;
     if (input && len && !data) return -EINVAL;
+    if (op->user == NOTIFY_USER || TAGGED(op->user)) return -EINVAL;
 
     struct held *held = NULL;
     if (input || kind == OUT_LEN) {
@@ -309,39 +317,53 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
     sqe->ioprio = OPS[op->opcode].ioprio;
     sqe->fd = op->fd;
     sqe->off = OPS[op->opcode].position ? op->offset : 0;
-    sqe->user_data = op->user;
+    sqe->user_data = held ? op->user | DATA_TAG : op->user;
+    uint32_t target = (uint32_t)op->addr;
     switch (kind) {
     case NO_DATA: break;
     case IN_LEN: case OUT_LEN: sqe->len = (uint32_t)len; break;
     case IN_OFF: sqe->off = len; break;
     case IN_TIME: sqe->len = 1; sqe->off = 0; break;
-    case KEY: sqe->addr = op->addr; break;
+    // A target that holds data is known to the kernel by its tagged user.
+    case KEY:
+        sqe->addr = op->addr;
+        if (target < d->held_cap && d->held[target].bytes && d->held[target].user == op->addr) sqe->addr |= DATA_TAG;
+        break;
     }
     d->sq_local_tail++;
     return 0;
 }
 
-int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
-    struct ratio_driver *d = owned(handle);
-    if (!d) return -EBADF;
-    if (!d->notify_armed) {
-        struct io_uring_sqe *sqe = next_sqe(d);
-        // A full queue just leaves it unarmed until the next wait.
-        if (sqe) {
-            sqe->opcode = IORING_OP_READ;
-            sqe->fd = d->event_fd;
-            sqe->addr = (uint64_t)(uintptr_t)&d->notify_count;
-            sqe->len = sizeof d->notify_count;
-            sqe->off = (uint64_t)-1;
-            sqe->user_data = NOTIFY_USER;
-            d->sq_local_tail++;
-            d->notify_armed = 1;
-        }
-    }
-    uint32_t pending = d->sq_local_tail - *d->sq_tail;
+// Hands the kernel everything it hasn't consumed, so ops left by an enter that failed go
+// too, and waits for `min_complete` completions.
+static int submit(struct ratio_driver *d, uint32_t min_complete) {
+    uint32_t pending = d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE);
     __atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELEASE);
     // GETEVENTS also runs deferred task work, which posts completions.
     return sys_enter(d->ring_fd, pending, min_complete, IORING_ENTER_GETEVENTS);
+}
+
+int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
+    struct ratio_driver *d = owned(handle);
+    if (!d) return -EBADF;
+    // A wait without the notify read armed can't be woken: a full queue goes in first
+    // to make room for it.
+    int first = !d->notify_armed && !next_sqe(d) ? submit(d, 0) : 0;
+    if (first < 0) return first;
+    struct io_uring_sqe *sqe = d->notify_armed ? NULL : next_sqe(d);
+    // A queue the kernel didn't take leaves it unarmed until the next wait.
+    if (sqe) {
+        sqe->opcode = IORING_OP_READ;
+        sqe->fd = d->event_fd;
+        sqe->addr = (uint64_t)(uintptr_t)&d->notify_count;
+        sqe->len = sizeof d->notify_count;
+        sqe->off = (uint64_t)-1;
+        sqe->user_data = NOTIFY_USER;
+        d->sq_local_tail++;
+        d->notify_armed = 1;
+    }
+    int rest = submit(d, min_complete);
+    return rest < 0 ? rest : first + rest;
 }
 
 int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
@@ -356,11 +378,12 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
             d->notify_armed = 0;
             continue;
         }
-        uint32_t index = (uint32_t)cqe->user_data;
-        if (index < d->held_cap && d->held[index].bytes && d->held[index].user == cqe->user_data) {
+        uint64_t user = TAGGED(cqe->user_data) ? cqe->user_data & ~DATA_TAG : cqe->user_data;
+        uint32_t index = (uint32_t)user;
+        if (TAGGED(cqe->user_data) && index < d->held_cap && d->held[index].bytes && d->held[index].user == user) {
             d->held[index].reaped = 1;
         }
-        out[n++] = (struct ratio_done){.user = cqe->user_data, .result = cqe->res, .flags = cqe->flags};
+        out[n++] = (struct ratio_done){.user = user, .result = cqe->res, .flags = cqe->flags};
     }
     __atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE);
     return (int)n;
