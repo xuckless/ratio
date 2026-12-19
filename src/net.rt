@@ -82,16 +82,27 @@ impl TcpStream {
         transfer(sys::SEND, self.fd.0, buffer).await
     }
 
-    /// Writes every byte of `buffer`. Gives back its allocation, emptied of what was sent.
-    pub async fn write_all(&self, mut buffer: Vec<u8>) -> (io::Result<()>, Vec<u8>)
-        ensures { elim result.0 [ Ok _ ↦ length result.1 ≡ 0 | Err _ ↦ ⊤ ] }
+    /// Writes every byte of `buffer`, and gives it back as it was: a reader can reuse it
+    /// at its length without filling it again.
+    pub async fn write_all(&self, buffer: Vec<u8>) -> (io::Result<()>, Vec<u8>)
+        ensures { length result.1 ≡ length buffer }
     {
-        while !buffer.is_empty() {
-            let (written, rest) = self.write(buffer).await;
-            buffer = rest;
+        if buffer.is_empty() {
+            return (Ok(()), buffer);
+        }
+        let (written, buffer) = self.write(buffer).await;
+        // Usually one write sends it all. After a short one, the rest goes from a copy.
+        let mut rest = match written {
+            Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buffer),
+            Ok(count) => buffer[count..].to_vec(),
+            Err(error) => return (Err(error), buffer),
+        };
+        while !rest.is_empty() {
+            let (written, left) = self.write(rest).await;
+            rest = left;
             match written {
                 Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buffer),
-                Ok(count) => drop(buffer.drain(..count)),
+                Ok(count) => drop(rest.drain(..count)),
                 Err(error) => return (Err(error), buffer),
             }
         }

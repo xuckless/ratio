@@ -184,7 +184,7 @@ fn timeout_cancels_an_op_in_flight() {
 #[test]
 fn tcp_bytes_make_a_round_trip() {
     for workers in WORKER_COUNTS {
-        let reply = run(workers, async {
+        let (given, reply) = run(workers, async {
             let listener = TcpListener::bind(LOCALHOST, 0).expect("bind");
             let port = listener.port().expect("port");
             let server = spawn(async move {
@@ -194,13 +194,50 @@ fn tcp_bytes_make_a_round_trip() {
                 stream.write_all(buffer).await.0.expect("server write");
             });
             let client = TcpStream::connect(LOCALHOST, port).await.expect("connect");
-            client.write_all(b"ping".to_vec()).await.0.expect("client write");
+            let (written, given) = client.write_all(b"ping".to_vec()).await;
+            written.expect("client write");
             let (read, mut buffer) = client.read(vec![0u8; 64]).await;
             buffer.truncate(read.expect("client read"));
             server.await;
-            buffer
+            (given, buffer)
         });
+        // `write_all` gives the buffer back as it was.
+        assert_eq!(given, b"ping".to_vec(), "workers {}", workers);
         assert_eq!(reply, b"ping".to_vec(), "workers {}", workers);
+    }
+}
+
+#[test]
+fn a_write_all_bigger_than_the_socket_buffer_arrives_whole() {
+    // More than loopback's socket buffer, so the first send falls short and `write_all`
+    // sends the rest from its copy.
+    const SIZE: usize = 8 << 20;
+    let sent: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+    for workers in WORKER_COUNTS {
+        let bytes = sent.clone();
+        let (given, received) = run(workers, async move {
+            let listener = TcpListener::bind(LOCALHOST, 0).expect("bind");
+            let port = listener.port().expect("port");
+            let server = spawn(async move {
+                let stream = listener.accept().await.expect("accept");
+                let mut received = Vec::new();
+                let mut buffer = vec![0u8; 1 << 16];
+                while received.len() < SIZE {
+                    let (read, filled) = stream.read(buffer).await;
+                    let count = read.expect("server read");
+                    assert!(count > 0, "the client closed early");
+                    received.extend_from_slice(&filled[..count]);
+                    buffer = filled;
+                }
+                received
+            });
+            let client = TcpStream::connect(LOCALHOST, port).await.expect("connect");
+            let (written, given) = client.write_all(bytes).await;
+            written.expect("client write");
+            (given, server.await)
+        });
+        assert!(given == sent, "write_all gave its buffer back changed, workers {}", workers);
+        assert!(received == sent, "the bytes arrived changed, workers {}", workers);
     }
 }
 
