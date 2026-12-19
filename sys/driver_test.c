@@ -457,9 +457,17 @@ static size_t datagram(uint8_t *out, const char *bytes, size_t n, const struct r
     return n + sizeof *to;
 }
 
+// SENDTO on a connected datagram socket is the backend's (CONTRACT.md §8): the BSDs
+// refuse it, Linux and Windows send to the address given.
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#define CONNECTED_SENDTO(sent) (-RATIO_EISCONN)
+#else
+#define CONNECTED_SENDTO(sent) (sent)
+#endif
+
 // Datagram sockets of each family: two bound sockets, `a` sending to `b`. The rows run in
 // order on each family: datagram boundaries, a zero-length datagram, truncation, the
-// sender's address, a connected socket's SEND, and a RECVFROM cancelled with nothing to
+// sender's address, a connected socket's SEND and SENDTO, and a RECVFROM cancelled with nothing to
 // receive. Windows has no Unix datagrams: binding one gives -EAFNOSUPPORT.
 static void datagrams(int64_t d) {
     static const struct {
@@ -490,6 +498,8 @@ static void datagrams(int64_t d) {
         {"truncated: its head, flagged", RECV_B, "0123", 4, 4, RATIO_MSG_TRUNC},
         {"send on a connected socket", CONNECTED, "ping", 4, 4, 0},
         {"its datagram arrives", RECV_B, "ping", 16, 4, 0},
+        {"sendto on a connected socket", TO_B, "pong", 4, CONNECTED_SENDTO(4), 0},
+        {"sendto's datagram arrives", RECV_B, "pong", 16, CONNECTED_SENDTO(4), 0},
     };
     for (size_t f = 0; f < sizeof families / sizeof *families; f++) {
         struct ratio_addr at[2] = {address(families[f].family, "dgram-a"), address(families[f].family, "dgram-b")};
@@ -503,6 +513,7 @@ static void datagrams(int64_t d) {
         CHECK(families[f].name, fds[0] >= 0 && fds[1] >= 0, 1);
         for (int k = 0; k < 2; k++) CHECK("bound address", ratio_local_addr(fds[k], &at[k], sizeof at[k]), 0);
         for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+            if (rows[i].to == RECV_B && rows[i].result < 0) continue; // nothing was sent
             uint8_t in[256], out[32] = {0};
             struct ratio_msg msg;
             memset(&msg, 0xff, sizeof msg);
@@ -515,7 +526,7 @@ static void datagrams(int64_t d) {
                 call.in = in;
                 call.in_len = datagram(in, rows[i].bytes, rows[i].len, &at[1]);
             } else {
-                // The BSDs refuse SENDTO on a connected socket: it connects last.
+                // Rows after this one run on a connected socket.
                 CHECK("connect a datagram socket", ratio_connect_datagram(fds[0], &at[1], sizeof at[1]), 0);
                 call.op.opcode = RATIO_SEND;
                 call.in = rows[i].bytes;
@@ -586,6 +597,50 @@ static void streams(int64_t d) {
         for (int k = 0; k < 3; k++) CHECK(name, ratio_close(fds[k]), 0);
         if (at.family == RATIO_AF_UNIX) t_unlink((const char *)at.bytes);
     }
+}
+
+// A Unix CONNECT to a listener that doesn't accept yet never stalls the driver: a TIMEOUT
+// pushed after it completes meanwhile. The backlog is 0, so the second client finds it
+// full: Linux's connect waits for an ACCEPT, the BSDs refuse it, Windows does either. Once
+// the timer fires, ACCEPTs run until the connect ends.
+static void pending_connect(int64_t d) {
+    struct ratio_addr at = address(RATIO_AF_UNIX, "pending");
+    int listener = ratio_listen(&at, sizeof at, 0);
+    if (missing("pending connect", listener)) return;
+    CHECK("pending connect: listen", listener >= 0, 1);
+    int clients[2] = {ratio_socket(RATIO_AF_UNIX), ratio_socket(RATIO_AF_UNIX)};
+    struct call first = {.op = {.opcode = RATIO_CONNECT, .fd = clients[0]}, .in = &at, .in_len = sizeof at};
+    int32_t result, taken;
+    run(d, &first, 1, &result, &taken);
+    CHECK("pending connect: the first fits", result, 0);
+    // results[user]: 1 the second CONNECT, 2 the TIMEOUT, 3 the ACCEPT (none in flight yet).
+    int32_t results[4] = {0, NOT_YET, NOT_YET, -RATIO_EAGAIN};
+    struct ratio_op ops[2] = {{.user = 1, .opcode = RATIO_CONNECT, .fd = clients[1]}, {.user = 2, .opcode = RATIO_TIMEOUT}};
+    CHECK("pending connect: push", ratio_driver_push(d, &ops[0], (const uint8_t *)&at, sizeof at), 0);
+    CHECK("pending connect: push the timer", ratio_driver_push(d, &ops[1], (const uint8_t *)ONE_MS, sizeof ONE_MS), 0);
+    int rounds = 0;
+    for (; (results[1] == NOT_YET || results[2] == NOT_YET || results[3] == NOT_YET) && rounds < 100000; rounds++) {
+        if (results[2] != NOT_YET && results[3] != NOT_YET && results[1] == NOT_YET) {
+            if (results[3] >= 0) CHECK("pending connect: close the accepted", ratio_close(results[3]), 0);
+            results[3] = NOT_YET;
+            struct ratio_op accept = {.user = 3, .opcode = RATIO_ACCEPT, .fd = listener};
+            CHECK("pending connect: push accept", ratio_driver_push(d, &accept, NULL, 0), 0);
+        }
+        ratio_driver_wait(d, 1);
+        struct ratio_done done[8];
+        int got = ratio_driver_reap(d, done, 8);
+        for (int k = 0; k < got; k++) {
+            results[done[k].user] = done[k].result;
+            ratio_driver_take(d, done[k].user, NULL, 0);
+        }
+    }
+    CHECK("pending connect: ends", rounds < 100000, 1);
+    CHECK("pending connect: the timer fires meanwhile", results[2], -RATIO_ETIME);
+    CHECK("pending connect: connected or refused", results[1] == 0 || results[1] == -RATIO_ECONNREFUSED, 1);
+    if (results[3] >= 0) CHECK("pending connect: close the accepted", ratio_close(results[3]), 0);
+    int fds[3] = {clients[0], clients[1], listener};
+    for (int k = 0; k < 3; k++) CHECK("pending connect: close", ratio_close(fds[k]), 0);
+    t_unlink((const char *)at.bytes);
 }
 
 // Addresses push and the helpers refuse, before any socket or op.
@@ -947,6 +1002,7 @@ int main(void) {
     unwatched_beside_slot_zero(d);
     tcp_round_trip(d);
     streams(d);
+    pending_connect(d);
     datagrams(d);
     bad_addresses(d);
     close_cuts_off(d);
