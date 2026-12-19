@@ -2,7 +2,7 @@
 
 ratio's `examples/echo` against `epoll_echo.c`, a C server with one SO_REUSEPORT listener and one level-triggered epoll loop per thread. Both read at most 4096 bytes per connection and write them all back before reading again, and neither sets `TCP_NODELAY`.
 
-**Short version: ratio is slower almost everywhere that the server is the bottleneck.** With one worker it moves 38–56% of epoll's bytes per second at 16 KB and 200 KB messages, at the same CPU. With 28 workers it moves 8–30% of epoll's bytes while burning about 3× the CPU (21–23 cores against 7), and it scales *down*: 64 connections at 16 KB get 2149 MB/s from one ratio worker and 863 MB/s from 28. It ties epoll at 64-byte messages, where neither server is the bottleneck, and it is ahead in two single-connection cases (below). Latency follows throughput: with 64 or 512 connections at 16 KB and up, ratio's p50 is 2.3–13× epoll's.
+**Short version: ratio is still slower wherever the server is the bottleneck, but it now scales with workers.** With one worker and 64 or 512 connections it moves 38–56% of epoll's bytes per second at 16 KB and 200 KB messages, at the same CPU. With 28 workers it moves 40–56% of epoll's bytes (8–30% before the scheduler fix below) while using about 2.6× epoll's CPU (18–20 cores against 7), and 28 workers now beat one: 64 connections at 16 KB get 2156 MB/s from one worker and 4996 MB/s from 28 (863 before). It ties epoll at 64-byte messages, where neither server is the bottleneck, and it is ahead at one connection with 16 KB messages on one worker. With 64 or 512 connections at 16 KB and up, ratio's p50 latency is 1.6–3.9× epoll's (2.3–13× before).
 
 ## Machine
 
@@ -11,7 +11,7 @@ ratio's `examples/echo` against `epoll_echo.c`, a C server with one SO_REUSEPORT
 | CPU | Intel Core i7-14700F: 20 cores (8 P with hyper-threading, 12 E), 28 threads, governor `performance` |
 | Memory | 32 GB |
 | Kernel | `7.3.9-200.fc44.x86_64` (Fedora 44) |
-| Compiler | gcc 16.2.1, `-O2`; ratio's echo built with `bazel build -c opt` at f51bc08 |
+| Compiler | gcc 16.2.1, `-O2`; ratio's echo built with `bazel build -c opt` at the scheduler fix (the tables before it, at f51bc08, are in `results-f51bc08.csv` and below) |
 | Network | loopback, 127.0.0.1 |
 
 ## Method
@@ -20,6 +20,7 @@ ratio's `examples/echo` against `epoll_echo.c`, a C server with one SO_REUSEPORT
   - **throughput**: each connection pipelines messages of the given size, one `write` each, with up to 16 unechoed. MB/s counts echoed bytes.
   - **latency**: each connection sends one message, waits for all of it to come back, and records the round trip. p50 and p99 are over all round trips in the window. The client sets `TCP_QUICKACK` after each read here (see Notes).
 - Sweep: 1, 64 and 512 connections × 64 B, 16 KB (16384) and 200 KB (204800) messages, both workloads, both servers, 1 and 28 workers. Each point runs 5 times, alternating servers; the tables give medians. Every run is in `results.csv`.
+- Every run is in `results.csv`; the sweep before the scheduler fix is in `results-f51bc08.csv`.
 - Placement: with 1 worker the server is pinned to CPU 2 (a P-core thread) and the client to CPUs 16–27 (the E-cores). With 28 workers neither is pinned, so server and client share all 28 threads.
 - "server cores" is the server's user+system CPU time (from `/proc/PID/stat`) over the client's 2.5 s run, so a saturated single worker shows about 0.85, not 1.0 (the client's connect and exit are in the denominator). "client cores" is the client's own CPU time over the same span; it has 8 threads.
 
@@ -31,60 +32,65 @@ Each cell is ratio / epoll, medians of 5. Latency is in µs.
 
 | conns | size | throughput MB/s ratio / epoll | ratio/epoll | server cores ratio / epoll | client cores ratio / epoll | latency p50 µs ratio / epoll | p99 µs ratio / epoll |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 64 | 7 / 7 | 1.01 | 0.40 / 0.22 | 0.30 / 0.30 | 17 / 17 | 20 / 19 |
-| 1 | 16384 | 1520 / 1317 | 1.15 | 0.89 / 0.38 | 0.43 / 0.46 | 29 / 28 | 45 / 33 |
-| 1 | 204800 | 1533 / 3248 | 0.47 | 0.89 / 0.62 | 0.45 / 0.76 | 176 / 81 | 295 / 108 |
-| 64 | 64 | 97 / 95 | 1.02 | 0.58 / 0.57 | 3.62 / 3.53 | 212 / 185 | 250 / 394 |
-| 64 | 16384 | 2149 / 3872 | 0.56 | 0.82 / 0.81 | 0.83 / 1.44 | 989 / 387 | 1110 / 808 |
-| 64 | 204800 | 1872 / 3725 | 0.50 | 0.81 / 0.83 | 0.77 / 0.99 | 13478 / 3384 | 14427 / 6741 |
-| 512 | 64 | 97 / 99 | 0.98 | 0.54 / 0.53 | 3.51 / 3.66 | 2202 / 2025 | 2328 / 2139 |
-| 512 | 16384 | 1476 / 3310 | 0.45 | 0.85 / 0.82 | 0.86 / 1.32 | 9055 / 3659 | 9883 / 3957 |
-| 512 | 204800 | 1383 / 3625 | 0.38 | 0.83 / 0.83 | 1.00 / 1.22 | 139492 / 35374 | 161240 / 44765 |
+| 1 | 64 | 7 / 7 | 1.00 | 0.31 / 0.21 | 0.30 / 0.30 | 17 / 17 | 20 / 20 |
+| 1 | 16384 | 1735 / 1326 | 1.31 | 0.78 / 0.37 | 0.52 / 0.45 | 29 / 28 | 34 / 33 |
+| 1 | 204800 | 1986 / 3224 | 0.62 | 0.85 / 0.62 | 0.56 / 0.75 | 128 / 80 | 204 / 102 |
+| 64 | 64 | 99 / 98 | 1.02 | 0.60 / 0.58 | 3.61 / 3.54 | 208 / 186 | 244 / 392 |
+| 64 | 16384 | 2156 / 3850 | 0.56 | 0.82 / 0.81 | 0.86 / 1.42 | 980 / 386 | 1107 / 806 |
+| 64 | 204800 | 1867 / 3722 | 0.50 | 0.81 / 0.83 | 0.77 / 1.00 | 13229 / 3365 | 14031 / 6697 |
+| 512 | 64 | 98 / 99 | 0.99 | 0.52 / 0.54 | 3.55 / 3.64 | 1932 / 1896 | 2079 / 2009 |
+| 512 | 16384 | 1456 / 3366 | 0.43 | 0.85 / 0.82 | 0.84 / 1.32 | 8922 / 3650 | 9593 / 3827 |
+| 512 | 204800 | 1384 / 3636 | 0.38 | 0.83 / 0.82 | 0.96 / 1.22 | 126288 / 33102 | 129946 / 34166 |
 
 ### 28 workers
 
 | conns | size | throughput MB/s ratio / epoll | ratio/epoll | server cores ratio / epoll | client cores ratio / epoll | latency p50 µs ratio / epoll | p99 µs ratio / epoll |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 64 | 20 / 14 | 1.43 | 1.05 / 0.44 | 0.47 / 0.27 | 12 / 10 | 19 / 21 |
-| 1 | 16384 | 875 / 3167 | 0.28 | 1.10 / 0.79 | 0.18 / 0.59 | 31 / 16 | 78 / 33 |
-| 1 | 204800 | 849 / 3287 | 0.26 | 1.09 / 0.74 | 0.18 / 0.59 | 319 / 66 | 613 / 124 |
-| 64 | 64 | 81 / 84 | 0.97 | 15.49 / 4.16 | 3.62 / 3.29 | 260 / 106 | 1793 / 252 |
-| 64 | 16384 | 863 / 9234 | 0.09 | 22.44 / 7.23 | 0.48 / 5.24 | 1221 / 164 | 3558 / 552 |
-| 64 | 204800 | 849 / 10385 | 0.08 | 22.62 / 6.98 | 0.52 / 6.94 | 15913 / 1201 | 21499 / 2741 |
-| 512 | 64 | 90 / 90 | 1.00 | 16.51 / 4.29 | 3.78 / 3.36 | 702 / 632 | 9935 / 1258 |
-| 512 | 16384 | 2831 / 9483 | 0.30 | 21.36 / 7.32 | 1.94 / 5.68 | 3003 / 1332 | 16384 / 2694 |
-| 512 | 204800 | 2786 / 10866 | 0.26 | 20.88 / 6.86 | 2.14 / 6.98 | 43665 / 10897 | 70063 / 13865 |
+| 1 | 64 | 15 / 15 | 0.99 | 0.58 / 0.42 | 0.29 / 0.28 | 10 / 10 | 21 / 21 |
+| 1 | 16384 | 2017 / 3622 | 0.56 | 0.86 / 0.79 | 0.32 / 0.57 | 20 / 16 | 47 / 34 |
+| 1 | 204800 | 1965 / 3545 | 0.55 | 0.86 / 0.75 | 0.32 / 0.57 | 126 / 66 | 271 / 177 |
+| 64 | 64 | 95 / 89 | 1.07 | 5.81 / 4.25 | 3.70 / 3.34 | 89 / 100 | 236 / 246 |
+| 64 | 16384 | 4996 / 9640 | 0.52 | 18.35 / 7.53 | 3.98 / 5.24 | 254 / 155 | 948 / 514 |
+| 64 | 204800 | 5123 / 10492 | 0.49 | 20.10 / 7.01 | 3.62 / 6.99 | 2067 / 1116 | 11184 / 2672 |
+| 512 | 64 | 98 / 92 | 1.06 | 5.82 / 4.31 | 3.73 / 3.39 | 978 / 620 | 2188 / 1229 |
+| 512 | 16384 | 4597 / 9436 | 0.49 | 19.42 / 7.12 | 4.28 / 5.66 | 2312 / 1275 | 5504 / 2586 |
+| 512 | 204800 | 4517 / 11434 | 0.40 | 19.66 / 7.16 | 4.42 / 6.96 | 23415 / 10187 | 55055 / 13846 |
 
 ## Reading it
 
 - **Where ratio ties.** 64-byte throughput, at every connection count and both worker counts. Neither server is saturated here (one worker uses about 0.55 of a core, the client about 3.6 of its 8 threads): the cost is in the kernel's per-packet loopback path, which runs mostly in the sender's system calls. This row measures the client and the kernel, not the servers.
-- **Where ratio is ahead.** One connection, 1 worker, 16 KB: 1520 against 1317 MB/s, but ratio uses 0.89 of a core to epoll's 0.38. One connection, 28 workers, 64 B: 20 against 14 MB/s, again with ratio using more than twice the CPU. These are single-connection ping-pong cases where the server mostly waits on the client, and ratio's extra CPU doesn't hurt it; they don't show ratio being cheaper.
-- **Where ratio is behind, 1 worker.** At 16 KB and 200 KB with 64 or 512 connections both servers saturate their one core, and ratio moves 38–56% of epoll's bytes. So ratio spends about twice epoll's CPU per byte echoed. This is not profiled (`perf` can't open events on this machine, `perf_event_paranoid` is 2), but per 4096-byte chunk ratio does several things epoll doesn't: the driver `malloc`s and `memcpy`s each send's bytes into its own buffer and copies each receive's bytes back out (`sys/uring.c`, `push` and `take`); `write_all` drains the sent prefix out of the `Vec` and the example resizes it back; and each read or write is a task wake-up through the run queue and its locks rather than a direct call.
-- **Where ratio is far behind, 28 workers.** See the next section.
-- **Latency.** Single connection: ratio's p50 is close to epoll's at 64 B and 16 KB (17 against 17 µs, 29 against 28 µs on 1 worker) but twice it at 200 KB (176 against 81 µs). With many connections, latency is queueing behind the slower server, and tracks throughput.
-- **Caveat at 28 workers.** Server and client share the 28 hardware threads, and epoll's client uses up to 7 cores, so epoll's numbers there may be partly client-bound. That only understates the gap.
+- **Where ratio is ahead.** One connection, 1 worker, 16 KB: 1735 against 1326 MB/s, but ratio uses 0.78 of a core to epoll's 0.37. This is a single-connection ping-pong case where the server mostly waits on the client, and ratio's extra CPU doesn't hurt it; it doesn't show ratio being cheaper.
+- **Where ratio is behind, 1 worker.** At 16 KB and 200 KB with 64 or 512 connections both servers saturate their one core, and ratio moves 38–56% of epoll's bytes (the same as before the scheduler fix, which changes nothing with one worker). So ratio spends about twice epoll's CPU per byte echoed. This is not profiled (`perf` can't open events on this machine, `perf_event_paranoid` is 2), but per 4096-byte chunk ratio does several things epoll doesn't: the driver `malloc`s and `memcpy`s each send's bytes into its own buffer and copies each receive's bytes back out (`sys/uring.c`, `push` and `take`); `write_all` drains the sent prefix out of the `Vec` and the example resizes it back; and each read or write is a task wake-up through the run queue and its locks rather than a direct call.
+- **Where ratio is behind, 28 workers.** 40–56% of epoll's bytes, at 18–20 cores against epoll's 7. Most of ratio's threads' samples are in the ring's wait; the rest are task work and contended locks (the run queues against thieves, and the `Idle` lock in `wake_one`). See the next section.
+- **Latency.** Single connection: ratio's p50 is close to epoll's at 64 B and 16 KB (17 against 17 µs, 29 against 28 µs on 1 worker) but 1.6× it at 200 KB (128 against 80 µs). With many connections, latency is queueing behind the slower server, and tracks throughput.
+- **Caveat at 28 workers.** Server and client share the 28 hardware threads, and epoll's client uses up to 7 cores, so epoll's numbers there may be partly client-bound. That only understates the gap. The machine also has two states at 28 workers: in hand runs outside the sweep, the same point (64 × 16 KB) gave ratio about 10200 MB/s and epoll about 17000, then both dropped to about half (5100 and 10400) in the next pair. The sweep ran in the slower state for both. Compare ratio with epoll within one table, not across runs.
 
-## Performance bug: idle workers spin and steal on every wake-up
+## Fixed: idle workers spun and stole on every wake-up
 
-With 28 workers ratio gets *slower* than with one, and burns most of the machine doing it:
+Before the fix (f51bc08, `results-f51bc08.csv`), ratio got *slower* with 28 workers than with one, and burned most of the machine doing it. After it, from the tables above:
 
-| 64 connections, 16 KB throughput | MB/s | server cores |
-|---|---:|---:|
-| ratio, 1 worker | 2149 | 0.82 |
-| ratio, 28 workers | 863 | 22.4 |
-| epoll, 28 threads | 9234 | 7.2 |
+| 28 workers, throughput | before MB/s | before cores | after MB/s | after cores | epoll MB/s | epoll cores |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 conn × 16 KB | 875 | 1.10 | 2017 | 0.86 | 3622 | 0.79 |
+| 64 conns × 16 KB | 863 | 22.44 | 4996 | 18.35 | 9640 | 7.53 |
+| 512 conns × 200 KB | 2786 | 20.88 | 4517 | 19.66 | 11434 | 7.16 |
 
-A single connection also loses: 1520 MB/s on 1 worker, 875 on 28, with ratio using 1.1 cores for one connection.
+With one worker nothing changed (64 × 16 KB: 2149 then 2156 MB/s; 512 × 200 KB: 1383 then 1384). CPU per byte at 64 × 16 KB fell from 26 to 3.7 core-seconds per GB; one worker spends 0.38.
 
-In a separate run of the same point (both unpinned, 28 workers), sampling `/proc/PID/task/*/stat` over 2 s: ratio's threads used 44.9 s of user time and 3.5 s of system time (about 24 cores, 93% in user space); epoll's used 1.2 s user and 13.3 s system (7.3 cores, 92% in the kernel). So ratio's extra cores are spent in its own code, not in system calls.
+The causes, all in `src/runtime.rt`:
 
-The likely cause, from `src/runtime.rt` (not changed here):
+1. `Shared::schedule` woke a parked worker on **every** schedule, including a task its own worker had just queued and was about to run.
+2. That worker stole the back half of the first non-empty queue, and `steal::kept(1)` was 0, so a queue's only task moved. Connections hopped between workers on nearly every read and write.
+3. `park` waited only when every queue was empty, so under load parked workers looped through `next_task`, `steal` and `has_work`, taking every worker's queue lock and the global locks each time: 93% of ratio's CPU was user time.
 
-1. `Shared::schedule` calls `wake_one` on **every** schedule, including a task woken by its own worker's I/O completion and pushed on that worker's own queue, which the worker is about to run itself. So every completion notifies a parked worker through its eventfd.
-2. The woken worker's `steal` takes the back half of the first non-empty queue, and `steal::kept(1)` is 0, so a queue holding one task loses it. The connection's task moves to the thief, its next op is submitted on the thief's ring, and the next completion repeats this. Connections hop between workers on nearly every read and write, each hop an eventfd write, a wake-up and cross-core cache traffic.
-3. `park` only waits when `has_work` is false, and `has_work` is true while *any* worker's queue is non-empty. Under load some queue nearly always is, so parked workers loop through `next_task`, `steal` and `has_work` instead of sleeping, taking every worker's queue lock and the global `injector` and `parked` locks each time. That is the user-time spin.
+The fix, after tokio's scheduler (the protocol and why it loses no wake are in the comment at the top of `runtime.rt`):
 
-Obvious remedies to try: don't wake another worker when the task was queued on the current worker's own queue and that worker is running; or steal only from queues longer than one; and let `park` wait when the only work it sees is in other workers' queues that it failed to steal from.
+- Only stealable work wakes a parked worker: a second task on a queue, or a task on the injector. A queue's last task is never stolen (`steal::kept` now keeps the front half rounded up, proved), since its owner is awake to run it.
+- At most one woken worker searches at a time (`Idle::searching`, under the same lock as the sleepers). One that finds a task passes the search on if stealable work is left.
+- A worker out of tasks first submits and reaps its ring without blocking; that usually gives it a task, and it costs no shared lock. Only then does it park, and a parked worker blocks in the ring unless it sees stealable work.
+- Each queue's length is an atomic written under the queue's lock, so looking for work reads 28 words instead of taking 28 locks.
+
+What is left at 28 workers is mostly in the per-byte cost (as with one worker), plus lock contention: tasks still move when a worker gets two ready at once and a sleeper steals one, and every such wake takes the `Idle` lock. A LIFO slot for the task woken last, a lock-free check before `wake_one`, and the driver's global `table_lock` in `ratio_driver_notify` are the next things to try.
 
 ## Notes
 

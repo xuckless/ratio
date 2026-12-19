@@ -16,13 +16,14 @@ pub fn victim(thief: usize, k: usize, workers: usize) -> usize
     if k < gap { thief + k } else { k - gap }
 }
 
-/// How many tasks the victim keeps of `len`: it keeps the front half, the thief takes the
-/// back half, rounded up, so a queue of one can be robbed.
+/// How many tasks the victim keeps of `len`: the front half, rounded up, so the thief takes
+/// at most half and never a queue's last task, which its owner is awake to run.
 #[total]
 pub fn kept(len: usize) -> usize
     ensures within { result ≤ len }
-    ensures thief_gets_half { result ≤ len - result }
-    ensures robbed_if_any { 0 < len → result < len }
+    ensures thief_gets_half { len - result ≤ result }
+    ensures keeps_last { 0 < len → 0 < result }
+    ensures robbed_if_more { 1 < len → result < len }
 {
-    len / 2
+    len - len / 2
 }
