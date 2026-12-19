@@ -79,7 +79,28 @@ struct held {
     int reaped;     // axiom: take frees only after the OS is done
     int32_t result; // the op's result, once reaped: an output op's count of arrived bytes
     uint32_t op;    // the backend's own name for the op holding the bytes, if it needs one
+    uint32_t lent;  // the bytes are lent buffer `lent - 1` (push_buf), or 0: the driver's own
+    uint32_t opcode;
 };
+
+// A lent buffer's life (CONTRACT.md §6, "Lent buffers"): UNLENT entries are free and linked
+// through `next`; a LENT one is the caller's to read and write; a HELD one is op `user`'s, in
+// its held slot, until take or take_buf makes it LENT again. Whether the OS still has a HELD
+// one is its held slot's business, not the entry's.
+enum lent_phase { UNLENT, LENT, HELD };
+struct lent {
+    uint8_t *bytes;
+    size_t size;     // what the caller may use
+    uint64_t serial; // the top of its id
+    uint64_t user;   // HELD: the op's
+    uint32_t next;   // UNLENT: the next free entry, or LENT_NONE
+    enum lent_phase phase;
+};
+#define LENT_NONE UINT32_MAX
+// A lent buffer's id: serial << 30 | the driver's handle slot << 20 | its entry, never 0. The
+// slot makes every other live driver's ids miss; serials go on across a slot's opens, so a
+// closed driver's ids miss too, until 2^34 - 1 more buffers were lent on that slot.
+#define LENT_SERIALS ((UINT64_C(1) << 34) - 1)
 
 // The part of every backend's driver that common.c keeps. Each backend's
 // `struct ratio_driver` begins with it, so a pointer to one is a pointer to the other.
@@ -90,6 +111,12 @@ struct shared {
     // Freed buffers by size class, linked through their first bytes, for push to reuse.
     void *spare[CLASSES];
     size_t spare_bytes;
+    // Lent buffers by entry, and the head of the UNLENT ones' list.
+    struct lent *lent;
+    size_t lent_cap;
+    uint32_t lent_free;
+    uint32_t slot;        // the handle's slot, in every lent id
+    uint64_t lent_serial; // the last lent id's serial
 };
 
 // Take and release `table_lock`, the process-wide lock over the handle table and the fd

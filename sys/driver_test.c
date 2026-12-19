@@ -675,6 +675,109 @@ static void bad_addresses(int64_t d) {
     CHECK("bind a short address", ratio_bind_datagram(&alien, 16), -RATIO_EINVAL);
 }
 
+// Lent buffers (CONTRACT.md §6, "Lent buffers"): one walk through every transition, the
+// refused ones included, in order. Buffer A goes Free → Lent → InFlight → Reaped → Lent, sends
+// and then receives in place, and is freed; C takes A's entry and must never answer to A's id;
+// D is a copying READ's buffer, lent out by take_buf; OTHER is another driver's. WRITEs and
+// READs go through the pipe; FEED writes `text` to it.
+static void lent_buffers(int64_t d) {
+    enum call { ALLOC, FREE, PUSH_BUF, PUSH, FEED, REAP, TAKE_BUF, TAKE };
+    enum buf { A, C, D, OTHER, NO_ID, BUFS };
+    static const struct {
+        const char *name;
+        enum call call;
+        enum buf buf;
+        struct ratio_op op; // PUSH_BUF, PUSH, REAP, TAKE_BUF, TAKE: user 1 but where named
+        size_t len;         // ALLOC: the size; PUSH_BUF: the bytes
+        const char *text;   // ALLOC: written in; FEED: written to the pipe; TAKE_BUF: what the buffer holds
+        int want;           // the call's result; REAP: the op's
+    } rows[] = {
+        {"alloc", ALLOC, A, {0}, 8, "hello", 0},
+        {"push a lent write", PUSH_BUF, A, {.user = 1, .opcode = RATIO_WRITE, .offset = -1}, 5, NULL, 0},
+        {"free an id in flight", FREE, A, {0}, 0, NULL, -RATIO_EBUSY},
+        {"push an id in flight", PUSH_BUF, A, {.user = 2, .opcode = RATIO_WRITE, .offset = -1}, 5, NULL, -RATIO_EBUSY},
+        {"take_buf before reap", TAKE_BUF, A, {.user = 1}, 0, NULL, -RATIO_EBUSY},
+        {"the lent write completes", REAP, A, {.user = 1}, 0, NULL, 5},
+        {"take_buf gives it back, as it was", TAKE_BUF, A, {.user = 1}, 0, "hello", 0},
+        {"take_buf twice", TAKE_BUF, A, {.user = 1}, 0, NULL, -RATIO_ENOENT},
+        {"push a lent read", PUSH_BUF, A, {.user = 1, .opcode = RATIO_READ, .offset = -1}, 8, NULL, 0},
+        {"the lent read completes", REAP, A, {.user = 1}, 0, NULL, 5},
+        {"take_buf gives the bytes in place", TAKE_BUF, A, {.user = 1}, 0, "hello", 5},
+        {"push more than the buffer", PUSH_BUF, A, {.user = 1, .opcode = RATIO_WRITE, .offset = -1}, 9, NULL, -RATIO_EINVAL},
+        {"push_buf an op with an address", PUSH_BUF, A, {.user = 1, .opcode = RATIO_CONNECT}, 8, NULL, -RATIO_EINVAL},
+        {"push_buf id 0", PUSH_BUF, NO_ID, {.user = 1, .opcode = RATIO_WRITE, .offset = -1}, 5, NULL, -RATIO_ENOENT},
+        {"push another driver's id", PUSH_BUF, OTHER, {.user = 1, .opcode = RATIO_WRITE, .offset = -1}, 5, NULL, -RATIO_ENOENT},
+        {"free another driver's id", FREE, OTHER, {0}, 0, NULL, -RATIO_ENOENT},
+        {"free", FREE, A, {0}, 0, NULL, 0},
+        {"free twice", FREE, A, {0}, 0, NULL, -RATIO_ENOENT},
+        {"push a freed id", PUSH_BUF, A, {.user = 1, .opcode = RATIO_WRITE, .offset = -1}, 5, NULL, -RATIO_ENOENT},
+        {"a new buffer on the freed entry", ALLOC, C, {0}, 8, "world", 0},
+        {"the old id stays dead", PUSH_BUF, A, {.user = 1, .opcode = RATIO_WRITE, .offset = -1}, 5, NULL, -RATIO_ENOENT},
+        {"push the new one", PUSH_BUF, C, {.user = 1, .opcode = RATIO_WRITE, .offset = -1}, 5, NULL, 0},
+        {"it completes", REAP, C, {.user = 1}, 0, NULL, 5},
+        {"take copies, and lends it back", TAKE, C, {.user = 1}, 0, NULL, 0},
+        {"push it to read", PUSH_BUF, C, {.user = 1, .opcode = RATIO_READ, .offset = -1}, 8, NULL, 0},
+        {"it reads", REAP, C, {.user = 1}, 0, NULL, 5},
+        {"free a reaped buffer, with its op's data", FREE, C, {0}, 0, NULL, 0},
+        {"its op's data went with it", TAKE, C, {.user = 1}, 0, NULL, -RATIO_ENOENT},
+        {"feed a copying read", FEED, D, {0}, 0, "abc", 0},
+        {"a copying read", PUSH, D, {.user = 3, .opcode = RATIO_READ, .len = 8, .offset = -1}, 0, NULL, 0},
+        {"it reads too", REAP, D, {.user = 3}, 0, NULL, 3},
+        {"take_buf lends its buffer out", TAKE_BUF, D, {.user = 3}, 0, "abc", 3},
+        {"which frees like any", FREE, D, {0}, 0, NULL, 0},
+    };
+    int64_t other = ratio_driver_open(8);
+    uint64_t ids[BUFS] = {0};
+    uint8_t *ptrs[BUFS] = {0};
+    CHECK("another driver's buffer", ratio_buf_alloc(other, 8, &ids[OTHER], &ptrs[OTHER]), 0);
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        enum buf b = rows[i].buf;
+        struct ratio_op op = rows[i].op;
+        op.fd = op.opcode == RATIO_WRITE ? pipe_fds[1] : pipe_fds[0];
+        uint64_t id = 0;
+        uint8_t *ptr = NULL;
+        size_t size = 0;
+        switch (rows[i].call) {
+        case ALLOC:
+            CHECK(name, ratio_buf_alloc(d, rows[i].len, &ids[b], &ptrs[b]), rows[i].want);
+            memcpy(ptrs[b], rows[i].text, strlen(rows[i].text));
+            break;
+        case FREE: CHECK(name, ratio_buf_free(d, ids[b]), rows[i].want); break;
+        case PUSH_BUF: CHECK(name, ratio_driver_push_buf(d, &op, ids[b], rows[i].len), rows[i].want); break;
+        case PUSH: CHECK(name, ratio_driver_push(d, &op, NULL, 0), rows[i].want); break;
+        case FEED: CHECK(name, t_write(pipe_fds[1], rows[i].text, strlen(rows[i].text)), (int)strlen(rows[i].text)); break;
+        case REAP:
+            // Without take: the op's data stays for the next row.
+            for (int32_t result = NOT_YET; result == NOT_YET;) {
+                ratio_driver_wait(d, 1);
+                struct ratio_done done[4];
+                int n = ratio_driver_reap(d, done, 4);
+                for (int k = 0; k < n; k++) {
+                    CHECK(name, done[k].user, op.user);
+                    result = done[k].result;
+                }
+                if (result != NOT_YET) CHECK(name, result, rows[i].want);
+            }
+            break;
+        case TAKE_BUF: {
+            int r = ratio_driver_take_buf(d, op.user, &id, &ptr, &size);
+            CHECK(name, r, rows[i].want);
+            if (r < 0) break;
+            // Its own id and bytes back, or a new id for a copying op's.
+            if (ids[b]) CHECK(name, id, ids[b]);
+            if (ptrs[b]) CHECK(name, ptr == ptrs[b], 1);
+            ids[b] = id;
+            ptrs[b] = ptr;
+            CHECK(name, memcmp(ptr, rows[i].text, strlen(rows[i].text)), 0);
+            break;
+        }
+        case TAKE: CHECK(name, ratio_driver_take(d, op.user, NULL, 0), rows[i].want); break;
+        }
+    }
+    CHECK("close the other driver", ratio_driver_close(other), 0);
+}
+
 static void *notify_later(void *driver) {
     usleep(20000);
     ratio_driver_notify(*(int64_t *)driver);
@@ -1006,6 +1109,7 @@ int main(void) {
     datagrams(d);
     bad_addresses(d);
     close_cuts_off(d);
+    lent_buffers(d);
     reused_fd(d);
     notify_wakes_wait(d);
     handles(d);

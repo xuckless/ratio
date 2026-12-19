@@ -42,6 +42,7 @@ Errors are negative `RATIO_E*` values from `driver.h`, the same numbers on every
 |---|---|
 | 1.0 | First version. |
 | 2.0 | CONNECT's data is a `struct ratio_addr`, not a `sockaddr` ([§3](#3-types)): no OS address layout reaches a binding. New: SENDTO and RECVFROM ([§8](#8-opcodes-and-their-data)), `take_msg`, the socket helpers for every family (IPv4, IPv6, Unix; stream and datagram), `RATIO_MAX_DATAGRAM`. A 1.x binding that never pushes CONNECT runs unchanged. |
+| 2.1 | Lent buffers ([§6](#lent-buffers)): `ratio_buf_alloc`, `ratio_buf_free`, `ratio_driver_push_buf`, `ratio_driver_take_buf`, zero copy without giving up the driver's ownership. Nothing a 2.0 binding calls changes. |
 | 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). Errors are the `RATIO_E*` constants, Linux's numbers on every OS ([Errors](#errors)); on Linux nothing changes. |
 
 ## 3. Types
@@ -109,6 +110,49 @@ The driver owns all memory the OS reads or writes for an op ("held data"). The c
 - `RATIO_MAX_DATA` (64 MiB) is the most bytes one op carries in or out; more gives -EINVAL. Zero is allowed. SENDTO and RECVFROM carry at most `RATIO_MAX_DATAGRAM`, 256 bytes fewer: their held data begins with a 256-byte head, the peer as the OS's `sockaddr` and the backend's records of the call (`struct head` in `common.h`), which the OS reads or writes while it has the op.
 - Held data of ops still in flight at `close` is leaked, never freed under the OS ([§11](#11-close)).
 - Every backend (`common.c`): buffers come in power-of-two size classes from 64 bytes to 64 MiB; `take` keeps up to 4 MiB of freed ones per driver for `push` to reuse, without zeroing them: `take`'s bound on arrived bytes is what keeps their old bytes in. reap records each op's result for `take`.
+
+
+### Lent buffers
+
+Since 2.1 a caller may skip the copies: the driver lends it one of its own pooled buffers, the caller fills or reads it in place, and the driver takes it back for each op. The driver still owns every byte the OS can touch and frees none the OS may still use; what the caller gains is the two `memcpy`s of push and take ([THROUGHPUT_NERFS.md](../docs/THROUGHPUT_NERFS.md) #3). What it takes on is one rule: touch a buffer only while it is LENT. Breaking it is a data race with the OS on memory that stays allocated, never a use-after-free by the OS. Rattle's runtime doesn't use them: it can't prove the rule, so it keeps push and take.
+
+A buffer's id is `serial << 30 | slot << 20 | entry`: `slot` is the driver's handle slot, so no other live driver's id matches, and serials run on across a slot's opens, so a closed driver's ids don't match its successor's buffers until 2^34 - 1 more were lent on that slot. Id 0 is never one. At most 2^20 buffers are lent per driver at once (-ENOMEM past that).
+
+Each buffer is in one state ([uring], [kqueue], [iocp] alike: `common.c`, `struct lent`). "Its op" is the op the buffer was pushed with; the op's own state is its held slot's.
+
+| State | The caller's pointer | Who may touch the bytes |
+|---|---|---|
+| Free | invalid: the bytes are the pool's, or freed | nobody but the driver |
+| Lent | valid for `size` bytes, read and write | the caller |
+| InFlight (held, its op not yet reaped) | still points at the bytes, but must not be used | the OS |
+| Reaped (held, its op reaped) | must not be used until take or take_buf | nobody: the OS is done |
+
+Every transition, refused ones included (driver_test's `lent_buffers` walks them in order; `driver_fuzz` at random):
+
+| From | Call | To | Result |
+|---|---|---|---|
+| Free | `ratio_buf_alloc(d, len, &id, &ptr)` | Lent | 0; `ptr` valid for `len` bytes, not zeroed |
+| Lent | `ratio_driver_push_buf(d, op, id, n)`, `n` ≤ size, a READ, WRITE, RECV or SEND | InFlight | 0, as push |
+| Lent | `push_buf` with `n` above the size | Lent | -EINVAL |
+| Lent | `push_buf` of another opcode (one with an address or a time) | Lent | -EINVAL |
+| Lent | `ratio_buf_free(d, id)` | Free | 0 |
+| InFlight | its op's completion reaped | Reaped | - |
+| InFlight | `ratio_buf_free` | InFlight | -EBUSY |
+| InFlight | `push_buf` again | InFlight | -EBUSY |
+| InFlight | `ratio_driver_take_buf(d, user, ...)` or `take` | InFlight | -EBUSY |
+| Reaped | `take_buf(d, user, &id, &ptr, &size)` | Lent | the bytes that arrived, as take counts them; the same id and `ptr` |
+| Reaped | `take` or `take_msg` | Lent | as take: arrived bytes copied out, the buffer the caller's again |
+| Reaped | `ratio_buf_free` | Free | 0; its op's held data goes too, so a later take gives -ENOENT |
+| Reaped | `push_buf` again | Reaped | -EBUSY: take it first |
+| Lent | `take_buf` or `take` again (taken twice) | Lent | -ENOENT: no data held under the user |
+| Free | `push_buf`, `ratio_buf_free` (a freed id, a made-up one, id 0) | Free | -ENOENT |
+| any | any call with another driver's id | unchanged | -ENOENT |
+| (none) | `take_buf` of a reaped READ, WRITE, RECV or SEND pushed with plain `push` | Lent, under a new id | the bytes that arrived; the op's own buffer, its size the op's len: zero copy for receives the driver allocated |
+| (none) | `take_buf` of an op whose data isn't plain bytes (CONNECT, TIMEOUT, SENDTO, RECVFROM) | - | -EINVAL; take it with take |
+| Lent | `ratio_driver_close(d)` | gone | freed: every pointer to it is invalid |
+| InFlight, Reaped | `ratio_driver_close(d)` | gone | as held data ([§11](#11-close)): leaked, or [iocp] freed by the router once the OS lets go. `ratio_driver_drain` first leaks nothing |
+
+A lent buffer is held data like any op's while it is InFlight or Reaped: the held slot of its op's user is busy, and §7's rules on users apply unchanged.
 
 ## 7. Users
 
@@ -236,6 +280,17 @@ Owner only. `out` must be valid for `out_len` bytes, or NULL. Frees the held dat
 `take`, which also gives a RECVFROM's sender and flags: for a RECVFROM, if `msg_len` ≥ 128, it writes one `struct ratio_msg` to `msg` (all zero if the op failed or was cancelled). For any other op, or a shorter `msg_len`, `msg` is left alone. `take(d, u, out, n)` is `take_msg(d, u, out, n, NULL, 0)`. `msg` must be valid for `msg_len` bytes, or NULL; it is written only during the call, like `out`.
 
 Taking is how data is freed. A binding takes after every reaped completion whose op had data, including failed and cancelled ones; `take` on a user that holds nothing is a cheap -ENOENT, so ratio takes after any completion it has no op for.
+
+### Lent buffers: `ratio_buf_alloc`, `ratio_buf_free`, `ratio_driver_push_buf`, `ratio_driver_take_buf`
+
+Owner only, all four; the states are [§6's](#lent-buffers). Pointer arguments (`id`, `ptr`, `size`) must be valid or NULL; NULL gives -EINVAL.
+
+| Call | Returns, in the order checked |
+|---|---|
+| `int ratio_buf_alloc(int64_t d, size_t len, uint64_t *id, uint8_t **ptr)` | 0; -EBADF; -EINVAL (`len` above `RATIO_MAX_DATA`, a NULL pointer); -ENOMEM |
+| `int ratio_buf_free(int64_t d, uint64_t id)` | 0; -EBADF; -ENOENT (no lent buffer of this driver has `id`); -EBUSY (its op isn't reaped) |
+| `int ratio_driver_push_buf(int64_t d, const struct ratio_op *op, uint64_t id, size_t len)` | push's results, in push's order, with -EINVAL also for an opcode whose data isn't plain bytes; then -ENOENT (no such buffer; id 0); -EBUSY (an op has it); -EINVAL (`len` above its size); then push's -EBUSY (queue full) and -ENOMEM. An input op sends the buffer's first `len` bytes, an output op receives up to `len` into it; `op->len` is ignored |
+| `int ratio_driver_take_buf(int64_t d, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size)` | the bytes that arrived; -EBADF; -EINVAL (a NULL pointer); -ENOENT, -EBUSY as take; -EINVAL (data that isn't plain bytes); -ENOMEM (no room to lend). Writes `*id`, `*ptr`, `*size` only on success |
 
 ### `int ratio_driver_notify(int64_t driver)`
 

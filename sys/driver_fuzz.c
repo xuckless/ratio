@@ -110,7 +110,24 @@ static struct {
     int in_flight;
     enum held data;
     size_t len;
+    int plain; // its data is plain bytes: take_buf may lend it
 } model[NUSERS];
+
+// Lent buffers the fuzzer holds: id 0 is none. `held_by` is the user whose op has it, or -1.
+// `dead` is an id freed since, and `foreign` the other driver's: both must give -ENOENT.
+#define NBUFS 4
+static struct {
+    uint64_t id;
+    uint8_t *ptr;
+    size_t size;
+    int held_by;
+} bufs[NBUFS];
+static uint64_t dead, foreign;
+
+// A take freed user u's data: a lent buffer it held is the fuzzer's again.
+static void untake(int u) {
+    for (int k = 0; k < NBUFS; k++) if (bufs[k].id && bufs[k].held_by == u) bufs[k].held_by = -1;
+}
 
 // Bytes that closes with data in flight leaked; past a limit, close drains first.
 static size_t leaked;
@@ -154,6 +171,7 @@ static int reap(int64_t d, size_t cap, int take_all) {
         if (take_all && model[u].data == REAPED) {
             EXPECT(ratio_driver_take(d, done[i].user, NULL, 0) >= 0);
             model[u].data = NONE;
+            untake(u);
         }
     }
     return got;
@@ -180,6 +198,7 @@ static void drain(int64_t d, const int *fds) {
             int r = model[u].data == NONE ? 0 : ratio_driver_take(d, USERS[u].user, NULL, 0);
             EXPECT(r >= 0 || (r == -RATIO_EBUSY && model[u].data == IN_FLIGHT));
             if (r >= 0) model[u].data = NONE;
+            if (r >= 0) untake((int)u);
         }
         if (!left) return;
         ratio_driver_wait(d, 0);
@@ -224,9 +243,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     __atomic_store_n(&current, d, __ATOMIC_RELAXED);
     int64_t stale = d;
     int64_t other = open_driver(4, fds, 10);
+    memset(bufs, 0, sizeof bufs);
+    uint8_t *foreign_ptr;
+    EXPECT(ratio_buf_alloc(other, 16, &foreign, &foreign_ptr) == 0);
 
     while (in.left) {
-        switch (next(&in, 1) % 9) {
+        switch (next(&in, 1) % 12) {
         case 0:
         case 1: { // push
             uint32_t opcode = (uint32_t)next(&in, 1) % (RATIO_OPCODES + 1);
@@ -289,6 +311,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     EXPECT(model[u].data == NONE);
                     model[u].data = IN_FLIGHT;
                     model[u].len = input ? data_len : (size_t)op.len;
+                    model[u].plain = opcode == RATIO_READ || opcode == RATIO_WRITE || opcode == RATIO_RECV || opcode == RATIO_SEND;
                 }
             }
             if (r == -RATIO_EEXIST) {
@@ -320,6 +343,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (r >= 0) {
                 EXPECT(model[u].data != NONE);
                 model[u].data = NONE;
+                untake(u);
             }
             if (r == -RATIO_ENOENT) EXPECT(model[u].data == NONE);
             if (r == -RATIO_EBUSY) EXPECT(model[u].data == IN_FLIGHT);
@@ -354,6 +378,90 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             else t_read(fd, bytes, sizeof bytes);
             break;
         }
+        case 9: { // lend a buffer, or give one back: the fuzzer's own, a freed one, another driver's
+            int k = (int)(next(&in, 1) % NBUFS);
+            if (next(&in, 1) % 2 && !bufs[k].id) {
+                size_t len = (size_t)LENS[next(&in, 1) % 6];
+                EXPECT(ratio_buf_alloc(d, len, &bufs[k].id, &bufs[k].ptr) == 0);
+                EXPECT(bufs[k].id != 0 && bufs[k].id != dead && bufs[k].id != foreign);
+                memset(bufs[k].ptr, 'L', len);
+                bufs[k].size = len;
+                bufs[k].held_by = -1;
+                break;
+            }
+            uint64_t ids[] = {bufs[k].id, dead, foreign, next(&in, 8)};
+            int which = (int)(next(&in, 1) % 4);
+            int r = ratio_buf_free(d, ids[which]);
+            if (which != 0) {
+                EXPECT(r == -RATIO_ENOENT || (which == 3 && ids[3] == bufs[k].id));
+                break;
+            }
+            // The model knows an op reaped only once its user has nothing else in flight.
+            int u = bufs[k].held_by;
+            EXPECT(r == (!bufs[k].id ? -RATIO_ENOENT : u < 0 || model[u].data == REAPED ? 0 : r));
+            EXPECT(r != -RATIO_EBUSY || (u >= 0 && model[u].data == IN_FLIGHT));
+            EXPECT(r == 0 || r == -RATIO_EBUSY || r == -RATIO_ENOENT);
+            if (r == 0) {
+                if (u >= 0) model[u].data = NONE;
+                dead = bufs[k].id;
+                bufs[k].id = 0;
+            }
+            break;
+        }
+        case 10: { // push_buf: the bytes of a lent buffer, or of an id that names none
+            static const uint32_t PLAIN[] = {RATIO_READ, RATIO_WRITE, RATIO_RECV, RATIO_SEND, RATIO_CONNECT};
+            int k = (int)(next(&in, 1) % NBUFS), u = (int)(next(&in, 1) % NUSERS);
+            uint32_t opcode = PLAIN[next(&in, 1) % 5];
+            struct ratio_op op = {.user = USERS[u].user, .offset = UINT64_MAX, .fd = fds[next(&in, 1) % 5], .opcode = opcode};
+            uint64_t ids[] = {bufs[k].id, dead, foreign};
+            int which = (int)(next(&in, 1) % 3);
+            size_t len = next(&in, 1) % 8 ? (size_t)next(&in, 4) % (bufs[k].size + 1) : bufs[k].size + 1;
+            int r = ratio_driver_push_buf(d, &op, ids[which], len);
+            EXPECT(r == 0 || r == -RATIO_EINVAL || r == -RATIO_ENOENT || r == -RATIO_EBUSY || r == -RATIO_EEXIST);
+            EXPECT(r != 0 || (which == 0 && bufs[k].id && bufs[k].held_by < 0 && len <= bufs[k].size && opcode != RATIO_CONNECT &&
+                              USERS[u].takes == ANY && model[u].data == NONE));
+            EXPECT(r != -RATIO_ENOENT || which != 0 || !bufs[k].id);
+            if (r == 0) {
+                model[u].in_flight++;
+                model[u].data = IN_FLIGHT;
+                model[u].len = len;
+                model[u].plain = 1;
+                bufs[k].held_by = u;
+            }
+            break;
+        }
+        case 11: { // take_buf: lends an op's bytes back, or out under a new id
+            int u = (int)(next(&in, 1) % NUSERS);
+            uint64_t id;
+            uint8_t *ptr;
+            size_t size;
+            int r = ratio_driver_take_buf(d, USERS[u].user, &id, &ptr, &size);
+            EXPECT((r == -RATIO_ENOENT) == (model[u].data == NONE));
+            EXPECT(r != -RATIO_EBUSY || model[u].data == IN_FLIGHT);
+            EXPECT(model[u].data == NONE || r == -RATIO_EBUSY || (r == -RATIO_EINVAL) == !model[u].plain);
+            if (r < 0) break;
+            EXPECT((size_t)r <= size);
+            memset(ptr, 'T', size);
+            model[u].data = NONE;
+            int k = 0;
+            while (k < NBUFS && !(bufs[k].id && bufs[k].held_by == u)) k++;
+            if (k < NBUFS) {
+                EXPECT(id == bufs[k].id && ptr == bufs[k].ptr && size == bufs[k].size);
+                bufs[k].held_by = -1;
+                break;
+            }
+            // A copying op's buffer, lent under a new id: kept if there is room, else given back.
+            for (k = 0; k < NBUFS && bufs[k].id; k++) {}
+            if (k == NBUFS) {
+                EXPECT(ratio_buf_free(d, id) == 0);
+                break;
+            }
+            bufs[k].id = id;
+            bufs[k].ptr = ptr;
+            bufs[k].size = size;
+            bufs[k].held_by = -1;
+            break;
+        }
         case 8: // close mid-sequence: in-flight ops are cancelled, and their data leaks
             if (next(&in, 1) % 4) break;
             size_t held = 0;
@@ -364,6 +472,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             EXPECT(ratio_driver_close(d) == -RATIO_EBADF);
             stale = d;
             memset(model, 0, sizeof model);
+            // The driver's lent buffers went with it: their ids are dead.
+            dead = bufs[0].id ? bufs[0].id : dead;
+            memset(bufs, 0, sizeof bufs);
             cancels_in_flight = 0;
             d = open_driver((uint32_t)next(&in, 1) % 64 + 1, fds, 8);
             EXPECT(d != stale);

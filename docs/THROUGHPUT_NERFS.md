@@ -22,7 +22,7 @@ Groups:
 |---:|:-:|---|---|---|
 | 1 | C | A busy worker's last task can be stolen | −16–18% MB/s at 28 workers, 0 at 1 (measured) | `src/steal.rt:420` `kept` |
 | 2 | P | A lock (`KeyedMutex`) per op and per task transition, not atomics | est. 8–24% user | `src/op.rt:55`, `src/task.rt:115` |
-| 3 | M | Driver owns all kernel-visible memory: one copy per op | 10–13% user (measured) | `ratio_driver_push`, `ratio_driver_take` |
+| 3 | M | Driver owns all kernel-visible memory: one copy per op | 10–13% user (measured). **Reversible in C, Zig, Rust (driver 2.1, lent buffers)**: −12% CPU per MB at 64 × 16 KB, −25% at 512 × 200 KB on a driver echo (measured) | `ratio_driver_push`, `ratio_driver_take` |
 | 4 | C | No-lost-wakeup parking: `Idle` lock and SeqCst fences | est. ~7% user at 1 connection | `src/runtime.rt:397` `park`, `:260` `wake_one` |
 | 5 | M | Op state in a heap cell shared by the future and the slab | est. 1–2% user, plus refcounts | `src/op.rt:187`, `:102` |
 | 6 | M | Reads fill an initialized `Vec`, so short reads re-zero | 3.8% user before 7f90772, 0.2% after (measured) | `src/net.rt:331` `read` |
@@ -62,6 +62,16 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Cost:** 10–13% user cycles (`bench/PROFILE.md`, hotspot 3: `__memmove_avx_unaligned_erms` 9.6%, 10.4% after the lock work). The `malloc` per op is gone (size-class pool, `bench/README.md`, +2–5% at 1 worker). At 98e8381: 36.9% of user cycles, about 6% of all CPU, plus 1.3% of all CPU in kernel time for the extra buffers in cache ("The account").
 - **Where:** `ratio_driver_push` (`memcpy(bytes, data, len)`, `sqe->addr = bytes`) and `ratio_driver_take` (`memcpy(out, held->bytes, n)`).
 - **To reverse:** set `sqe->addr` to the caller's buffer. The caller must then keep that buffer alive and unmoved until the completion is reaped, even if its future is dropped first. ratio is close already: the op's `Inner.bytes` lives in a cell that the worker's slab keeps until the completion (#5), and nothing touches `bytes` before `Finished`. So point the SQE at `Inner.bytes`, never resize it while the kernel holds it, and delete the `held` table (#12 goes with it). The ring's close must then wait for or cancel every op before the cell can go, or leak the cells, as the driver leaks buffers today (`sys/driver.h`).
+- **Reversible since driver 2.1, without giving up the driver's ownership:** lent buffers (`ratio_buf_alloc`, `ratio_driver_push_buf`, `ratio_driver_take_buf`, `ratio_buf_free`; `sys/CONTRACT.md` §6, "Lent buffers"). The driver lends its own pooled buffer; the op runs on it in place; take_buf hands it back. The OS still only ever touches driver memory, and a lent buffer can't be freed or reused while an op has it (-EBUSY), so a dropped future or a close is still safe. The caller's one rule: don't touch a buffer between push_buf and take_buf. Measured on `bench/driver_echo.c` (one thread on the driver, no runtime; `c` copies as ratio does, `l` lends), server on CPU 2, `echo_load` with 8 threads on 16–27, 5 interleaved rounds, 36 s of every CPU spinning before each, `perf stat` over 2.5 s, medians [min–max], machine loaded by other work:
+
+  | | MB/s | server CPU ms per MB | user Mcycles per MB |
+  |---|---|---|---|
+  | copy, 64 × 16 KB | 3145 [2661–3195] | 0.318 [0.313–0.376] | 0.211 |
+  | lent, 64 × 16 KB | 3556 [2103–3640] | 0.281 [0.275–0.476] | 0.018 |
+  | copy, 512 × 200 KB | 1461 [1214–1864] | 0.685 [0.537–0.824] | 0.506 |
+  | lent, 512 × 200 KB | 1942 [1535–2097] | 0.515 [0.477–0.652] | 0.023 |
+
+  The copies were 92–96% of the driver's user cycles; CPU per MB falls 12% and 25%, more than the account's 7% at 64 × 16 KB since this server has no runtime around the driver. Rattle can't use it: its proofs take a C call as touching its arguments only during the call (`docs/C_DRIVERS.md` §4), so ratio keeps push and take.
 - **In other languages:** C and Zig allow it with no check; the rule above is on you. Rust can do it soundly only with owned buffers moved into the op (tokio-uring's and monoio's `IoBuf`), not with `&mut [u8]`, since a dropped future ends the borrow while the kernel still writes. A provided-buffer ring (`IORING_REGISTER_PBUF_RING`) removes the receive copy differently: the kernel picks a driver-owned buffer and the runtime lends it out.
 
 ### 5. Op state in a shared heap cell

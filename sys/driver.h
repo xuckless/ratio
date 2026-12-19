@@ -35,7 +35,7 @@
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATIO_DRIVER_VERSION_MAJOR 2
-#define RATIO_DRIVER_VERSION_MINOR 0
+#define RATIO_DRIVER_VERSION_MINOR 1
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -215,6 +215,37 @@ int ratio_driver_take(int64_t driver, uint64_t user, uint8_t *out, size_t out_le
 
 // Wakes the owning thread out of ratio_driver_wait. Returns 0 or -EBADF.
 int ratio_driver_notify(int64_t driver);
+
+// ---- Lent buffers (2.1) -----------------------------------------------------------------
+// Zero copy, for a caller that keeps one rule: it touches a lent buffer only while it is
+// LENT, never between pushing it and taking it back. The driver still owns every byte the OS
+// can touch: it lends its own pooled buffers out, takes them back for an op, and never frees
+// one the OS may still use. CONTRACT.md §6, "Lent buffers", has the states and which pointer
+// is valid when. An id is never 0 and names one buffer of one driver: an id freed, made up,
+// or another driver's gives -ENOENT, never another buffer. Closing the driver frees its LENT
+// buffers (their pointers die with it); a HELD one goes as held data does.
+
+// Lends a buffer of `len` bytes (at most RATIO_MAX_DATA): its id into *id, and its bytes,
+// the caller's to read and write, into *ptr. 0, or -EBADF, -EINVAL (len; id or ptr NULL), -ENOMEM.
+int ratio_buf_alloc(int64_t driver, size_t len, uint64_t *id, uint8_t **ptr);
+
+// Returns a lent buffer to the driver, with the held data of its op if that was reaped and not
+// taken. 0, or -EBADF, -ENOENT (no lent buffer has this id), -EBUSY (an op still has it).
+int ratio_buf_free(int64_t driver, uint64_t id);
+
+// push, with the op's bytes in lent buffer `id` instead of copied in: an input op sends its
+// first `len` bytes; an output op receives up to `len` into it (op->len is ignored). For ops
+// whose data is plain bytes: READ, WRITE, RECV, SEND. The buffer is the op's until take or
+// take_buf gives it back. push's errors, and -EINVAL for another opcode; then -ENOENT (no lent
+// buffer has this id), -EBUSY (an op has it), -EINVAL (len above the buffer's size).
+int ratio_driver_push_buf(int64_t driver, const struct ratio_op *op, uint64_t id, size_t len);
+
+// take without the copy: gives op `user`'s buffer back as a lent one, its id in *id, its bytes
+// in *ptr and its size in *size, and returns the bytes that arrived, as take counts them. An op
+// pushed with push_buf gives its own buffer and id back; another READ, WRITE, RECV or SEND
+// lends out the driver's buffer under a new id (its size is the op's len). take's errors, then
+// -EINVAL (id, ptr or size NULL; an op whose data is not plain bytes), -ENOMEM.
+int ratio_driver_take_buf(int64_t driver, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size);
 
 // Blocking socket setup; no backend runs these asynchronously yet. Each socket is
 // close-on-exec and blocking; IPv6 ones are IPV6_V6ONLY. `addr` is a struct ratio_addr of

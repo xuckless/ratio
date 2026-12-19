@@ -129,9 +129,18 @@ static void destroy(struct shared *d) {
             d->spare[k] = next;
         }
     }
+    // A LENT buffer is no op's: no OS has it. A HELD one is in the held table, and leaks with it.
+    for (size_t i = 0; i < d->lent_cap; i++) {
+        if (d->lent[i].phase == LENT) free(d->lent[i].bytes);
+    }
+    free(d->lent);
     free(d->held);
     backend_close(d);
 }
+
+// Each handle slot's last lent serial, kept across its opens under `table_lock`, so ids of a
+// closed driver miss its successor's buffers.
+static uint64_t lent_serials[DRIVERS];
 
 // Open and close make and drop the fds under `table_lock`, so ratio_close and a pushed
 // CLOSE never see a driver's fd unmarked while it is the driver's.
@@ -148,6 +157,9 @@ int64_t ratio_driver_open(uint32_t entries) {
     for (uint32_t slot = 0; d && slot < DRIVERS; slot++) {
         if (table[slot].driver) continue;
         mark_driver_fds(d, 1);
+        d->slot = slot;
+        d->lent_serial = lent_serials[slot];
+        d->lent_free = LENT_NONE;
         table[slot].driver = d;
         // 1 ..= INT32_MAX, so the handle stays non-negative.
         table[slot].generation = table[slot].generation % INT32_MAX + 1;
@@ -168,6 +180,7 @@ int ratio_driver_close(int64_t handle) {
     __atomic_store_n(&table[slot].owner, 0, __ATOMIC_RELEASE);
     table[slot].driver = NULL;
     mark_driver_fds(d, 0);
+    lent_serials[slot] = d->lent_serial;
     destroy(d);
     unlock_table();
     return 0;
@@ -200,9 +213,82 @@ static struct held *held_slot(struct shared *d, uint64_t user) {
     return &d->held[index];
 }
 
-int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *data, size_t data_len) {
-    struct shared *d = owned(handle);
-    if (!d) return -RATIO_EBADF;
+// A buffer of class k: a spare one, or a new one. NULL when memory is out.
+static uint8_t *pooled(struct shared *d, unsigned k) {
+    uint8_t *bytes = d->spare[k];
+    if (!bytes) return malloc((size_t)1 << (MIN_SHIFT + k));
+    d->spare[k] = *(void **)bytes;
+    d->spare_bytes -= (size_t)1 << (MIN_SHIFT + k);
+    return bytes;
+}
+
+// Gives back a buffer of class k: kept for reuse up to SPARE_BYTES, else freed.
+static void unpool(struct shared *d, uint8_t *bytes, unsigned k) {
+    size_t size = (size_t)1 << (MIN_SHIFT + k);
+    if (d->spare_bytes + size > SPARE_BYTES) {
+        free(bytes);
+        return;
+    }
+    *(void **)bytes = d->spare[k];
+    d->spare[k] = bytes;
+    d->spare_bytes += size;
+}
+
+// The held slot of the op with data under exactly `user`, or NULL.
+static struct held *held_of(struct shared *d, uint64_t user) {
+    uint32_t index = (uint32_t)user;
+    return index < d->held_cap && d->held[index].bytes && d->held[index].user == user ? &d->held[index] : NULL;
+}
+
+// The id of entry `index` lent with `serial` (common.h).
+#define LENT_ID(d, serial, index) ((serial) << 30 | (uint64_t)(d)->slot << 20 | (index))
+
+// The entry lent under `id` (LENT or HELD), or NULL for an id of no lent buffer of this driver.
+static struct lent *lent_of(struct shared *d, uint64_t id) {
+    uint32_t index = (uint32_t)(id & (RATIO_MAX_HELD - 1));
+    if (index >= d->lent_cap || (id >> 20 & (DRIVERS - 1)) != d->slot) return NULL;
+    struct lent *l = &d->lent[index];
+    return l->phase != UNLENT && l->serial == id >> 30 ? l : NULL;
+}
+
+// Lends `bytes` of `size` under a new id, written to *id: its entry, or NULL when memory is out.
+static struct lent *lend(struct shared *d, uint8_t *bytes, size_t size, uint64_t *id) {
+    if (d->lent_free == LENT_NONE) {
+        size_t cap = d->lent_cap ? 2 * d->lent_cap : 64;
+        struct lent *grown = cap <= RATIO_MAX_HELD ? realloc(d->lent, cap * sizeof *grown) : NULL;
+        if (!grown) return NULL;
+        for (size_t i = d->lent_cap; i < cap; i++) grown[i] = (struct lent){.next = i + 1 < cap ? (uint32_t)i + 1 : LENT_NONE};
+        d->lent = grown;
+        d->lent_free = (uint32_t)d->lent_cap;
+        d->lent_cap = cap;
+    }
+    uint32_t index = d->lent_free;
+    struct lent *l = &d->lent[index];
+    d->lent_free = l->next;
+    d->lent_serial = d->lent_serial % LENT_SERIALS + 1;
+    *l = (struct lent){.bytes = bytes, .size = size, .serial = d->lent_serial, .next = LENT_NONE, .phase = LENT};
+    *id = LENT_ID(d, d->lent_serial, index);
+    return l;
+}
+
+// Frees a held slot whose op the OS is done with: a lent buffer goes back to its caller
+// (LENT), the driver's own to the pool.
+static void release(struct shared *d, struct held *held) {
+    if (held->lent) d->lent[held->lent - 1].phase = LENT;
+    else unpool(d, held->bytes, class_of(held->len + (held->msg ? sizeof(struct head) : 0)));
+    *held = (struct held){0};
+}
+
+// The bytes an op's own OS call wrote: an output op's count, at most its buffer. The rest of
+// a reused buffer holds an earlier op's.
+static size_t arrived(const struct held *held) {
+    size_t n = held->output && held->result > 0 ? (size_t)held->result : 0;
+    return n < held->len ? n : held->len;
+}
+
+// push and push_buf: `id` 0 copies `data` in (or allocates for output); another id is a
+// lent buffer, whose first `data_len` bytes the op sends or receives into.
+static int push(struct shared *d, const struct ratio_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
     // axiom: no op touches the driver's own fds, and none closes any live driver's. An op
     // that only reads another driver's fd steals a wake at worst, so the cheap own check
     // does for those; closes, which are rare, take the lock for the full one.
@@ -215,14 +301,16 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
         if (theirs) return -RATIO_EBADF;
     }
     enum data kind = OPCODES[op->opcode].data;
+    // A lent buffer carries plain bytes only: no address, no time.
+    if (id && kind != IN_LEN && kind != OUT_LEN) return -RATIO_EINVAL;
     int input = kind == IN_LEN || kind == IN_PEER || kind == IN_MSG || kind == IN_TIME;
     int output = kind == OUT_LEN || kind == OUT_MSG;
     int msg = kind == IN_MSG || kind == OUT_MSG;
     // The payload's length: a SENDTO's data less its address, which ends it.
-    size_t len = !input ? (output ? op->len : 0) : kind == IN_MSG && data_len >= sizeof(struct ratio_addr) ? data_len - sizeof(struct ratio_addr) : data_len;
+    size_t len = id ? data_len : !input ? (output ? op->len : 0) : kind == IN_MSG && data_len >= sizeof(struct ratio_addr) ? data_len - sizeof(struct ratio_addr) : data_len;
     if (len > (msg ? RATIO_MAX_DATAGRAM : RATIO_MAX_DATA) || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -RATIO_EINVAL;
     if ((kind == IN_PEER && len != sizeof(struct ratio_addr)) || (kind == IN_MSG && data_len < sizeof(struct ratio_addr))) return -RATIO_EINVAL;
-    if (input && data_len && !data) return -RATIO_EINVAL;
+    if (!id && input && data_len && !data) return -RATIO_EINVAL;
     if (op->user == NOTIFY_USER || TAGGED(op->user)) return -RATIO_EINVAL;
     // An address becomes the OS's sockaddr here, so a bad one refuses the push.
     struct head head;
@@ -239,19 +327,17 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
         if (!held) return (uint32_t)op->user >= RATIO_MAX_HELD ? -RATIO_EINVAL : -RATIO_ENOMEM;
         if (held->bytes) return -RATIO_EEXIST;
     }
+    struct lent *lent = id ? lent_of(d, id) : NULL;
+    if (id && !lent) return -RATIO_ENOENT;
+    if (lent && lent->phase == HELD) return -RATIO_EBUSY;
+    if (lent && len > lent->size) return -RATIO_EINVAL;
     int room = backend_room(d, op);
     if (room < 0) return room;
     if (held) {
         // CONNECT holds its sockaddr alone; a datagram op its head, then its payload.
         size_t size = kind == IN_PEER ? (size_t)head.addr_len : len + (msg ? sizeof head : 0);
-        unsigned k = class_of(size);
-        uint8_t *bytes = d->spare[k];
-        if (bytes) {
-            d->spare[k] = *(void **)bytes;
-            d->spare_bytes -= (size_t)1 << (MIN_SHIFT + k);
-        } else if (!(bytes = malloc((size_t)1 << (MIN_SHIFT + k)))) {
-            return -RATIO_ENOMEM;
-        }
+        uint8_t *bytes = lent ? lent->bytes : pooled(d, class_of(size));
+        if (!bytes) return -RATIO_ENOMEM;
         if (kind == IN_PEER) memcpy(bytes, head.addr, size);
         if (msg) {
             struct head *h = (struct head *)bytes;
@@ -261,19 +347,36 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
             h->addr_len = head.addr_len;
             h->flags = 0;
         }
-        if (input && kind != IN_PEER && len) memcpy(bytes + (msg ? sizeof head : 0), data, len);
-        *held = (struct held){.user = op->user, .bytes = bytes, .len = kind == IN_PEER ? size : len, .output = output, .msg = msg};
+        if (!lent && input && kind != IN_PEER && len) memcpy(bytes + (msg ? sizeof head : 0), data, len);
+        *held = (struct held){.user = op->user, .bytes = bytes, .len = kind == IN_PEER ? size : len, .output = output, .msg = msg,
+                              .lent = lent ? (uint32_t)(lent - d->lent) + 1 : 0, .opcode = op->opcode};
+        if (lent) {
+            lent->phase = HELD;
+            lent->user = op->user;
+        }
     }
     backend_queue(d, op, held);
     return 0;
 }
 
+int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *data, size_t data_len) {
+    struct shared *d = owned(handle);
+    return d ? push(d, op, data, data_len, 0) : -RATIO_EBADF;
+}
+
+int ratio_driver_push_buf(int64_t handle, const struct ratio_op *op, uint64_t id, size_t len) {
+    struct shared *d = owned(handle);
+    if (!d) return -RATIO_EBADF;
+    // Id 0 names no buffer: push would take it for "copy".
+    return id ? push(d, op, NULL, len, id) : -RATIO_ENOENT;
+}
+
 struct held *reaped(struct shared *d, uint64_t user, int32_t result) {
-    uint32_t index = (uint32_t)user;
-    if (index >= d->held_cap || !d->held[index].bytes || d->held[index].user != user) return NULL;
-    d->held[index].reaped = 1;
-    d->held[index].result = result;
-    return &d->held[index];
+    struct held *held = held_of(d, user);
+    if (!held) return NULL;
+    held->reaped = 1;
+    held->result = result;
+    return held;
 }
 
 int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_len) {
@@ -283,14 +386,10 @@ int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_le
 int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len) {
     struct shared *d = owned(handle);
     if (!d) return -RATIO_EBADF;
-    uint32_t index = (uint32_t)user;
-    if (index >= d->held_cap || !d->held[index].bytes || d->held[index].user != user) return -RATIO_ENOENT;
-    struct held *held = &d->held[index];
+    struct held *held = held_of(d, user);
+    if (!held) return -RATIO_ENOENT;
     if (!held->reaped) return -RATIO_EBUSY;
-    // Only the bytes the OS wrote: the rest of a reused buffer holds an earlier op's.
-    size_t arrived = held->output && held->result > 0 ? (size_t)held->result : 0;
-    if (arrived > held->len) arrived = held->len;
-    size_t n = out_len < arrived ? out_len : arrived;
+    size_t n = out_len < arrived(held) ? out_len : arrived(held);
     struct head *head = held->msg ? (struct head *)held->bytes : NULL;
     if (n && out) memcpy(out, held->bytes + (head ? sizeof *head : 0), n);
     if (msg && msg_len >= sizeof(struct ratio_msg) && head && held->output) {
@@ -302,15 +401,57 @@ int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t ou
         }
         memcpy(msg, &m, sizeof m);
     }
-    unsigned k = class_of(held->len + (head ? sizeof *head : 0));
-    size_t size = (size_t)1 << (MIN_SHIFT + k);
-    if (d->spare_bytes + size <= SPARE_BYTES) {
-        *(void **)held->bytes = d->spare[k];
-        d->spare[k] = held->bytes;
-        d->spare_bytes += size;
-    } else {
-        free(held->bytes);
-    }
-    *held = (struct held){0};
+    release(d, held);
     return out ? (int)n : 0;
+}
+
+int ratio_driver_take_buf(int64_t handle, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size) {
+    struct shared *d = owned(handle);
+    if (!d) return -RATIO_EBADF;
+    if (!id || !ptr || !size) return -RATIO_EINVAL;
+    struct held *held = held_of(d, user);
+    if (!held) return -RATIO_ENOENT;
+    if (!held->reaped) return -RATIO_EBUSY;
+    // Only plain bytes become a lent buffer: no head, no sockaddr, no time.
+    enum data kind = OPCODES[held->opcode].data;
+    if (kind != IN_LEN && kind != OUT_LEN) return -RATIO_EINVAL;
+    struct lent *lent = held->lent ? &d->lent[held->lent - 1] : lend(d, held->bytes, held->len, id);
+    if (!lent) return -RATIO_ENOMEM;
+    if (held->lent) *id = LENT_ID(d, lent->serial, held->lent - 1);
+    int n = (int)arrived(held);
+    lent->phase = LENT;
+    *ptr = lent->bytes;
+    *size = lent->size;
+    *held = (struct held){0};
+    return n;
+}
+
+int ratio_buf_alloc(int64_t handle, size_t len, uint64_t *id, uint8_t **ptr) {
+    struct shared *d = owned(handle);
+    if (!d) return -RATIO_EBADF;
+    if (len > RATIO_MAX_DATA || !id || !ptr) return -RATIO_EINVAL;
+    uint8_t *bytes = pooled(d, class_of(len));
+    if (!bytes) return -RATIO_ENOMEM;
+    struct lent *lent = lend(d, bytes, len, id);
+    if (!lent) {
+        unpool(d, bytes, class_of(len));
+        return -RATIO_ENOMEM;
+    }
+    *ptr = bytes;
+    return 0;
+}
+
+int ratio_buf_free(int64_t handle, uint64_t id) {
+    struct shared *d = owned(handle);
+    if (!d) return -RATIO_EBADF;
+    struct lent *lent = lent_of(d, id);
+    if (!lent) return -RATIO_ENOENT;
+    // A HELD buffer is free to go only once its op is reaped: its held slot goes with it.
+    struct held *held = lent->phase == HELD ? held_of(d, lent->user) : NULL;
+    if (held && !held->reaped) return -RATIO_EBUSY;
+    if (held) release(d, held);
+    unpool(d, lent->bytes, class_of(lent->size));
+    *lent = (struct lent){.next = d->lent_free, .phase = UNLENT};
+    d->lent_free = (uint32_t)(lent - d->lent);
+    return 0;
 }
