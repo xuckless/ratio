@@ -12,6 +12,13 @@
 //   m  multishot RECV over a provided-buffer ring (NB buffers; reads ahead of the sends)
 //   e  depth-first: enter after each completion handled, and handle what that completes first
 //   q  as e, but what completes goes behind the completions already waiting (FIFO)
+//   b  registered buffers: each connection's buffer is a slot of one IORING_REGISTER_BUFFERS
+//      arena (at most 8 MB, the default RLIMIT_MEMLOCK), read and written with READ_FIXED and
+//      WRITE_FIXED, so the kernel doesn't pin and unpin the pages on every op
+//   z  zero-copy send (SEND_ZC). Each connection has two buffers: it reads into one while the
+//      other waits for its sends' notifications, and reads into a lent buffer only after them.
+//      With b, the sends use the registered slots (IORING_RECVSEND_FIXED_BUF)
+// The read size is SZ, 16 KB unless built with -DSZ=65536.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/io_uring.h>
@@ -22,12 +29,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <signal.h>
 
+#ifndef SZ
 #define SZ 16384
+#endif
+#define ARENA (8 << 20)
 #define MAXC 2048
 #define NB 512
 enum { ACC = 1, RCV, SND };
@@ -35,8 +46,9 @@ static int ring_fd, enter_fd;
 static unsigned *sq_head, *sq_tail, sq_mask, *cq_head, *cq_tail, cq_mask, ltail, enter_flags;
 static struct io_uring_sqe *sqes;
 static struct io_uring_cqe *cqes;
-static int F, R, M, C, E, Q;
-struct conn { int sending, closed; int fd; char *buf; char *drv; int len, off; int q[NB]; int qh, qt; int armed; };
+static int F, R, M, C, E, Q, B, Z, nslot;
+static char *arena;
+struct conn { int sending, closed; int fd; char *buf; char *drv; int len, off, slot, cur, waitrecv, lent[2]; char *alt; int altslot; int q[NB]; int qh, qt; int armed; };
 static struct conn conns[MAXC];
 static char *bufs; static struct io_uring_buf_ring *br; static unsigned br_tail;
 static char *pool[4096]; static int npool; static int starved[MAXC*4], nstarved;
@@ -56,13 +68,16 @@ static void recv_(int c) {
         char *dst = conns[c].buf;
         if (C) { dst = npool ? pool[--npool] : malloc(SZ); conns[c].drv = dst; }
         s->addr = (uintptr_t)dst; s->len = SZ;
+        if (B) { s->opcode = IORING_OP_READ_FIXED; s->buf_index = conns[c].slot; }
     }
     s->user_data = ud(RCV, c, 0);
 }
 static void send_(int c, char *p, int len) {
     struct io_uring_sqe *s = sqe(); s->opcode = IORING_OP_SEND; setfd(s, c); s->msg_flags = MSG_NOSIGNAL;
     if (C && !M) { char *d = npool ? pool[--npool] : malloc(SZ); memcpy(d, p, len); conns[c].drv = d; p = d; }
-    s->addr = (uintptr_t)p; s->len = len; s->user_data = ud(SND, c, 0);
+    s->addr = (uintptr_t)p; s->len = len; s->user_data = ud(SND, c, conns[c].cur);
+    if (B && !Z) { s->opcode = IORING_OP_WRITE_FIXED; s->msg_flags = 0; s->buf_index = conns[c].slot; }
+    if (Z) { s->opcode = IORING_OP_SEND_ZC; conns[c].lent[conns[c].cur]++; if (B) { s->ioprio = IORING_RECVSEND_FIXED_BUF; s->buf_index = conns[c].slot; } }
 }
 static void give(int bid) {
     struct io_uring_buf *b = &br->bufs[br_tail & (NB - 1)];
@@ -81,6 +96,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, onterm);
     int port = atoi(argv[1]); const char *fl = argc > 2 ? argv[2] : "";
     F = !!strchr(fl, 'f'); R = !!strchr(fl, 'r'); M = !!strchr(fl, 'm'); C = !!strchr(fl, 'c'); E = !!strchr(fl, 'e') || !!strchr(fl, 'q'); Q = !!strchr(fl, 'q');
+    B = !!strchr(fl, 'b'); Z = !!strchr(fl, 'z');
     struct io_uring_params p = {0};
     p.flags = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE;
     if (strchr(fl, 'n')) p.flags |= IORING_SETUP_NO_SQARRAY;
@@ -103,6 +119,12 @@ int main(int argc, char **argv) {
     if (F) {
         struct io_uring_rsrc_register rr = {.nr = MAXC, .flags = IORING_RSRC_REGISTER_SPARSE};
         if (syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES2, &rr, sizeof rr) < 0) { perror("files"); return 1; }
+    }
+    if (B) {
+        int n = ARENA / SZ; struct iovec iov[ARENA / 4096];
+        arena = aligned_alloc(4096, ARENA);
+        for (int i = 0; i < n; i++) iov[i] = (struct iovec){arena + (size_t)i * SZ, SZ};
+        if (syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_BUFFERS, iov, n) < 0) { perror("buffers"); return 1; }
     }
     if (M) {
         bufs = aligned_alloc(4096, (size_t)NB * SZ);
@@ -134,7 +156,7 @@ int main(int argc, char **argv) {
                         int kind = e->user_data >> 56, c = (int)(uint32_t)e->user_data, res = e->res;
             if (kind == ACC) {
                 if (res >= 0 && res < MAXC) {
-                    conns[res].fd = res; conns[res].buf = conns[res].buf ? conns[res].buf : malloc(SZ); conns[res].qh = conns[res].qt = 0; conns[res].off = 0; conns[res].sending = 0; conns[res].closed = 0;
+                    conns[res].fd = res; if (!conns[res].buf) for (int i = 0; i < 1 + Z; i++) { if (B && nslot == ARENA / SZ) abort(); conns[res].altslot = conns[res].slot; conns[res].alt = conns[res].buf; conns[res].slot = nslot; conns[res].buf = B ? arena + (size_t)nslot++ * SZ : malloc(SZ); } conns[res].qh = conns[res].qt = 0; conns[res].off = 0; conns[res].sending = 0; conns[res].closed = 0;
                     if (F) { int fd = res; struct io_uring_rsrc_update2 u = {.offset = res, .data = (uintptr_t)&fd, .nr = 1}; syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES_UPDATE2, &u, sizeof u); }
                     recv_(res);
                 }
@@ -157,7 +179,13 @@ int main(int argc, char **argv) {
                 k->len = res; k->off = 0; send_(c, k->buf, res);
                 continue;
             }
-            // SND
+            // SND. Zero-copy: a notification, or a result with no notification to follow, gives
+            // its buffer back; a read waiting for that buffer goes now.
+            if (Z && (e->flags & IORING_CQE_F_NOTIF || !(e->flags & IORING_CQE_F_MORE))) {
+                k->lent[(e->user_data >> 32) & 0xffffff]--;
+                if (k->waitrecv && !k->lent[k->cur] && k->fd >= 0) { k->waitrecv = 0; recv_(c); }
+                if (e->flags & IORING_CQE_F_NOTIF) continue;
+            }
             if (res <= 0) { if (C && !M) pool[npool++] = k->drv; if (M) { k->sending = 0; close_(c); drain(c); } continue; }
             if (M) {
                 int n = k->q[k->qh % NB] >> 16, bid = k->q[k->qh % NB] & 0xffff;
@@ -168,7 +196,9 @@ int main(int argc, char **argv) {
             }
             if (C) pool[npool++] = k->drv;
             k->off += res;
-            if (k->off < k->len) send_(c, k->buf + k->off, k->len - k->off); else recv_(c);
+            if (k->off < k->len) { send_(c, k->buf + k->off, k->len - k->off); continue; }
+            if (Z) { char *t = k->buf; k->buf = k->alt; k->alt = t; int u = k->slot; k->slot = k->altslot; k->altslot = u; k->cur ^= 1; }
+            if (Z && k->lent[k->cur]) k->waitrecv = 1; else recv_(c);
                     } while (0);
             if (E && ltail != *sq_head) {
                 __atomic_store_n(sq_tail, ltail, __ATOMIC_RELEASE);

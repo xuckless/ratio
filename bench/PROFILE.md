@@ -1,5 +1,51 @@
 # Where ratio's echo spends its CPU (1 worker, 64 conns × 16 KB)
 
+## At 98e8381: the account, and what the kernel's share can still lose (2026-12-19)
+
+Main with the run-again cap (5fe50a0, `FRONT_RUNS` 4) and the reap-buffer fix (98e8381). The slice-by-slice account is in `docs/THROUGHPUT_NERFS.md`, "The account"; this section has the measurements behind it.
+
+**Method.** A script in the style of `compare.py`: each block spins every CPU for 40 s, then runs 5 rounds, every variant once per round in an order rotated by one, each run a fresh server on CPU 2 and `echo_load` (8 threads) on CPUs 16–27. Over the measured 2 s window: the server's user and system ticks from `/proc/PID/stat`, and `perf stat -e cpu_core/instructions/u,cpu_core/cycles/u -p PID`. Cells are medians [min–max] of 5, in ms of CPU (or k user instructions) per MB echoed. Kernel samples stay refused (`perf_event_paranoid` 2), so the kernel's share is split by experiment, not by symbol. The machine had other load during the later blocks (other builds, a fuzzer); absolute ms/MB moved by up to 4× between blocks, so compare only within a block.
+
+**User split.** `perf record -e cpu_core/cycles/u -c 100000` of the 98e8381 echo at 64 × 16 KB, 13.9k samples, bucketed by symbol: driver copies 36.9% (`__memmove_avx_unaligned_erms`, all of it under `ratio_driver_push` 20.7 and `ratio_driver_take` 19.0, from a `--call-graph dwarf` run), locks 22.7%, op and task state machines 7.3%, the driver's ring work 7.0%, futures 4.4%, `Arc`/`Rc` drops 4.1%, waker creation 2.1%, slab 2.1%, run queue 2.0%, `poll_io` 1.9%, `wake_one` 1.7%, `wake_by_ref` 1.7%, `owned` 1.1%, `rattle_copy` 0.8%, allocation 0.7%, kernel-address skid 2.2%, the rest 1.3%.
+
+**An unintended cost, fixed.** At 5fe50a0 `poll_io` was 4.3% of user cycles, 60% of it one loop: zeroing its `[Done; 64]` completion array (1 KB) on every call, which since the run-again change is about once per op. 98e8381 keeps the array in `Local`. `poll_io` fell to 1.9%; user instructions per MB 442 → 409 k at 64 × 16 KB and 466 → 426 k at 512 × 200 KB (−8%); CPU per MB within noise (0.355 → 0.352 ms at 512 × 200 KB).
+
+**The kernel's split** (ratio against its own variants and the bare ring, one block per point):
+
+| 1 worker | 64 × 16 KB user | kernel | total | 512 × 200 KB user | kernel | total |
+|---|---:|---:|---:|---:|---:|---:|
+| ratio, cap 4 (98e8381) | 0.145 | 0.764 | 0.92 | 0.164 | 0.86 | 1.06 |
+| ratio, cap 16 | 0.125 | 0.662 | 0.79 | 0.131 | 0.74 | 0.88 |
+| ratio, no cap | 0.121 | 0.690 | 0.82 | 0.100 | 0.603 | 0.71 |
+| bare ring, depth-first (`uring_proto e`) | 0.008 | 0.671 | 0.68 | 0.012 | 0.554 | 0.57 |
+| bare ring, depth-first, ratio's copies (`ec`) | 0.049 | 0.683 | 0.72 | 0.043 | 0.600 | 0.64 |
+| epoll | 0.007 | 0.624 | 0.63 | 0.006 | 0.512 | 0.52 |
+
+- The kernel time ratio pays beyond a bare depth-first ring is the cap (#20: 0.10 ms/MB at 64 × 16 KB, 0.26 at 512 × 200 KB) and the copies' cache footprint (#3: 0.012 and 0.046). What's left is under the noise.
+- A bare ring served depth-first is within 8% of epoll's kernel time per byte (64 × 16 KB) and below it at 512 × 200 KB in a quieter block (0.129 against 0.168, below); served FIFO it is 1.2–2× epoll's. So io_uring's own kernel cost is not higher than epoll's here; its order was.
+
+**Kernel-side features on the bare ring** (`uring_proto.c`, new flags `b` and `z`, `-DSZ=65536` for 64 KB reads; one block, the machine quiet; MB/s and kernel ms/MB):
+
+| variant | 64 × 16 KB MB/s | kernel ms/MB | 512 × 200 KB MB/s | kernel ms/MB |
+|---|---:|---:|---:|---:|
+| epoll, 16 KB reads | 5350 [3640–5680] | 0.139 | 4660 [4340–4730] | 0.163 |
+| epoll, 64 KB reads | 5540 [5050–5890] | 0.132 | 4960 [4500–5050] | 0.150 |
+| ring, 16 KB reads (plain) | 3580 [3170–3640] | 0.187 | 2220 [2010–2270] | 0.329 |
+| registered buffers (`b`: READ_FIXED, WRITE_FIXED) | 3620 [3010–3660] | 0.181 | 2100 [1910–2200] | 0.351 |
+| zero-copy send (`z`) | 155 [152–156] | (idle) | 366 [323–374] | (idle) |
+| registered + zero-copy (`bz`) | 152 [140–156] | (idle) | – (needs 16 MB pinned; `RLIMIT_MEMLOCK` is 8 MB) | |
+| ring, 64 KB reads | 3640 [3120–3840] | 0.182 | 2310 [2020–2340] | 0.310 |
+| 64 KB, registered | 3380 [3250–3670] | 0.201 | – (memlock) | |
+| 64 KB, zero-copy | 3160 [2570–3240] | 0.119 | 2790 [1950–2900] | 0.146 |
+| ratio (a5ed854, FIFO), same block | 2830 [1800–2960] | 0.203 (+ user 0.058) | 1740 [1330–1880] | 0.341 (+ user 0.094) |
+
+And in a second quiet block (same method): epoll 0.161 / 0.168, ring FIFO 0.202 / 0.329, ring depth-first 0.150 / 0.129, ring with ratio's copies 0.193 / 0.387 kernel ms/MB (64 × 16 KB / 512 × 200 KB).
+
+- **Registered buffers: no gain.** Within noise at 64 connections, 4–7% worse at 512 and with 64 KB reads. Pinning per op is not where the kernel's time goes on sockets.
+- **Zero-copy send: large kernel saving, only for large sends.** With 64 KB reads, −35% and −53% kernel CPU per MB, but −13% MB/s at 64 connections (a buffer waits for its notification) and +21% at 512. With 16 KB reads it collapses: a 16 KB send is under one loopback MSS, so the client delays its ACK, and the notification waits for the ACK. With `ECHO_QUICKACK=1` (an immediate ACK per read) the same server moves 2400 MB/s instead of 150. On loopback the copy saved is the sender's; the receiver still copies. Listed as `THROUGHPUT_NERFS.md` #23, not landed: it is io_uring only (no kqueue or IOCP equivalent), it would hold driver buffers until a peer's ACK, and it loses at the sizes the benchmarks read.
+- **64 KB reads: 3–10% less kernel time per MB** on both epoll and the ring. That is the program's read size, not ratio's.
+- Under each zero-copy row at 16 KB the server was mostly idle, so its CPU per MB means nothing.
+
 ## At 88ef96f, 16 KB reads (2026-12-19)
 
 The same point as below, on main after the four-server comparison (`README.md`): server on CPU 2, `echo_load` on CPUs 16–27, 64 connections pipelining 16 KB messages, all servers reading 16 KB. Builds as in `README.md`, "Reproduce".

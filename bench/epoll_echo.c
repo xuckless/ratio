@@ -18,7 +18,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef BUF
 #define BUF 16384
+#endif
 
 typedef struct {
     int fd;

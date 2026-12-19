@@ -6,6 +6,7 @@ How to read the costs:
 
 - Numbers come from `bench/PROFILE.md` (one worker, 64 connections × 16 KB, `perf` on user cycles) and `bench/README.md` (MB/s). "% user" is a share of ratio's user-space cycles. At the profiled point user time was about 27% of ratio's total CPU, so multiply by about 0.27 for a share of all CPU; the kernel side is the rest and is not touched by anything here.
 - "est." marks an estimate, with how it was made. Nothing labelled est. was measured on its own.
+- The closing section, "The account", sums every slice of one worker's CPU (kernel included) against these entries, at 98e8381. Its shares are of all of ratio's CPU, from `bench/PROFILE.md` ("At 98e8381").
 - File and line references are at ceacc68. `sys/uring.c` is cited by function name, since its lines move.
 
 Groups:
@@ -13,6 +14,7 @@ Groups:
 - **M, memory safety.** Never reverse lightly: undoing one hands the invariant to the caller, and getting it wrong is use-after-free, a kernel write into freed memory, or a write into someone else's fd.
 - **C, correctness or liveness.** Undoing one is memory safe, but can hang a task, lose a wakeup, or lose a connection.
 - **P, provability only.** Exists because Rattle can prove this shape and not the faster one. Safe to reverse in a language without proofs, if the stated invariant is kept by hand.
+- **N, not used.** An io_uring feature ratio doesn't use. Measured on the bare ring (`bench/uring_proto.c`), since ratio has no switch for it.
 
 ## Summary, by cost
 
@@ -37,9 +39,21 @@ Groups:
 | 17 | P | Push before insert (`Slab::vacancy`) | ~0 (est.) | `src/runtime.rt:568` |
 | 18 | P | `prove!`s, `expect`s and ghost turns | 0: ghost state takes no room | `src/op.rt`, `src/task.rt` |
 | 19 | M | Windows: the IOCP router takes the global `table_lock` per batch of completions | one lock per batch of up to 64 on every completion's path (not measured) | `route` in `sys/iocp.c` |
+<<<<<<< Updated upstream
 | 20 | M | Datagram ops hold a 256-byte head (the peer's `sockaddr`, the `msghdr`) in the driver's buffer | a larger size class and an address conversion per SENDTO or RECVFROM (not measured) | `ratio_driver_push`, `ratio_driver_take_msg` |
 | 21 | C | `Datagram::recv` is a RECVFROM, so truncation is reported | a sender's address written and decoded per datagram it didn't need (not measured) | `src/net.rt` `recv` |
 | 22 | P | `send_to` and `recv_from` append their address to the buffer and `split_off` it back | one or two allocations per datagram (not measured) | `src/net.rt` `transfer_with` |
+||||||| Stash base
+=======
+| 20 | C | A woken task runs again at most 4 times in a row (`FRONT_RUNS`); FIFO before 5fe50a0 | **reversed in ratio (cap 4, 5fe50a0)**: FIFO cost 21–23% CPU per MB. The cap still costs 14% CPU per MB at 64 × 16 KB against a cap of 16, 33% at 512 × 200 KB against no cap (measured) | `src/runtime.rt` `FRONT_RUNS` |
+| 21 | P | Each worker's run queue is a `Mutex<VecDeque>`, not a lock-free deque | 2 of the 9 lock pairs per op, about 5% user plus 2% queue work (measured share) | `src/runtime.rt` `Queue` |
+| 22 | P | A new `Waker` (an `Arc` clone and drop) per task run, and one kept per pending op | 2% user, plus part of the 4% `Arc` drops (measured) | `src/task.rt` `Queued::run`, `src/op.rt` `Inner::poll` |
+| 23 | N | No zero-copy send (`SEND_ZC`) | server CPU per MB −35% to −53% with 64 KB sends on the bare ring, but MB/s −13% at 64 connections; unusable at 16 KB (measured) | `ratio_driver_push`, SEND row of `OPS` |
+
+Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); multishot receive over a provided-buffer ring, 15–27% slower. Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
+
+Found and fixed, not a nerf: `poll_io` zeroed its 1 KB completion array on every call, and since 5fe50a0 it runs about once per op: 2.6% of user cycles. 98e8381 keeps the array in the worker (−8% user instructions per MB at both points).
+>>>>>>> Stashed changes
 
 Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) saves work; at most one searching worker (`Idle::searching`) and the fairness interval are tokio's throughput choices, and were part of the scheduler fix that made 28 workers 5.8× faster; cancels going to the submitting ring are required by io_uring.
 
@@ -49,7 +63,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
 - **What:** `push` copies a send's bytes into a driver buffer and the SQE points there; `take` copies a receive's bytes out after the completion is reaped. One `memcpy` per op with data.
 - **Protects against:** the kernel writing into, or reading from, memory that was freed or moved after its future was dropped or its `Vec` reallocated. Also what makes a proof possible: Rattle takes an FFI call as touching its arguments only during the call (`docs/VERIFICATION.md`, "What shapes the plan"), and io_uring writes later.
-- **Cost:** 10–13% user cycles (`bench/PROFILE.md`, hotspot 3: `__memmove_avx_unaligned_erms` 9.6%, 10.4% after the lock work). The `malloc` per op is gone (size-class pool, `bench/README.md`, +2–5% at 1 worker).
+- **Cost:** 10–13% user cycles (`bench/PROFILE.md`, hotspot 3: `__memmove_avx_unaligned_erms` 9.6%, 10.4% after the lock work). The `malloc` per op is gone (size-class pool, `bench/README.md`, +2–5% at 1 worker). At 98e8381: 36.9% of user cycles, about 6% of all CPU, plus 1.3% of all CPU in kernel time for the extra buffers in cache ("The account").
 - **Where:** `ratio_driver_push` (`memcpy(bytes, data, len)`, `sqe->addr = bytes`) and `ratio_driver_take` (`memcpy(out, held->bytes, n)`).
 - **To reverse:** set `sqe->addr` to the caller's buffer. The caller must then keep that buffer alive and unmoved until the completion is reaped, even if its future is dropped first. ratio is close already: the op's `Inner.bytes` lives in a cell that the worker's slab keeps until the completion (#5), and nothing touches `bytes` before `Finished`. So point the SQE at `Inner.bytes`, never resize it while the kernel holds it, and delete the `held` table (#12 goes with it). The ring's close must then wait for or cancel every op before the cell can go, or leak the cells, as the driver leaks buffers today (`sys/driver.h`).
 - **In other languages:** C and Zig allow it with no check; the rule above is on you. Rust can do it soundly only with owned buffers moved into the op (tokio-uring's and monoio's `IoBuf`), not with `&mut [u8]`, since a dropped future ends the borrow while the kernel still writes. A provided-buffer ring (`IORING_REGISTER_PBUF_RING`) removes the receive copy differently: the kernel picks a driver-owned buffer and the runtime lends it out.
@@ -173,6 +187,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **To reverse:** a plain waiting ACCEPT. Must hold: never cancel an accept while another on the same socket is in flight, or a kernel with the fix.
 - **In other languages:** language-independent.
 
+<<<<<<< Updated upstream
 ### 21. `recv` reports truncation
 
 - **What:** `Datagram::recv`, for a connected socket, is a RECVFROM whose sender it drops, so that a datagram longer than the buffer gives `Err(EMSGSIZE)` instead of a short count that looks whole.
@@ -181,6 +196,17 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `src/net.rt` `Datagram::recv`.
 - **To reverse:** `transfer(sys::RECV, ...)`, as `Stream::read` is. Must hold: the caller's buffer fits every datagram, or it accepts losing tails unseen.
 - **In other languages:** Rust's `UdpSocket::recv` truncates silently; Go's `ReadMsgUDP` reports `MSG_TRUNC` in its flags.
+||||||| Stash base
+=======
+### 20. A woken task runs again at most 4 times in a row
+
+- **What:** after a task run that submitted ops, the worker enters the ring at once, and if that wakes the same task it goes to the front of the queue, up to `FRONT_RUNS` (4) runs in a row; the next goes to the back. Before 5fe50a0 every woken task went to the back (FIFO), and the ring was entered only when the queue ran dry, so each socket was touched once per batch of about 60 others.
+- **Protects against:** one busy connection holding the worker. Per-connection bytes, max/min, 64 / 512 connections: FIFO 1.07 / 1.09, cap 4 1.05 / 1.14, cap 16 1.15 / 1.50, no cap starved connections outright (`bench/README.md`, "io_uring features and submission order").
+- **Cost:** FIFO, now **reversed in ratio (cap 4, 5fe50a0)**, cost 21–23% CPU per MB, nearly all of it kernel time on cold sockets: on the bare ring, FIFO spends 0.187–0.202 ms of kernel time per MB at 64 × 16 KB and 0.329 at 512 × 200 KB, depth-first 0.150 and 0.129, against epoll's 0.139–0.161 and 0.163–0.168 (`bench/PROFILE.md`). What the cap of 4 still costs, ratio against itself, interleaved: CPU per MB 0.92 → 0.79 ms at 64 × 16 KB with a cap of 16 (−14%), 1.06 → 0.88 (−17%) and 0.71 (−33%, no cap) at 512 × 200 KB; at 64 × 16 KB no cap is no better than 16. One more `io_uring_enter` per task run that submitted, and about −5% throughput in the ping-pong latency workload.
+- **Where:** `src/runtime.rt` `FRONT_RUNS`, `Local::poll_io`'s `first`, `Queue::append`.
+- **To reverse:** raise `FRONT_RUNS`. Must hold: some bound, or a connection that always has data starves the rest.
+- **In other languages:** language-independent. epoll servers get the locality for free by reading one socket until it would block, and pay the same unfairness (one connection 3.6 MB, another 141 MB, in one 512 × 200 KB run).
+>>>>>>> Stashed changes
 
 ## Provability only
 
@@ -188,7 +214,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
 - **What:** a task's state and future sit in a `KeyedMutex<Lifecycle>`, and an op's in a `KeyedMutex<Inner>`. The ghost turns that prove "no lost wakeup" and "only the kernel's completion frees an op" are invariants of those locks (`docs/VERIFICATION.md`, stage 4).
 - **Protects against:** nothing an atomic state machine couldn't; Rattle can say nothing about a plain atomic's value (`docs/VERIFICATION.md`, "What shapes the plan"), so the proofs need the lock. ratio once held the task state in an atomic byte.
-- **Cost:** est. 8–24% user. These are 7 of the 11 lock pairs per op (`Queued::run` 2, `wake_by_ref` 1, `Op::poll` 2, `complete` 1, `Drop for Op` 1), and locks are 37% of user cycles (`bench/PROFILE.md`, after the lock work): 24% if every pair costs the same. An atomic design still pays a locked CAS per transition, so the win is perhaps half; the profile's own estimate for the op's lock alone is 8–10% (fix 2).
+- **Cost:** est. 8–24% user. These are 7 of the 11 lock pairs per op (`Queued::run` 2, `wake_by_ref` 1, `Op::poll` 2, `complete` 1, `Drop for Op` 1), and locks are 37% of user cycles (`bench/PROFILE.md`, after the lock work): 24% if every pair costs the same. An atomic design still pays a locked CAS per transition, so the win is perhaps half; the profile's own estimate for the op's lock alone is 8–10% (fix 2). At 98e8381 locks are 22.7% of user cycles and 9 pairs per op, 7 of them this entry's: about 2.8% of all CPU ("The account").
 - **Where:** `src/op.rt:55` (`type Cell = KeyedMutex<Inner>`), `src/task.rt:115` (`life: Arc<KeyedMutex<Lifecycle>>`).
 - **To reverse:** keep `lifecycle::next` and `op_next` as the transition tables and apply them with a CAS loop on an atomic state word; keep the waker in an `AtomicWaker`-style slot. Must hold: only the CAS into `Running` hands out the future, so one poller at a time; a wake during `Running` sets `Notified`, never a second queue entry; an op's buffer and cell are freed only after the `Reap` transition.
 - **In other languages:** tokio does exactly this in Rust. C and Zig have the atomics; the proof becomes testing (loom, TSan).
@@ -237,6 +263,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `src/op.rt`, `src/task.rt`.
 - **To reverse:** delete them; there is nothing to gain.
 
+<<<<<<< Updated upstream
 ### 22. The address rides on the buffer and is split off
 
 - **What:** `send_to` appends the encoded destination (120 bytes) to the caller's buffer, and `recv_from` 128 zero bytes for the sender; after the op, `split_off` gives the tail back as a new `Vec`. So each datagram allocates the encoded address or the room for it, and the split-off tail, and the caller's buffer may grow once to fit the tail.
@@ -245,3 +272,65 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `src/net.rt` `transfer_with`; `op::complete` splits the op's bytes at its `len` for `take`.
 - **To reverse:** keep the address in a fixed array in the op (`op::Inner`) and have `complete` take the sender into it, and `truncate` the buffer rather than split it, with a hand proof of the length like `transfer`'s (`proofs/Net.antt`).
 - **In other languages:** pass the address beside the buffer; nothing to prove.
+||||||| Stash base
+=======
+### 21. A run queue under a lock
+
+- **What:** each worker's queue (and the injector) is a `Mutex<VecDeque<Queued>>` with an atomic length; the owner's pop and the reap's append each take the lock, as a thief's steal does.
+- **Protects against:** nothing an owner-only deque with a lock-free steal end (Chase-Lev, as tokio's) couldn't; Rattle can't state what a plain atomic holds, so the queue's contents are proved through the mutex.
+- **Cost:** 2 of the 9 lock pairs per op at one connection (`Queue::pop` 1, `poll_io`'s append 1): about 5% of user cycles if every pair costs the same, plus 2% for the `VecDeque` work itself (1-worker profile, `bench/PROFILE.md`).
+- **Where:** `src/runtime.rt` `Queue` (`push`, `pop`, `append`, `drain`).
+- **To reverse:** a ring buffer the owner pushes and pops with plain loads and stores, and thieves take from with a CAS on its head. Must hold: a task is taken by exactly one of the owner and the thieves.
+- **In other languages:** tokio, Go and most work-stealing runtimes do this; C and Zig have the atomics, and the proof becomes testing.
+
+### 22. A new waker per run
+
+- **What:** `Queued::run` makes a `Waker` from a cloned `TaskRef` (an `Arc` increment) for each poll and drops it after (a decrement); an op's first pending poll stores a clone of it (`Inner::poll`), dropped when the completion wakes it.
+- **Protects against:** nothing at run time. Rattle's `Waker::new` takes an owned task; there is no waker borrowed from the task for the length of a poll, as tokio's `waker_ref`.
+- **Cost:** 2.1% of user cycles in `TaskRef::waker` and the waker's drop, plus part of the 4.1% in `Arc` drops (which #5 and #8 share) (1-worker profile, `bench/PROFILE.md`).
+- **Where:** `src/task.rt` `Queued::run` (`Waker::new(task.clone())`), `src/op.rt` `Inner::poll` (`waker.clone()`).
+- **To reverse:** a waker that borrows the queued task's reference for the poll and clones only when kept (`ManuallyDrop` over the task's own `Arc`, as tokio's `waker_ref`). Must hold: a kept waker owns its reference; the borrowed one never outlives the poll.
+- **In other languages:** Rust's `Waker` API allows it (`std::task::Waker::from_raw` with a non-owning vtable); C and Zig have no wakers to count.
+
+## Not used
+
+### 23. No zero-copy send
+
+- **What:** every SEND copies the caller's bytes into a kernel socket buffer (and, before that, into the driver's buffer, #3). `IORING_OP_SEND_ZC` would let the kernel send from the buffer itself.
+- **Protects against:** a buffer reused while the kernel still holds it. A zero-copy send gives two completions: its result, and later a notification once the kernel is done with the pages, which over TCP means once the peer has ACKed them. The buffer must outlive both.
+- **Cost:** on the bare ring (`bench/uring_proto.c`, flag `z`, two buffers per connection so a read never waits for a notification it needn't), 1 worker, interleaved, 5 rounds: with 64 KB reads, server CPU per MB 0.182 → 0.119 ms (−35%) at 64 × 16 KB and 0.310 → 0.146 (−53%) at 512 × 200 KB, but MB/s 3640 → 3160 (−13%) and 2310 → 2790 (+21%). With 16 KB reads it is unusable: 155 MB/s, because a send under one loopback MSS (64 KB) is ACKed late (delayed ACK), and its notification with it; with `TCP_QUICKACK` at the client the same run gives 2400 MB/s. On loopback the copy it saves is the server's; the client still copies out. Registered buffers on top changed nothing measurable.
+- **Where:** `ratio_driver_push` and the SEND row of `OPS` in `sys/uring.c`.
+- **To reverse:** in the driver, send from the pooled buffer with SEND_ZC and free that buffer only on the notification, so the contract (`sys/CONTRACT.md`) doesn't change. Must hold: the buffer outlives the notification, and a completion with `IORING_CQE_F_MORE` isn't the end of the op. Worth it only for large sends (64 KB and up) to a peer that ACKs promptly; kqueue and IOCP have no equivalent, so it would be io_uring only.
+- **In other languages:** the same in every language; tokio-uring and monoio expose it as a separate call.
+
+## The account
+
+Where one worker's CPU goes at 64 × 16 KB, at 98e8381 (main, cap 4), as shares of all of ratio's CPU, so that every share is either inherent or on this list. Sources, all in `bench/PROFILE.md` ("At 98e8381"): user against kernel time and the kernel's split from interleaved runs of ratio, its own variants and the bare ring, in one session (`/proc` ticks, 5 rounds, medians); the user split from a `perf record` of user cycles (13.9k samples). The session's machine was loaded (other builds), which shifts work to the kernel: on a quiet machine user time is 20–22% of ratio's CPU, not 16%, and the user rows scale up by about 1.3.
+
+| share | slice | entry |
+|---:|---|---|
+| 74% | kernel: TCP over loopback and io_uring for the same bytes and ops on a bare ring that runs depth-first (`uring_proto e`); epoll's whole kernel time is 69% of ratio's CPU here | inherent |
+| 11% | kernel: what the cap of 4 leaves cold (cap 4 → cap 16: 0.764 → 0.662 ms/MB of kernel time) | #20 |
+| 1.3% | kernel: the copies' buffers in cache (bare depth-first ring with and without ratio's copies: 0.671 → 0.683) | #3 |
+| −2.3% | kernel: medians don't add (the three above are 86.3% against a measured 84%; cap 16's kernel time came out below the bare ring's) | |
+| 5.9% | user: the driver's two `memcpy`s and its buffer pool (36.9% of user cycles) | #3 |
+| 2.8% | user: 7 of the 9 lock pairs per op, on task and op state (`Queued::run` 2, `Op::poll` 2, `wake_by_ref` 1, `complete` 1, `Drop for Op` 1); locks are 22.7% of user cycles | #2 |
+| 0.8% | user: the other 2 lock pairs, the run queue's | #21 |
+| 0.3% | user: the run queue's `VecDeque` work | #21 |
+| 0.3% | user: `TaskRef::waker` and the waker's drop | #22 |
+| 0.7% | user: `Arc` drops and `Rc`/`Weak` traffic: op cells, `Queued`'s second `Arc`, wakers, `try_current` | #5, #8, #22, #14 |
+| 0.3% | user: `wake_by_ref`'s own work, besides its lock | #2, #8 |
+| 0.3% | user: `wake_one`'s SeqCst fence, even with no sleeper | #4 |
+| 0.3% | user: slab `insert`, `vacancy`, `take` | #7, #17 |
+| 0.2% | user: `owned`, the driver handle check | #11 |
+| 0.1% | user: the op cell's allocation | #5 |
+| 0.1% | user: `rattle_copy`, the echo's zero fill after a short read | #6 |
+| 1.2% | user: op and task state machines (`Inner::poll`, `Queued::run`, `complete`, `Op::new`, `Drop for Op`, besides their locks) | inherent: any async runtime keeps per-op state |
+| 1.1% | user: the driver's ring work (SQE fill, reap, `io_uring_enter` wrapper) | inherent |
+| 0.7% | user: the program's futures (echo, `read`, `write_all`, `transfer`, the spawn wrapper) | inherent |
+| 0.4% | user: `poll_io`'s loop, `work`, tail under 0.15% each | inherent |
+| 0.3% | user: samples landing on kernel addresses (skid) | inherent |
+| **≈ 100%** | 84% kernel + 16% user (the rows: 84.0 + 15.8) | |
+
+So, at this point: about 75% is inherent (74% kernel less the rounding row, 3.7% user), and the rest is on the list. The biggest open costs are the cap's 11% (#20, a fairness choice), the copies' 7% (#3), and the locks' 3.6% (#2, #21). Reversing every user-side entry would leave about 4% of user work; the kernel side then decides, and a bare depth-first ring is within 10% of epoll there.
+>>>>>>> Stashed changes
