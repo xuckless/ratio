@@ -10,7 +10,8 @@
 // driver. Every handle an op touches is bound to the shared port, and each op's record
 // names its driver. A router thread dequeues the shared port and reposts each completion
 // to its driver's own port, which also takes notify's wake. A completion whose driver has
-// closed frees its record and buffer there, once the OS is done with them.
+// closed frees its record and buffer there, once the OS is done with them. The router runs
+// while any driver is open: the last close stops it, and the next open starts another.
 //
 // An fd is a HANDLE or SOCKET value as an int32_t: Windows keeps handles in 32 bits
 // (sign-extended, so 64-bit and 32-bit processes can share them) and makes them multiples
@@ -164,8 +165,14 @@ struct afd_poll {
     } handle[1];
 };
 
-// Keys of a driver's own port.
-enum port_key { PORT_IO = 1, PORT_NOTIFY = 2 };
+// Keys of a driver's own port (PORT_IO, PORT_NOTIFY, PORT_PENDING) and of the shared port
+// (PORT_IO, ROUTER_STOP).
+enum port_key {
+    PORT_IO = 1,      // an op's completion
+    PORT_NOTIFY = 2,  // notify's wake
+    PORT_PENDING = 3, // a wake for completions the router couldn't repost (`pending`)
+    ROUTER_STOP = 4,  // the last driver closed: the router exits, unless one opened since
+};
 
 struct link {
     struct link *prev, *next;
@@ -190,6 +197,8 @@ struct io {
     WSABUF buf;
     DWORD flags;
     struct afd_poll poll;
+    struct io *pending; // on its driver's `pending` stack: the next record there
+    DWORD moved;        // on that stack: the completion's byte count
 };
 
 // A pushed op, until wait starts it.
@@ -224,6 +233,10 @@ struct ratio_driver {
 
     struct link ios;    // ops in the OS, in start order
     struct link timers; // TIMEOUTs not fired, in start order
+    // Completions the router couldn't repost to `port`, newest first, linked through
+    // `pending`: still in `ios` until wait finishes them. The router pushes (under
+    // `table_lock`), the owner takes the whole stack (without it).
+    struct io *pending;
 };
 
 // Live drivers as the router finds them, set and cleared under `table_lock` by
@@ -235,9 +248,29 @@ static struct port_entry {
 } ports[PORTS];
 static uint64_t last_serial;
 
-// Made once, under `table_lock`, and never closed: the router may use them any time.
+// Made once, under `table_lock`, and never closed: every handle an op touched stays bound
+// to the shared port for life, and the router may use them any time.
 static HANDLE shared_port;
 static HANDLE afd;
+
+// The router's lifecycle, and the open drivers that keep it running, under `table_lock`.
+// The last close posts ROUTER_STOP; the router, seeing it with no driver open, moves to
+// STOPPED and exits. An open that finds it STOPPED starts a new one, which takes a stale
+// ROUTER_STOP for nothing, since a driver is open.
+static enum router { STOPPED, RUNNING } router;
+static uint32_t drivers;
+
+#ifdef RATIO_TEST_HOOKS
+// Test builds only (sys/Makefile's driver_test): route fails this many reposts, as if
+// PostQueuedCompletionStatus had, and the router started last has this thread id.
+long ratio_test_failed_reposts;
+DWORD ratio_test_router;
+#define REPOST_FAILS() (__atomic_load_n(&ratio_test_failed_reposts, __ATOMIC_RELAXED) > 0 && __atomic_sub_fetch(&ratio_test_failed_reposts, 1, __ATOMIC_RELAXED) >= 0)
+#define ROUTER_STARTED(id) __atomic_store_n(&ratio_test_router, (id), __ATOMIC_RELAXED)
+#else
+#define REPOST_FAILS() 0
+#define ROUTER_STARTED(id) (void)(id)
+#endif
 
 // The handle an fd names, or NULL: no handle is negative or has its low two bits set.
 static HANDLE handle_of(int32_t fd) {
@@ -307,10 +340,11 @@ static void free_orphan(struct io *io) {
 
 // The router: hands each completion of the shared port to its driver's port, or frees
 // its record if the driver has closed. Under `table_lock`, so backend_close, which runs
-// under it too, finds every packet posted to its port.
-static DWORD WINAPI route(void *unused) {
-    (void)unused;
-    for (;;) {
+// under it too, finds every packet posted to its port and every record on its `pending`.
+// It exits through FreeLibraryAndExitThread, dropping the hold start_router took on this
+// module, so a DLL unloaded after its last driver closed never runs code that is gone.
+static DWORD WINAPI route(void *module) {
+    for (int stop = 0; !stop;) {
         OVERLAPPED_ENTRY got[64];
         ULONG n = 0;
         if (!GetQueuedCompletionStatusEx(shared_port, got, 64, &n, INFINITE, FALSE)) continue;
@@ -318,12 +352,28 @@ static DWORD WINAPI route(void *unused) {
         lock_table();
         for (ULONG i = 0; i < n; i++) {
             struct io *io = (struct io *)got[i].lpOverlapped;
+            if (got[i].lpCompletionKey == ROUTER_STOP) {
+                stop = stop || !drivers;
+                continue;
+            }
+            // A packet that names no entry of `ports` isn't ratio's (the caller's own I/O on
+            // a bound handle, against CONTRACT.md's IOCP rules): left alone, never freed.
+            if (got[i].lpCompletionKey != PORT_IO || !io || io->index >= PORTS) continue;
             struct ratio_driver *d = ports[io->index].serial == io->serial ? ports[io->index].driver : NULL;
-            if (d && PostQueuedCompletionStatus(d->port, got[i].dwNumberOfBytesTransferred, PORT_IO, &io->ov)) continue;
-            // A closed driver's, or its port is out of memory: the op is lost either way.
-            io->link.next = (struct link *)orphans;
-            orphans = io;
+            if (!d) {
+                io->link.next = (struct link *)orphans;
+                orphans = io;
+            } else if (REPOST_FAILS() || !PostQueuedCompletionStatus(d->port, got[i].dwNumberOfBytesTransferred, PORT_IO, &io->ov)) {
+                // Its port is out of memory: the record stays in the driver's `ios`, and goes
+                // on its `pending` for wait to finish. The wake is a try: without it, the
+                // driver's next packet or timer finds the record.
+                io->moved = got[i].dwNumberOfBytesTransferred;
+                io->pending = __atomic_load_n(&d->pending, __ATOMIC_RELAXED);
+                while (!__atomic_compare_exchange_n(&d->pending, &io->pending, io, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+                PostQueuedCompletionStatus(d->port, 0, PORT_PENDING, NULL);
+            }
         }
+        if (stop) router = STOPPED;
         unlock_table();
         while (orphans) {
             struct io *next = (struct io *)orphans->link.next;
@@ -331,23 +381,33 @@ static DWORD WINAPI route(void *unused) {
             orphans = next;
         }
     }
+    FreeLibraryAndExitThread(module, 0);
     return 0;
 }
 
-// Under `table_lock`: makes the shared port and starts the router, once.
+// Under `table_lock`: makes the shared port, once, and starts the router if it is stopped.
+// The router holds this module (the DLL, or the program it is linked into) until it exits.
 static int start_router(void) {
-    if (shared_port) return 0;
-    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-    if (!port) return error_of((int)GetLastError());
-    __atomic_store_n(&shared_port, port, __ATOMIC_RELEASE);
-    HANDLE thread = CreateThread(NULL, 0, route, NULL, 0, NULL);
+    if (!shared_port) {
+        HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        if (!port) return error_of((int)GetLastError());
+        keep_driver_fd(fd_of(port));
+        __atomic_store_n(&shared_port, port, __ATOMIC_RELEASE);
+    }
+    if (router == RUNNING) return 0;
+    HMODULE module;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)(uintptr_t)route, &module)) {
+        return error_of((int)GetLastError());
+    }
+    DWORD id;
+    HANDLE thread = CreateThread(NULL, 0, route, module, 0, &id);
     if (!thread) {
-        __atomic_store_n(&shared_port, NULL, __ATOMIC_RELEASE);
-        CloseHandle(port);
+        FreeLibrary(module);
         return -RATIO_ENOMEM;
     }
     CloseHandle(thread);
-    keep_driver_fd(fd_of(port));
+    ROUTER_STARTED(id);
+    router = RUNNING;
     return 0;
 }
 
@@ -391,7 +451,7 @@ struct shared *backend_open(uint32_t entries, int *err) {
     }
     uint32_t index = 0;
     while (index < PORTS && ports[index].driver) index++;
-    *err = !winsock() ? -RATIO_ENOSYS : index == PORTS ? -RATIO_EMFILE : start_router();
+    *err = !winsock() ? -RATIO_ENOSYS : index == PORTS ? -RATIO_EMFILE : 0;
     if (*err) return NULL;
     struct ratio_driver *d = calloc(1, sizeof *d);
     if (!d || !(d->queue = calloc(entries, sizeof *d->queue))) {
@@ -403,8 +463,8 @@ struct shared *backend_open(uint32_t entries, int *err) {
     d->ios.prev = d->ios.next = &d->ios;
     d->timers.prev = d->timers.next = &d->timers;
     d->port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-    if (!d->port) {
-        *err = error_of((int)GetLastError());
+    *err = !d->port ? error_of((int)GetLastError()) : start_router();
+    if (*err) {
         free_driver(d);
         return NULL;
     }
@@ -413,15 +473,18 @@ struct shared *backend_open(uint32_t entries, int *err) {
     d->index = index;
     d->serial = ++last_serial;
     ports[index] = (struct port_entry){d, d->serial};
+    drivers++;
     return &d->shared;
 }
 
 // Close, under `table_lock`, so the router waits: the OS keeps going with the ops it
 // holds, so each is cancelled and its record, with its buffer, left to the router, which
-// frees it when its completion comes. Those already posted to the port are freed here.
+// frees it when its completion comes. Those already posted to the port, or on `pending`,
+// are freed here. The last driver to close stops the router; if the post fails it runs on.
 void backend_close(struct shared *s) {
     struct ratio_driver *d = (struct ratio_driver *)s;
     ports[d->index] = (struct port_entry){0};
+    if (!--drivers) PostQueuedCompletionStatus(shared_port, 0, ROUTER_STOP, NULL);
     for (struct link *l = d->ios.next; l != &d->ios; l = l->next) {
         struct io *io = io_of(l);
         CancelIoEx(io->handle, &io->ov);
@@ -432,6 +495,10 @@ void backend_close(struct shared *s) {
         for (ULONG i = 0; i < n; i++) {
             if (got[i].lpCompletionKey == PORT_IO) free_orphan((struct io *)got[i].lpOverlapped);
         }
+    }
+    for (struct io *io = __atomic_exchange_n(&d->pending, NULL, __ATOMIC_ACQUIRE), *next; io; io = next) {
+        next = io->pending;
+        free_orphan(io);
     }
     while (d->timers.next != &d->timers) {
         struct io *io = io_of(d->timers.next);
@@ -577,9 +644,10 @@ static int32_t outcome(struct io *io, DWORD bytes) {
     if (NT_ERROR(status)) return failed(io->opcode, RtlNtStatusToDosError(status));
     switch (io->opcode) {
     case RATIO_READABLE:
-        // AFD's events that mean readable; a poll that only a local close ended, -EBADF.
+        // AFD's events that mean readable; a poll that only a local close ended was cut off
+        // by it, -ECANCELED like any op a CLOSE cuts off (CONTRACT.md §10).
         if (!io->afd) return 1;
-        return io->poll.handle[0].events & AFD_READABLE ? (int32_t)(io->poll.handle[0].events & AFD_READABLE) : -RATIO_EBADF;
+        return io->poll.handle[0].events & AFD_READABLE ? (int32_t)(io->poll.handle[0].events & AFD_READABLE) : -RATIO_ECANCELED;
     case RATIO_CONNECT:
         setsockopt((SOCKET)io->handle, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0);
         return 0;
@@ -722,22 +790,30 @@ static DWORD fire_timers(struct ratio_driver *d) {
     return ms >= INFINITE ? INFINITE - 1 : (DWORD)ms;
 }
 
-// Takes up to 64 packets from the driver's port, waiting up to `timeout` ms for the first.
-// Returns how many, or -RATIO_E*.
+// Takes up to 64 packets from the driver's port, waiting up to `timeout` ms for the first,
+// then the completions the router couldn't repost. Returns how many packets, or -RATIO_E*.
 static int dequeue(struct ratio_driver *d, DWORD timeout) {
     OVERLAPPED_ENTRY got[64];
     ULONG n = 0;
-    if (!GetQueuedCompletionStatusEx(d->port, got, 64, &n, timeout, FALSE)) {
-        return GetLastError() == WAIT_TIMEOUT ? 0 : error_of((int)GetLastError());
+    if (!GetQueuedCompletionStatusEx(d->port, got, 64, &n, timeout, FALSE) && GetLastError() != WAIT_TIMEOUT) {
+        return error_of((int)GetLastError());
     }
     for (ULONG i = 0; i < n; i++) {
-        if (got[i].lpCompletionKey == PORT_NOTIFY) {
+        struct io *io = (struct io *)got[i].lpOverlapped;
+        switch (got[i].lpCompletionKey) {
+        case PORT_IO:
+            finish(d, io, outcome(io, got[i].dwNumberOfBytesTransferred));
+            break;
+        case PORT_NOTIFY:
             InterlockedExchange(&d->notified, 0);
             d->woken = 1;
-            continue;
+            break;
         }
-        struct io *io = (struct io *)got[i].lpOverlapped;
-        finish(d, io, outcome(io, got[i].dwNumberOfBytesTransferred));
+    }
+    // After the packets, so a PORT_PENDING wake finds the records it was posted for.
+    for (struct io *io = __atomic_exchange_n(&d->pending, NULL, __ATOMIC_ACQUIRE), *next; io; io = next) {
+        next = io->pending;
+        finish(d, io, outcome(io, io->moved));
     }
     return (int)n;
 }

@@ -54,8 +54,9 @@ $(OUT)/libratio_driver.a: $(OBJS)
 $(OUT)/libratio_driver.$(SO): $(OBJS)
 	$(CC) $(CFLAGS) -shared -pthread $^ $(LIBS) -o $@
 
-$(OUT)/driver_test: driver_test.c test_os.h $(OUT)/libratio_driver.a
-	$(CC) $(WARN) $(CFLAGS) -pthread driver_test.c $(OUT)/libratio_driver.a $(LIBS) -o $@
+# From the sources, with the test-only hooks (RATIO_TEST_HOOKS: iocp.c's fault injection).
+$(OUT)/driver_test: driver_test.c test_os.h $(SRCS) driver.h common.h | $(OUT)
+	$(CC) $(WARN) $(CFLAGS) -DRATIO_TEST_HOOKS -pthread driver_test.c $(SRCS) $(LIBS) -o $@
 
 test: $(OUT)/driver_test
 	$(OUT)/driver_test

@@ -96,6 +96,12 @@ static inline void t_close(int fd) {
     if (closesocket((SOCKET)fd) != 0) CloseHandle(t_handle(fd));
 }
 
+// Windows picks handle values itself: the fd keeps its own.
+static inline int t_renumber(int fd, int want) {
+    (void)want;
+    return fd;
+}
+
 // A connected loopback TCP pair.
 static inline int t_socketpair(int fds[2]) {
     SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -154,6 +160,14 @@ static inline int t_dup(int fd) {
 
 static inline void t_close(int fd) {
     close(fd);
+}
+
+// Moves fd to the number `want` and gives the fd's number: `want`, or -1.
+static inline int t_renumber(int fd, int want) {
+    if (fd == want) return fd;
+    int moved = dup2(fd, want);
+    close(fd);
+    return moved;
 }
 
 static inline int t_socketpair(int fds[2]) {

@@ -36,6 +36,7 @@ Groups:
 | 16 | M | Size caps and clamps: `RATIO_MAX_DATA`, `sys::count` | ~0 (est.) | `sys/driver.h`, `src/sys.rt:486` |
 | 17 | P | Push before insert (`Slab::vacancy`) | ~0 (est.) | `src/runtime.rt:568` |
 | 18 | P | `prove!`s, `expect`s and ghost turns | 0: ghost state takes no room | `src/op.rt`, `src/task.rt` |
+| 19 | M | Windows: the IOCP router takes the global `table_lock` per batch of completions | one lock per batch of up to 64 on every completion's path (not measured) | `route` in `sys/iocp.c` |
 
 Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) saves work; at most one searching worker (`Idle::searching`) and the fairness interval are tokio's throughput choices, and were part of the scheduler fix that made 28 workers 5.8× faster; cancels going to the submitting ring are required by io_uring.
 
@@ -121,6 +122,15 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `sys/driver.h` (`RATIO_MAX_DATA`), `ratio_driver_push`, `src/sys.rt:486` `count`.
 - **To reverse:** raise the cap up to `UINT32_MAX`; keep the clamps.
 - **In other languages:** a slice-checked language does the clamp anyway.
+
+### 19. Windows: the IOCP router under the table lock
+
+- **What:** every completion on Windows passes the router thread (`sys/CONTRACT.md`, "IOCP"), which takes the process-wide `table_lock` for each batch of up to 64 packets it dequeues from the shared port, to look up each op's driver and repost to its port. Every worker's open, close, notify, CLOSE and `ratio_close` contend for the same lock.
+- **Protects against:** reposting to a driver's port that a close is freeing, freeing a record its driver still links, and missing a packet at close: `backend_close` runs under the lock, so it sees every packet already reposted to its port and every record on its pending stack, and the router sees the driver gone before it touches it.
+- **Cost:** not measured: a lock and unlock per batch, on the single router thread that every worker's completions share, plus waits behind other holders.
+- **Where:** `route` in `sys/iocp.c` (`lock_table()` around the batch).
+- **To reverse:** look drivers up without the lock (an entry per driver with an atomic serial or a reference count), and make close wait out the router (a router-side epoch the close waits for, or a per-driver count of packets in transit) before it frees the port and the records. Must hold: no repost to a freed port, no free of a record still linked, no packet left behind at close.
+- **In other languages:** the same with any shared-port design; per-driver ports avoid the router but break moving sockets between workers.
 
 ## Correctness and liveness
 

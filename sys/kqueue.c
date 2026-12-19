@@ -190,8 +190,15 @@ static void watch(struct ratio_driver *d, uint32_t i) {
     struct watch *w = &d->watches[o->fd][side];
     o->phase = WATCHING;
     o->next = NONE;
-    if (w->tail == NONE) w->head = i;
-    else d->ops[w->tail].next = i;
+    // An empty list registers again: its filter may be armed in name only, left by a cancel
+    // that emptied it, after which the fd was closed (and the knote with it) and the number
+    // reused. EV_ADD on a live knote just re-arms it.
+    if (w->tail == NONE) {
+        w->head = i;
+        w->armed = 0;
+    } else {
+        d->ops[w->tail].next = i;
+    }
     w->tail = i;
     arm(d, (uint32_t)o->fd, side);
 }
@@ -269,12 +276,12 @@ static int32_t attempt(struct ratio_driver *d, uint32_t i, const struct kevent *
     case RATIO_CLOSE:
         if (close(o->fd) < 0) return error_of(errno);
         // kqueue dropped the fd's filters with it: its ops would wait forever, or run on
-        // whatever file reuses the number.
+        // whatever file reuses the number. They are cut off, as io_uring cancels (CONTRACT.md §10).
         for (int side = 0; side < 2 && (uint32_t)o->fd < d->watches_cap; side++) {
             struct watch *w = &d->watches[o->fd][side];
             for (uint32_t k = w->head; k != NONE; k = w->head) {
                 drop(d, w, k);
-                finish(d, k, -RATIO_EBADF);
+                finish(d, k, -RATIO_ECANCELED);
             }
             w->armed = 0;
         }

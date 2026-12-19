@@ -52,8 +52,30 @@ static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t 
     }
 }
 
+// Waits and reaps until every user in 1 ..= n has completed, or with `any` one of them,
+// storing results by user (results[user]; NOT_YET until then) and taking each one's data
+// into `out`.
+#define NOT_YET INT32_MIN
+static void until(int64_t d, int32_t *results, int n, int any, void *out, size_t out_len) {
+    for (;;) {
+        int left = 0;
+        for (int u = 1; u <= n; u++) left += results[u] == NOT_YET;
+        if (left == 0 || (any && left < n)) return;
+        ratio_driver_wait(d, 1);
+        struct ratio_done done[8];
+        int got = ratio_driver_reap(d, done, 8);
+        for (int k = 0; k < got; k++) {
+            CHECK("completion names a pushed op", done[k].user >= 1 && done[k].user <= (uint64_t)n, 1);
+            if (done[k].user < 1 || done[k].user > (uint64_t)n) continue;
+            results[done[k].user] = done[k].result;
+            ratio_driver_take(d, done[k].user, out, out_len);
+        }
+    }
+}
+
 static int pipe_fds[2];
 static const int64_t ONE_MS[2] = {0, 1000000};
+static const int64_t ONE_S[2] = {1, 0};
 // Bytes of an earlier op that a reused buffer still holds; filled by single_ops.
 static char secret[1000];
 
@@ -317,6 +339,79 @@ static void tcp_round_trip(int64_t d) {
     for (int i = 0; i < 3; i++) CHECK("close", results[i], 0);
 }
 
+// An op in flight on an fd that a CLOSE closes is cut off with -ECANCELED: at the CLOSE
+// ([kqueue], [iocp]), or, as [uring] keeps it on the open file, once the CANCEL pushed after
+// the CLOSE finds it (0). A CANCEL that finds it gone gives -ENOENT (CONTRACT.md §10).
+static void close_cuts_off(int64_t d) {
+    static const struct {
+        const char *name;
+        struct ratio_op op; // user 1, on a socket with nothing to read
+    } rows[] = {
+        {"recv cut off by close", {.user = 1, .opcode = RATIO_RECV, .len = 8}},
+        {"readable cut off by close", {.user = 1, .opcode = RATIO_READABLE}},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        int pair[2];
+        CHECK("socket pair", t_socketpair(pair), 0);
+        struct ratio_op ops[3] = {
+            rows[i].op,
+            {.user = 2, .opcode = RATIO_CLOSE, .fd = pair[0]},
+            {.user = 3, .opcode = RATIO_CANCEL, .addr = 1},
+        };
+        ops[0].fd = pair[0];
+        CHECK(rows[i].name, ratio_driver_push(d, &ops[0], NULL, 0), 0);
+        ratio_driver_wait(d, 0);
+        CHECK(rows[i].name, ratio_driver_push(d, &ops[1], NULL, 0), 0);
+        CHECK(rows[i].name, ratio_driver_push(d, &ops[2], NULL, 0), 0);
+        int32_t results[4] = {0, NOT_YET, NOT_YET, NOT_YET};
+        until(d, results, 3, 0, NULL, 0);
+        CHECK(rows[i].name, results[1], -RATIO_ECANCELED);
+        CHECK(rows[i].name, results[2], 0);
+        CHECK(rows[i].name, results[3] == 0 || results[3] == -RATIO_ENOENT, 1);
+        t_close(pair[1]);
+    }
+}
+
+// An fd number that ratio_close freed and a new socket took: an op on the new socket waits
+// and completes with its own bytes. [kqueue]: a cancel that emptied the old fd's list left
+// its filter marked armed, and the close dropped the knote; the new op must register again.
+// A one-second TIMEOUT (user 2) ends the wait if the op never wakes.
+static void reused_fd(int64_t d) {
+    int old[2], fresh[2];
+    CHECK("socket pair", t_socketpair(old), 0);
+    struct ratio_op recv = {.user = 1, .opcode = RATIO_RECV, .fd = old[0], .len = 8};
+    struct ratio_op guard = {.user = 2, .opcode = RATIO_TIMEOUT};
+    struct ratio_op cancels[2] = {{.user = 3, .opcode = RATIO_CANCEL, .addr = 1}, {.user = 4, .opcode = RATIO_CANCEL, .addr = 2}};
+    CHECK("recv on the old socket", ratio_driver_push(d, &recv, NULL, 0), 0);
+    ratio_driver_wait(d, 0);
+    CHECK("cancel it", ratio_driver_push(d, &cancels[0], NULL, 0), 0);
+    int32_t results[5] = {0, NOT_YET, 0, NOT_YET, 0};
+    until(d, results, 3, 0, NULL, 0);
+    CHECK("old recv cancelled", results[1], -RATIO_ECANCELED);
+    int number = old[0];
+    CHECK("ratio_close the old socket", ratio_close(old[0]), 0);
+    t_close(old[1]);
+    CHECK("socket pair", t_socketpair(fresh), 0);
+    fresh[0] = t_renumber(fresh[0], number);
+    CHECK("new socket", fresh[0] >= 0, 1);
+
+    recv.fd = fresh[0];
+    char got[8] = {0};
+    CHECK("recv on the new socket", ratio_driver_push(d, &recv, NULL, 0), 0);
+    CHECK("guard", ratio_driver_push(d, &guard, (const uint8_t *)ONE_S, sizeof ONE_S), 0);
+    ratio_driver_wait(d, 0);
+    CHECK("write to the new socket", t_write(fresh[1], "hello", 5), 5);
+    for (int u = 1; u <= 4; u++) results[u] = u <= 2 ? NOT_YET : 0;
+    until(d, results, 2, 1, got, sizeof got);
+    for (int k = 0; k < 2; k++) CHECK("cancel what is left", ratio_driver_push(d, &cancels[k], NULL, 0), 0);
+    results[3] = results[4] = NOT_YET;
+    until(d, results, 4, 0, got, sizeof got);
+    CHECK("recv on a reused number", results[1], 5);
+    CHECK("recv gets the new socket's bytes", memcmp(got, "hello", 5), 0);
+    t_close(fresh[0]);
+    t_close(fresh[1]);
+}
+
 static void *notify_later(void *driver) {
     usleep(20000);
     ratio_driver_notify(*(int64_t *)driver);
@@ -564,17 +659,76 @@ static void uring_only(void) {
 static void uring_only(void) {}
 #endif
 
+// ---- IOCP only -----------------------------------------------------------------------
+// Through the hooks iocp.c has in test builds (RATIO_TEST_HOOKS, sys/Makefile). Runs before
+// main opens any other driver, so each row's driver is the only one: its open starts the
+// router and its close stops it, so a DLL can unload. A WRITE of one byte to the pipe goes
+// through the router; a row may make its repost fail, then reap it, cancel it (once the
+// router had it) or close the driver over it. Each would read a freed record if the router
+// freed one still in the driver's list.
+#ifdef _WIN32
+extern long ratio_test_failed_reposts;
+extern DWORD ratio_test_router;
+
+static void iocp_only(void) {
+    enum then { REAP, CANCEL, CLOSE };
+    static const struct {
+        const char *name;
+        long failed_reposts;
+        enum then then;
+        int32_t cancel; // the CANCEL's result, for CANCEL
+    } rows[] = {
+        {"router starts and stops", 0, REAP, 0},
+        {"a failed repost still completes", 1, REAP, 0},
+        {"cancel after a failed repost", 1, CANCEL, -RATIO_ENOENT},
+        {"close after a failed repost", 1, CLOSE, 0},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        __atomic_store_n(&ratio_test_router, 0, __ATOMIC_RELAXED);
+        int64_t d = ratio_driver_open(8);
+        DWORD router = __atomic_load_n(&ratio_test_router, __ATOMIC_RELAXED);
+        CHECK(rows[i].name, router != 0, 1);
+        __atomic_store_n(&ratio_test_failed_reposts, rows[i].failed_reposts, __ATOMIC_RELAXED);
+        struct ratio_op ops[2] = {
+            {.user = 1, .opcode = RATIO_WRITE, .fd = pipe_fds[1], .offset = -1},
+            {.user = 2, .opcode = RATIO_CANCEL, .addr = 1},
+        };
+        CHECK(rows[i].name, ratio_driver_push(d, &ops[0], (const uint8_t *)"x", 1), 0);
+        ratio_driver_wait(d, 0);
+        Sleep(100); // the write's completion reaches the router
+        if (rows[i].then == CANCEL) CHECK(rows[i].name, ratio_driver_push(d, &ops[1], NULL, 0), 0);
+        int32_t results[3] = {0, NOT_YET, rows[i].then == CANCEL ? NOT_YET : 0};
+        if (rows[i].then != CLOSE) until(d, results, 2, 0, NULL, 0);
+        if (rows[i].then != CLOSE) CHECK(rows[i].name, results[1], 1);
+        if (rows[i].then == CANCEL) CHECK(rows[i].name, results[2], rows[i].cancel);
+        CHECK("the failed reposts were made", __atomic_load_n(&ratio_test_failed_reposts, __ATOMIC_RELAXED), 0);
+        CHECK(rows[i].name, ratio_driver_close(d), 0);
+        char byte;
+        CHECK("the write reached the pipe", t_read(pipe_fds[0], &byte, 1), 1);
+        // The last close stops the router: its thread exits (or has, and its id names none).
+        HANDLE thread = OpenThread(SYNCHRONIZE, FALSE, router);
+        CHECK(rows[i].name, !thread || WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0, 1);
+        if (thread) CloseHandle(thread);
+    }
+}
+#else
+static void iocp_only(void) {}
+#endif
+
 int main(void) {
     t_init();
     CHECK("version", ratio_driver_version(), RATIO_DRIVER_VERSION_MAJOR << 16 | RATIO_DRIVER_VERSION_MINOR);
+    CHECK("pipe", t_pipe(pipe_fds), 0);
+    iocp_only();
     int64_t d = ratio_driver_open(8);
     CHECK("open", d >= 0, 1);
-    CHECK("pipe", t_pipe(pipe_fds), 0);
     single_ops(d);
     rejects(d);
     owns_data(d);
     unwatched_beside_slot_zero(d);
     tcp_round_trip(d);
+    close_cuts_off(d);
+    reused_fd(d);
     notify_wakes_wait(d);
     handles(d);
     driver_fds();
