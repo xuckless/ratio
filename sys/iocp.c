@@ -42,6 +42,9 @@ NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BL
 #ifndef WSA_FLAG_NO_HANDLE_INHERIT
 #define WSA_FLAG_NO_HANDLE_INHERIT 0x80
 #endif
+#ifndef STATUS_BUFFER_OVERFLOW
+#define STATUS_BUFFER_OVERFLOW ((NTSTATUS)0x80000005L)
+#endif
 #ifndef SIO_BASE_HANDLE
 #define SIO_BASE_HANDLE _WSAIOR(IOC_WS2, 34)
 #endif
@@ -137,6 +140,8 @@ static const int32_t AT_END[RATIO_OPCODES] = {
     [RATIO_TIMEOUT] = END_FAILS,
     [RATIO_CANCEL] = END_FAILS,
     [RATIO_READABLE] = 1,
+    [RATIO_SENDTO] = END_FAILS,
+    [RATIO_RECVFROM] = 0,
 };
 
 // The most queued ops a driver takes, as io_uring's limit.
@@ -146,6 +151,7 @@ static const int32_t AT_END[RATIO_OPCODES] = {
 // documented way to wait on a completion port for a socket to be readable.
 #define IOCTL_AFD_POLL 0x00012024
 #define AFD_POLL_RECEIVE 0x0001
+#define AFD_POLL_SEND 0x0004
 #define AFD_POLL_DISCONNECT 0x0008
 #define AFD_POLL_ABORT 0x0010
 #define AFD_POLL_LOCAL_CLOSE 0x0020
@@ -153,6 +159,8 @@ static const int32_t AT_END[RATIO_OPCODES] = {
 #define AFD_POLL_CONNECT_FAIL 0x0100
 // POLLIN's meaning: data, a connection waiting, or a hang-up.
 #define AFD_READABLE (AFD_POLL_RECEIVE | AFD_POLL_DISCONNECT | AFD_POLL_ABORT | AFD_POLL_ACCEPT | AFD_POLL_CONNECT_FAIL)
+// A connect's end: connected (the socket can send), or failed.
+#define AFD_CONNECTED (AFD_POLL_SEND | AFD_POLL_CONNECT_FAIL | AFD_POLL_ABORT)
 
 struct afd_poll {
     LARGE_INTEGER timeout;
@@ -302,6 +310,10 @@ static BOOL CALLBACK start_winsock(INIT_ONCE *once, void *param, void **context)
 
 static int winsock(void) {
     return InitOnceExecuteOnce(&winsock_once, start_winsock, NULL, NULL);
+}
+
+int sockets_ready(void) {
+    return winsock();
 }
 
 static int64_t now_ns(void) {
@@ -569,9 +581,29 @@ static int32_t started(uint32_t opcode, NTSTATUS status) {
     return NT_ERROR(status) ? failed(opcode, RtlNtStatusToDosError(status)) : STARTED;
 }
 
-// A Winsock call's outcome: Winsock queues no packet for a call that fails at once.
+// A Winsock call's outcome: Winsock queues no packet for a call that fails at once, but
+// for WSAEMSGSIZE, a datagram truncated at once: that is NT's warning
+// STATUS_BUFFER_OVERFLOW, and its packet comes as any warning's does.
 static int32_t wsa_started(uint32_t opcode, int ok) {
-    return ok || WSAGetLastError() == WSA_IO_PENDING ? STARTED : failed(opcode, (DWORD)WSAGetLastError());
+    int e = ok ? 0 : WSAGetLastError();
+    return ok || e == WSA_IO_PENDING || (e == WSAEMSGSIZE && opcode == RATIO_RECVFROM) ? STARTED : failed(opcode, (DWORD)e);
+}
+
+// Polls socket `s` through AFD for `events` (and its local close), as READABLE and a Unix
+// CONNECT wait: STARTED, or the op's result, or -ENOTSOCK if `s` has no AFD base handle.
+static int32_t afd_poll(struct io *io, SOCKET s, ULONG events) {
+    SOCKET base;
+    DWORD n;
+    if (WSAIoctl(s, SIO_BASE_HANDLE, NULL, 0, &base, sizeof base, &n, NULL, NULL) != 0) return -RATIO_ENOTSOCK;
+    HANDLE device = afd_device();
+    if (!device) return -RATIO_ENOSYS;
+    io->afd = 1;
+    io->handle = device;
+    io->poll = (struct afd_poll){.timeout.QuadPart = INT64_MAX, .handles = 1};
+    io->poll.handle[0].handle = (HANDLE)base;
+    io->poll.handle[0].events = events | AFD_POLL_LOCAL_CLOSE;
+    return started(io->opcode, NtDeviceIoControlFile(device, NULL, NULL, &io->ov, (IO_STATUS_BLOCK *)&io->ov.Internal,
+                                                     IOCTL_AFD_POLL, &io->poll, sizeof io->poll, &io->poll, sizeof io->poll));
 }
 
 // Starts an op as overlapped I/O. Returns STARTED, after which exactly one packet for it
@@ -582,23 +614,10 @@ static int32_t overlap(struct io *io, int32_t fd, uint64_t offset) {
     io->handle = h;
     SOCKET s = (SOCKET)h;
     int32_t r;
-    DWORD n;
     switch (io->opcode) {
     case RATIO_READABLE: {
         // A socket's readiness comes from AFD; any other handle's from a zero-byte read.
-        SOCKET base;
-        if (WSAIoctl(s, SIO_BASE_HANDLE, NULL, 0, &base, sizeof base, &n, NULL, NULL) == 0) {
-            HANDLE device = afd_device();
-            if (!device) return -RATIO_ENOSYS;
-            io->afd = 1;
-            io->handle = device;
-            io->poll = (struct afd_poll){.timeout.QuadPart = INT64_MAX, .handles = 1};
-            io->poll.handle[0].handle = (HANDLE)base;
-            io->poll.handle[0].events = AFD_READABLE | AFD_POLL_LOCAL_CLOSE;
-            return started(io->opcode, NtDeviceIoControlFile(device, NULL, NULL, &io->ov, (IO_STATUS_BLOCK *)&io->ov.Internal,
-                                                             IOCTL_AFD_POLL, &io->poll, sizeof io->poll, &io->poll,
-                                                             sizeof io->poll));
-        }
+        if ((r = afd_poll(io, s, AFD_READABLE)) != -RATIO_ENOTSOCK) return r;
     }
     // fall through
     case RATIO_READ:
@@ -628,9 +647,35 @@ static int32_t overlap(struct io *io, int32_t fd, uint64_t offset) {
         io->buf = (WSABUF){(ULONG)io->len, (char *)io->bytes};
         return wsa_started(io->opcode, (io->opcode == RATIO_RECV ? WSARecv(s, &io->buf, 1, NULL, &io->flags, &io->ov, NULL)
                                                                  : WSASend(s, &io->buf, 1, NULL, 0, &io->ov, NULL)) == 0);
-    case RATIO_CONNECT: {
-        if (io->len < sizeof(ADDRESS_FAMILY)) return -RATIO_EINVAL;
+    case RATIO_SENDTO:
+    case RATIO_RECVFROM: {
+        // The head's sockaddr and its length stay put until the packet comes.
+        struct head *head = (struct head *)io->bytes;
         if ((r = bind_port(h))) return r;
+        io->buf = (WSABUF){(ULONG)io->len, (char *)io->bytes + sizeof *head};
+        struct sockaddr *addr = (struct sockaddr *)head->addr;
+        return wsa_started(io->opcode, (io->opcode == RATIO_SENDTO
+                                            ? WSASendTo(s, &io->buf, 1, NULL, 0, addr, head->addr_len, &io->ov, NULL)
+                                            : WSARecvFrom(s, &io->buf, 1, NULL, &io->flags, addr, (INT *)&head->addr_len, &io->ov, NULL)) == 0);
+    }
+    case RATIO_CONNECT: {
+        if ((r = bind_port(h))) return r;
+        // ConnectEx is TCP's: a Unix socket connects non-blocking, as mio does, and waits
+        // through AFD until it can send (connected) or the connect failed. Only a Unix
+        // socket's mode is touched: it ends blocking, as ratio_socket makes it. A Unix
+        // address on another socket fails, as connect(2) fails it on Linux.
+        if (((struct sockaddr *)io->bytes)->sa_family == AF_UNIX) {
+            WSAPROTOCOL_INFOW info;
+            int info_len = sizeof info;
+            if (getsockopt(s, SOL_SOCKET, SO_PROTOCOL_INFOW, (char *)&info, &info_len) != 0) return error_of(WSAGetLastError());
+            if (info.iAddressFamily != AF_UNIX) return -RATIO_EAFNOSUPPORT;
+            u_long on = 1, off = 0;
+            if (ioctlsocket(s, FIONBIO, &on) != 0) return error_of(WSAGetLastError());
+            int e = connect(s, (struct sockaddr *)io->bytes, (int)io->len) == 0 ? 0 : WSAGetLastError();
+            ioctlsocket(s, FIONBIO, &off);
+            if (e != WSAEWOULDBLOCK) return e ? error_of(e) : 0;
+            return afd_poll(io, s, AFD_CONNECTED);
+        }
         // ConnectEx wants a bound socket: bind it to any address of the family, unless it is.
         struct sockaddr_storage any = {.ss_family = ((struct sockaddr *)io->bytes)->sa_family};
         int any_len = any.ss_family == AF_INET6 ? (int)sizeof(struct sockaddr_in6) : (int)sizeof(struct sockaddr_in);
@@ -651,9 +696,23 @@ static int32_t outcome(struct io *io, DWORD bytes) {
         // by it, -ECANCELED like any op a CLOSE cuts off (CONTRACT.md §10).
         if (!io->afd) return 1;
         return io->poll.handle[0].events & AFD_READABLE ? (int32_t)(io->poll.handle[0].events & AFD_READABLE) : -RATIO_ECANCELED;
-    case RATIO_CONNECT:
-        setsockopt((SOCKET)io->handle, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0);
-        return 0;
+    case RATIO_CONNECT: {
+        if (!io->afd) {
+            setsockopt((SOCKET)io->handle, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0);
+            return 0;
+        }
+        // A Unix connect's poll: connected, failed (the socket's error), or cut off.
+        ULONG events = io->poll.handle[0].events;
+        int err = 0, len = sizeof err;
+        if (events & AFD_POLL_SEND) return 0;
+        if (!(events & AFD_CONNECTED)) return -RATIO_ECANCELED;
+        getsockopt((SOCKET)handle_of(io->fd), SOL_SOCKET, SO_ERROR, (char *)&err, &len);
+        return err ? error_of(err) : -RATIO_ECONNREFUSED;
+    }
+    case RATIO_RECVFROM:
+        // A datagram longer than the buffer ends with NT's warning, its head received.
+        ((struct head *)io->bytes)->flags = status == STATUS_BUFFER_OVERFLOW ? RATIO_MSG_TRUNC : 0;
+        return (int32_t)bytes;
     default:
         return (int32_t)bytes;
     }
@@ -866,38 +925,4 @@ int ratio_close(int32_t fd) {
     int result = any_driver_fd(fd) ? -RATIO_EBADF : close_fd(fd);
     unlock_table();
     return result;
-}
-
-int ratio_tcp_socket(void) {
-    if (!winsock()) return -RATIO_ENOSYS;
-    SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
-    if (s == INVALID_SOCKET) return error_of(WSAGetLastError());
-    if ((uintptr_t)s > INT32_MAX) {
-        closesocket(s);
-        return -RATIO_EMFILE;
-    }
-    return (int)s;
-}
-
-// No SO_REUSEADDR: on Windows it lets another socket take the port, and Windows binds over
-// TIME_WAIT without it.
-int ratio_tcp_listen(uint32_t ip, uint16_t port, int32_t backlog) {
-    int fd = ratio_tcp_socket();
-    if (fd < 0) return fd;
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(ip)};
-    if (bind((SOCKET)fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen((SOCKET)fd, backlog) != 0) {
-        int err = error_of(WSAGetLastError());
-        closesocket((SOCKET)fd);
-        return err;
-    }
-    return fd;
-}
-
-int ratio_local_port(int32_t fd) {
-    if (!winsock()) return -RATIO_ENOSYS;
-    HANDLE h = handle_of(fd);
-    if (!h) return -RATIO_EBADF;
-    struct sockaddr_in addr;
-    int len = sizeof addr;
-    return getsockname((SOCKET)h, (struct sockaddr *)&addr, &len) != 0 ? error_of(WSAGetLastError()) : ntohs(addr.sin_port);
 }

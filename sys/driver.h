@@ -34,8 +34,8 @@
 
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
-#define RATIO_DRIVER_VERSION_MAJOR 1
-#define RATIO_DRIVER_VERSION_MINOR 1
+#define RATIO_DRIVER_VERSION_MAJOR 2
+#define RATIO_DRIVER_VERSION_MINOR 0
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -92,24 +92,62 @@ enum ratio_error { RATIO_ERRORS(RATIO_ERROR_VALUE) };
 uint32_t ratio_driver_version(void);
 
 // What to do, and which ratio_op fields and data each opcode reads. `data`
-// is push's byte slice. Add an opcode as a row here and in uring.c's OPS.
+// is push's byte slice; "an address" is a struct ratio_addr (below), never an OS
+// sockaddr. Add an opcode as a row here and in each backend's table.
 enum ratio_opcode {
     RATIO_NOP = 0,       // -
     RATIO_READ = 1,      // fd, len (bytes to read), offset (-1 = current position); output
     RATIO_WRITE = 2,     // fd, data, offset (-1 = current position)
     RATIO_ACCEPT = 3,    // fd (listener); result is the new fd, or -EAGAIN at once if none waits
-    RATIO_CONNECT = 4,   // fd, data (a sockaddr)
+    RATIO_CONNECT = 4,   // fd, data (exactly an address)
     RATIO_RECV = 5,      // fd, len (bytes to receive); output
     RATIO_SEND = 6,      // fd, data
     RATIO_CLOSE = 7,     // fd
     RATIO_TIMEOUT = 8,   // data (16 bytes: seconds, nanoseconds; i64 each); result is -ETIME when it fires
     RATIO_CANCEL = 9,    // addr (user value of the op to cancel; while an op with data holds it, that op)
     RATIO_READABLE = 10, // fd; completes when the fd has data or a connection waiting
-    RATIO_OPCODES = 11,
+    RATIO_SENDTO = 11,   // fd, data (the datagram's bytes, then an address: the destination)
+    RATIO_RECVFROM = 12, // fd, len (bytes to receive); output, and the sender, for take_msg
+    RATIO_OPCODES = 13,
 };
 
-// The most bytes one op may carry in or out.
+// The most bytes one op may carry in or out. SENDTO and RECVFROM carry 256 fewer: the
+// driver keeps the peer's address beside their bytes.
 #define RATIO_MAX_DATA (64u << 20)
+#define RATIO_MAX_DATAGRAM (RATIO_MAX_DATA - 256u)
+
+// A socket address, the same on every OS: the driver converts it to and from the OS's
+// sockaddr, so no sockaddr layout reaches a binding. Addresses cross the ABI as bytes
+// with their length (push's data, the helpers' `addr, addr_len`), which must be exactly
+// sizeof(struct ratio_addr) where one is read.
+enum ratio_family {
+    RATIO_AF_NONE = 0,  // none: an unnamed sender (a Unix socket that never bound)
+    RATIO_AF_INET = 1,  // IPv4: bytes[0..4], port
+    RATIO_AF_INET6 = 2, // IPv6: bytes[0..16], port, scope
+    RATIO_AF_UNIX = 3,  // a Unix socket's path: bytes[0..len], no NUL; len 0 is unnamed
+};
+#define RATIO_PATH_MAX 108
+struct ratio_addr {
+    uint16_t family; // RATIO_AF_*
+    uint16_t port;   // INET, INET6: host byte order
+    uint32_t scope;  // INET6: the scope id (an interface index); else 0
+    uint32_t len;    // UNIX: the path's length; else 0
+    uint8_t bytes[RATIO_PATH_MAX];
+};
+
+// What take_msg gives of a RECVFROM besides its bytes.
+#define RATIO_MSG_TRUNC 1u // the datagram was longer than the op's len: the rest is lost
+struct ratio_msg {
+    struct ratio_addr from; // the sender; family RATIO_AF_NONE if unnamed or the op failed
+    uint32_t flags;         // RATIO_MSG_*
+    uint32_t reserved;      // 0
+};
+
+// Socket types for the helpers.
+enum ratio_socktype {
+    RATIO_SOCK_STREAM = 1,
+    RATIO_SOCK_DGRAM = 2,
+};
 // Ops with data are keyed by `user`: its low 32 bits are below this. The driver
 // keeps two kinds of user for itself, and push refuses them for any op: UINT64_MAX,
 // and those whose low 32 bits are 2^31 plus a number below RATIO_MAX_HELD. Ops with
@@ -146,7 +184,8 @@ int ratio_driver_close(int64_t driver);
 // Queues one op, copying `data` (input ops) or allocating `op->len` bytes
 // (output ops). Returns 0, -EBUSY when the queue is full (call wait, then
 // retry), -EEXIST if an op with data already holds this user's slot, or
-// -EINVAL for an unknown opcode, bad sizes, a user the driver keeps, or data on user 0. -EBADF if
+// -EINVAL for an unknown opcode, bad sizes, a user the driver keeps, or data on user 0, or
+// -EAFNOSUPPORT for an address whose family is no RATIO_AF_* (-EINVAL for a bad path). -EBADF if
 // op->fd is one of the driver's own (its ring or its notify eventfd), for any opcode,
 // or for CLOSE, one of any live driver's.
 int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *data, size_t data_len);
@@ -157,11 +196,17 @@ int ratio_driver_push(int64_t driver, const struct ratio_op *op, const uint8_t *
 // Returns the number of ops submitted, or -RATIO_E* (-EINTR is harmless).
 int ratio_driver_wait(int64_t driver, uint32_t min_complete);
 
+// take, also giving a RECVFROM's sender and flags: for a RECVFROM, if `msg_len` is at
+// least sizeof(struct ratio_msg), writes one struct ratio_msg to `msg` (all zero if the op
+// failed). For any other op `msg` is left alone. take(d, u, out, n) is
+// take_msg(d, u, out, n, NULL, 0).
+int ratio_driver_take_msg(int64_t driver, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len);
+
 // Copies up to `cap` completions into `out` and returns how many, or -EBADF.
 int ratio_driver_reap(int64_t driver, struct ratio_done *out, size_t cap);
 
 // Frees the data of op `user`, whose completion was reaped, copying the bytes
-// that arrived into `out` first: for an output op (READ, RECV), the first
+// that arrived into `out` first: for an output op (READ, RECV, RECVFROM), the first
 // min(out_len, max(result, 0)) of its buffer; for any other, none. Never a byte
 // the op's own OS call didn't write. Returns the bytes copied (0 for input ops
 // or a NULL `out`), -ENOENT if `user` holds no data, or -EBUSY before its
@@ -171,8 +216,23 @@ int ratio_driver_take(int64_t driver, uint64_t user, uint8_t *out, size_t out_le
 // Wakes the owning thread out of ratio_driver_wait. Returns 0 or -EBADF.
 int ratio_driver_notify(int64_t driver);
 
-// Blocking socket setup; no backend runs these asynchronously yet.
-// `ip` and `port` are in host byte order. Return an fd or -RATIO_E*.
+// Blocking socket setup; no backend runs these asynchronously yet. Each socket is
+// close-on-exec and blocking; IPv6 ones are IPV6_V6ONLY. `addr` is a struct ratio_addr of
+// `addr_len` bytes. Return an fd, 0, or -RATIO_E*: -EAFNOSUPPORT for a family not
+// RATIO_AF_*, or one the OS lacks (Unix datagrams on Windows); -EINVAL for a bad length.
+// A stream socket listening on `addr` (TCP: SO_REUSEADDR but on Windows; Unix: the path,
+// which must not exist).
+int ratio_listen(const void *addr, size_t addr_len, int32_t backlog);
+// An unbound stream socket of `family`, for CONNECT.
+int ratio_socket(uint32_t family);
+// A datagram socket bound to `addr` (UDP, or Unix); a Unix address of length 0 binds nothing.
+int ratio_bind_datagram(const void *addr, size_t addr_len);
+// Sets a datagram socket's peer, at once: it then sends there with SEND, and receives only
+// from there. 0 or -RATIO_E*.
+int ratio_connect_datagram(int32_t fd, const void *addr, size_t addr_len);
+// Writes the address `fd` is bound to as a struct ratio_addr. 0 or -RATIO_E*.
+int ratio_local_addr(int32_t fd, void *addr, size_t addr_len);
+// IPv4 TCP shorthands: `ip` and `port` in host byte order.
 int ratio_tcp_listen(uint32_t ip, uint16_t port, int32_t backlog);
 int ratio_tcp_socket(void);
 // The port a socket is bound to, or -RATIO_E*.

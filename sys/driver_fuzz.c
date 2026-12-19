@@ -1,6 +1,7 @@
 // libFuzzer harness for the driver contract (CONTRACT.md): each input is a sequence of
 // calls, with any opcodes, fds, sizes, users and handles, including stale ones, while
-// another thread notifies whatever handle is current. Backend-neutral C, on POSIX or
+// another thread notifies whatever handle is current, with datagram ops and addresses
+// good and bad. Backend-neutral C, on POSIX or
 // Windows through test_os.h. Run under
 // ASan and UBSan, with leak checks off (close leaks the data of ops still in flight, by
 // design):
@@ -54,7 +55,23 @@ static const uint64_t LENS[] = {0, 1, 7, 16, 4096, 65536, RATIO_MAX_DATA, RATIO_
 // Input bytes for any input op, and room for the largest.
 static uint8_t big[RATIO_MAX_DATA + 16];
 
-#define NFDS 12
+// Addresses CONNECT and SENDTO carry, and what push gives for each: good ones, then bad.
+static struct {
+    struct ratio_addr addr;
+    int push;
+} ADDRS[] = {
+    {{.family = RATIO_AF_INET, .port = 9, .bytes = {127, 0, 0, 1}}, 0},
+    {{.family = RATIO_AF_INET6, .port = 9, .bytes = {[15] = 1}}, 0},
+    {{.family = RATIO_AF_UNIX, .len = 5, .bytes = "/nope"}, 0},
+    {{.family = RATIO_AF_INET}, 0}, // the UDP socket's own, filled in at the start
+    {{.family = RATIO_AF_UNIX, .len = 200}, -RATIO_EINVAL},
+    {{.family = 99}, -RATIO_EAFNOSUPPORT},
+    {{.family = RATIO_AF_NONE}, -RATIO_EAFNOSUPPORT},
+};
+#define NADDRS (sizeof ADDRS / sizeof *ADDRS)
+#define UDP_SELF 3
+
+#define NFDS 13
 // Opens a driver and puts the fds it opened for itself, those open after the open that
 // weren't before, into fds[at] and fds[at + 1]. A backend with one fd fills both slots
 // with it; one with more than two fails here.
@@ -145,6 +162,7 @@ static int reap(int64_t d, size_t cap, int take_all) {
 // Unblocks what the fds can, cancels the rest, and waits until every op has completed.
 static void drain(int64_t d, const int *fds) {
     for (int i = 1; i < 4; i++) t_write(fds[i], "x", 1);
+    t_write(fds[12], "x", 1);
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (int round = 0;; round++) {
@@ -193,12 +211,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     // fds: pipe read, pipe write, socket pair ends, /dev/null, all non-blocking; then bad
     // numbers; then the driver's own, which push must refuse for any op; then the other
-    // driver's, which push must refuse for CLOSE.
-    int fds[NFDS] = {-1, -1, -1, -1, -1, -1, 9999, 0x7fffffff, -1, -1, -1, -1};
+    // driver's, which push must refuse for CLOSE; then a UDP socket connected to itself.
+    int fds[NFDS] = {-1, -1, -1, -1, -1, -1, 9999, 0x7fffffff, -1, -1, -1, -1, -1};
     EXPECT(t_pipe(fds) == 0);
     EXPECT(t_socketpair(fds + 2) == 0);
     fds[4] = t_null();
     for (int i = 0; i < 5; i++) EXPECT(t_nonblock(fds[i]) == 0);
+    fds[12] = t_udp_self();
+    EXPECT(fds[12] >= 0);
+    EXPECT(ratio_local_addr(fds[12], &ADDRS[UDP_SELF].addr, sizeof ADDRS[UDP_SELF].addr) == 0);
     int64_t d = open_driver((uint32_t)next(&in, 1) % 64 + 1, fds, 8);
     __atomic_store_n(&current, d, __ATOMIC_RELAXED);
     int64_t stale = d;
@@ -224,23 +245,44 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             // A timeout of up to a millisecond, unless the input leaves garbage.
             int64_t when[2] = {0, (int64_t)(next(&in, 2) * 16)};
             memcpy(big, when, sizeof when);
+            // An address: CONNECT's whole data, the end of SENDTO's, unless the input says not.
+            int with_addr = (opcode == RATIO_CONNECT || opcode == RATIO_SENDTO) && next(&in, 1) % 4;
+            size_t a = (size_t)next(&in, 1) % NADDRS;
+            if (with_addr) {
+                size_t payload = opcode == RATIO_CONNECT ? 0 : (size_t)next(&in, 1) % 65;
+                data_len = payload + sizeof(struct ratio_addr);
+                memcpy(big + payload, &ADDRS[a].addr, sizeof ADDRS[a].addr);
+            }
             // CLOSE closes only a copy of the pipe's read end, or tries a bad fd or a driver's.
             int spare = -1;
             if (opcode == RATIO_CLOSE) op.fd = next(&in, 1) % 4 ? (spare = t_dup(fds[0])) : fds[6 + next(&in, 1) % 6];
             const uint8_t *bytes = next(&in, 1) % 8 ? big : NULL;
             int r = ratio_driver_push(d, &op, bytes, data_len);
             if (r != 0 && spare >= 0) t_close(spare);
-            int input = opcode == RATIO_WRITE || opcode == RATIO_CONNECT || opcode == RATIO_SEND || opcode == RATIO_TIMEOUT;
-            int output = opcode == RATIO_READ || opcode == RATIO_RECV;
-            int bad = opcode >= RATIO_OPCODES || USERS[u].takes == NOTHING ||
-                      ((input || output) && USERS[u].takes == DATALESS) ||
-                      (input && (data_len > RATIO_MAX_DATA || (data_len && !bytes))) ||
-                      (opcode == RATIO_TIMEOUT && data_len != 16) || (output && op.len > RATIO_MAX_DATA);
+            int input = opcode == RATIO_WRITE || opcode == RATIO_CONNECT || opcode == RATIO_SEND || opcode == RATIO_TIMEOUT ||
+                        opcode == RATIO_SENDTO;
+            int output = opcode == RATIO_READ || opcode == RATIO_RECV || opcode == RATIO_RECVFROM;
+            int msg = opcode == RATIO_SENDTO || opcode == RATIO_RECVFROM;
+            size_t addr = sizeof(struct ratio_addr), payload = opcode == RATIO_SENDTO && data_len >= addr ? data_len - addr : data_len;
+            // In push's order: what it refuses before reading the address, the address, then the rest.
+            int early = opcode >= RATIO_OPCODES || USERS[u].takes == NOTHING ||
+                        (input && (payload > (msg ? RATIO_MAX_DATAGRAM : RATIO_MAX_DATA) || (data_len && !bytes))) ||
+                        (opcode == RATIO_TIMEOUT && data_len != 16) || (output && op.len > (msg ? RATIO_MAX_DATAGRAM : RATIO_MAX_DATA)) ||
+                        (opcode == RATIO_CONNECT && data_len != addr) || (opcode == RATIO_SENDTO && data_len < addr);
+            int addressed = !early && (opcode == RATIO_CONNECT || opcode == RATIO_SENDTO);
+            struct ratio_addr sent;
+            if (addressed) memcpy(&sent, bytes + (opcode == RATIO_SENDTO ? payload : 0), sizeof sent);
+            int addr_error = !addressed ? 0 : sent.family == RATIO_AF_NONE || sent.family > RATIO_AF_UNIX ? -RATIO_EAFNOSUPPORT
+                                            : sent.family == RATIO_AF_UNIX && sent.len > 104 ? -RATIO_EINVAL : 0;
+            // A Unix path of 105 to 108 bytes is too long on the BSDs alone: the fuzzer's are 5 or 200.
+            int want = early ? -RATIO_EINVAL : addr_error ? addr_error : (input || output) && USERS[u].takes == DATALESS ? -RATIO_EINVAL : 0;
             int own = op.fd == fds[8] || op.fd == fds[9] ||
                       (opcode == RATIO_CLOSE && (op.fd == fds[10] || op.fd == fds[11]));
             EXPECT((r == -RATIO_EBADF) == own);
-            EXPECT(own || (r == -RATIO_EINVAL) == bad);
-            EXPECT(r == 0 || r == -RATIO_EBUSY || r == -RATIO_EEXIST || r == -RATIO_EINVAL || r == -RATIO_EBADF);
+            EXPECT(own || (r == -RATIO_EINVAL) == (want == -RATIO_EINVAL));
+            EXPECT(own || (r == -RATIO_EAFNOSUPPORT) == (want == -RATIO_EAFNOSUPPORT));
+            EXPECT(r == 0 || r == -RATIO_EBUSY || r == -RATIO_EEXIST || r == -RATIO_EINVAL || r == -RATIO_EBADF ||
+                   r == -RATIO_EAFNOSUPPORT);
             if (r == 0) {
                 model[u].in_flight++;
                 if (input || output) {
@@ -268,8 +310,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             int u = (int)(next(&in, 1) % NUSERS);
             uint8_t out[64];
             size_t out_len = (size_t)next(&in, 1) % (sizeof out + 1);
-            int r = ratio_driver_take(d, USERS[u].user, next(&in, 1) % 4 ? out : NULL, out_len);
+            // take_msg, now and then, with room for its msg or not.
+            // Zero is a valid msg: take_msg leaves it alone but for a RECVFROM.
+            struct ratio_msg msg = {0};
+            size_t msg_len = next(&in, 1) % 3 ? 0 : next(&in, 1) % 2 ? sizeof msg : sizeof msg - 1;
+            int r = ratio_driver_take_msg(d, USERS[u].user, next(&in, 1) % 4 ? out : NULL, out_len, msg_len ? &msg : NULL, msg_len);
             EXPECT(r == -RATIO_ENOENT || r == -RATIO_EBUSY || (r >= 0 && (size_t)r <= out_len));
+            EXPECT(r < 0 || msg_len < sizeof msg || (msg.from.family <= RATIO_AF_UNIX && msg.from.len <= RATIO_PATH_MAX && !(msg.flags & ~RATIO_MSG_TRUNC)));
             if (r >= 0) {
                 EXPECT(model[u].data != NONE);
                 model[u].data = NONE;
@@ -301,7 +348,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
         case 7: { // feed or empty the fds so ops complete
             uint8_t bytes[64] = {0};
-            int fd = fds[next(&in, 1) % 5];
+            int k = (int)(next(&in, 1) % 6);
+            int fd = fds[k == 5 ? 12 : k];
             if (next(&in, 1) % 2) t_write(fd, bytes, (size_t)next(&in, 1) % 64 + 1);
             else t_read(fd, bytes, sizeof bytes);
             break;
@@ -330,5 +378,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     EXPECT(ratio_driver_wait(other, 1) >= 0);
     EXPECT(ratio_driver_close(other) == 0);
     for (int i = 0; i < 5; i++) t_close(fds[i]);
+    t_close(fds[12]);
     return 0;
 }

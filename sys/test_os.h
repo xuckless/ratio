@@ -124,6 +124,28 @@ static inline int t_nonblock(int fd) {
     return 0;
 }
 
+// A path for a Unix socket, unique to this process and `tag`, in the temp folder.
+static inline void t_path(char *out, size_t n, const char *tag) {
+    char dir[MAX_PATH];
+    DWORD len = GetTempPathA(sizeof dir, dir);
+    snprintf(out, n, "%.*sratio-%lu-%s", (int)(len < sizeof dir ? len : 0), dir, GetCurrentProcessId(), tag);
+}
+
+static inline void t_unlink(const char *path) {
+    DeleteFileA(path);
+}
+
+// A UDP socket on loopback, connected to itself, non-blocking: t_write feeds it, t_read empties it.
+static inline int t_udp_self(void) {
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int len = sizeof addr;
+    u_long on = 1;
+    if (s == INVALID_SOCKET || bind(s, (struct sockaddr *)&addr, sizeof addr) || getsockname(s, (struct sockaddr *)&addr, &len) ||
+        connect(s, (struct sockaddr *)&addr, sizeof addr) || ioctlsocket(s, FIONBIO, &on)) return -1;
+    return (int)s;
+}
+
 static inline int t_null(void) {
     HANDLE h = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                            FILE_FLAG_OVERLAPPED, NULL);
@@ -180,6 +202,23 @@ static inline int t_nonblock(int fd) {
 
 static inline int t_null(void) {
     return open("/dev/null", O_RDWR);
+}
+
+static inline void t_path(char *out, size_t n, const char *tag) {
+    snprintf(out, n, "/tmp/ratio-%ld-%s", (long)getpid(), tag);
+}
+
+static inline void t_unlink(const char *path) {
+    unlink(path);
+}
+
+static inline int t_udp_self(void) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof addr;
+    if (s < 0 || bind(s, (struct sockaddr *)&addr, sizeof addr) || getsockname(s, (struct sockaddr *)&addr, &len) ||
+        connect(s, (struct sockaddr *)&addr, sizeof addr) || fcntl(s, F_SETFL, O_NONBLOCK)) return -1;
+    return s;
 }
 #endif
 

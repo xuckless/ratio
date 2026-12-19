@@ -6,11 +6,11 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 # libratio_driver: the OS driver as a standalone C library, with no Rattle in it.
 # The only C in ratio, and the only code that makes syscalls. CONTRACT.md specifies it.
 # The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and FreeBSD, iocp.c on
-# Windows (a mingw-w64 toolchain: iocp.c uses GNU C builtins). common.c is every backend's,
-# posix.c every one's but IOCP's.
+# Windows (a mingw-w64 toolchain: iocp.c uses GNU C builtins). common.c and socket.c are
+# every backend's, posix.c every one's but IOCP's.
 cc_library(
     name = "driver",
-    srcs = ["common.c", "common.h", "version.c"] + select(
+    srcs = ["common.c", "common.h", "socket.c", "version.c"] + select(
         {
             "@platforms//os:linux": ["uring.c", "posix.c"],
             "@platforms//os:macos": ["kqueue.c", "posix.c"],

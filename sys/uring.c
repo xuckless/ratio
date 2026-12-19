@@ -39,7 +39,17 @@ static const struct {
     // ACCEPT never waits; READABLE waits instead. ACCEPT's own wait is exclusive, and a
     // connection that lands while one is being cancelled wakes only that one (ISSUES.md, kernel 1).
     [RATIO_READABLE] = {IORING_OP_POLL_ADD, POLLIN, 0, 0},
+    [RATIO_SENDTO] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
+    [RATIO_RECVFROM] = {IORING_OP_RECVMSG, 0, 0, 0},
 };
+
+// A datagram op's msghdr and iovec, in its head's `os`, where they stay while the kernel
+// has the op: the kernel writes a RECVFROM's sender's length and its flags back into it.
+struct msg {
+    struct msghdr hdr;
+    struct iovec iov;
+};
+_Static_assert(sizeof(struct msg) <= sizeof(((struct head *)0)->os), "a head holds the msghdr");
 
 // Setup flags to try, best first. The first that the kernel takes wins;
 // the last (none) works on any kernel with IORING_FEAT_SINGLE_MMAP.
@@ -201,7 +211,17 @@ void backend_queue(struct shared *shared, const struct ratio_op *op, struct held
     switch (OPCODES[op->opcode].data) {
     case NO_DATA: break;
     case IN_LEN: case OUT_LEN: sqe->len = len; break;
-    case IN_OFF: sqe->off = len; break;
+    case IN_PEER: sqe->off = len; break;
+    // The head's msghdr names its sockaddr and the payload after it.
+    case IN_MSG: case OUT_MSG: {
+        struct head *head = (struct head *)held->bytes;
+        struct msg *m = (struct msg *)head->os;
+        m->iov = (struct iovec){held->bytes + sizeof *head, held->len};
+        m->hdr = (struct msghdr){.msg_name = head->addr, .msg_namelen = (socklen_t)head->addr_len, .msg_iov = &m->iov, .msg_iovlen = 1};
+        sqe->addr = (uint64_t)(uintptr_t)&m->hdr;
+        sqe->len = 1;
+        break;
+    }
     case IN_TIME: sqe->len = 1; sqe->off = 0; break;
     // A target that holds data is known to the kernel by its tagged user.
     case KEY:
@@ -258,7 +278,14 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
         }
         if (cqe->user_data == CUT_USER) continue;
         uint64_t user = TAGGED(cqe->user_data) ? cqe->user_data & ~DATA_TAG : cqe->user_data;
-        if (TAGGED(cqe->user_data)) reaped(&d->shared, user, cqe->res);
+        struct held *held = TAGGED(cqe->user_data) ? reaped(&d->shared, user, cqe->res) : NULL;
+        // A RECVFROM's sender and truncation, from the msghdr the kernel wrote back.
+        if (held && held->msg && held->output) {
+            struct head *head = (struct head *)held->bytes;
+            struct msg *m = (struct msg *)head->os;
+            head->addr_len = (int32_t)m->hdr.msg_namelen;
+            head->flags = m->hdr.msg_flags & MSG_TRUNC ? RATIO_MSG_TRUNC : 0;
+        }
         out[n++] = (struct ratio_done){.user = user, .result = cqe->res, .flags = cqe->flags};
     }
     __atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE);

@@ -7,11 +7,11 @@
 #
 # Sanitizers: make test OUT=build/san CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
 # Or with no make at all, on Linux:
-#   cc -std=c11 -O2 -fPIC -c uring.c common.c posix.c version.c && ar rcs libratio_driver.a *.o
+#   cc -std=c11 -O2 -fPIC -c uring.c common.c socket.c posix.c version.c && ar rcs libratio_driver.a *.o
 #
 # The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and the BSDs, iocp.c on
-# Windows (MSYS2's CLANG64 or MINGW64: clang or gcc with mingw-w64). common.c is every
-# backend's, posix.c every one's but IOCP's.
+# Windows (MSYS2's CLANG64 or MINGW64: clang or gcc with mingw-w64). common.c and socket.c
+# are every backend's, posix.c every one's but IOCP's.
 
 UNAME := $(shell uname -s)
 BACKEND_Linux := uring.c
@@ -36,7 +36,7 @@ WINDOWS := $(findstring iocp,$(BACKEND))
 FUZZ_SAN := $(if $(WINDOWS),address,fuzzer,address),undefined
 FUZZ_MAIN := $(if $(WINDOWS),fuzz_main.c)
 FUZZ_ARGS := $(if $(WINDOWS),$(FUZZ_TIME),-max_total_time=$(FUZZ_TIME) -rss_limit_mb=4096 $(OUT)/corpus)
-SRCS := $(BACKEND) common.c $(if $(WINDOWS),,posix.c) version.c
+SRCS := $(BACKEND) common.c socket.c $(if $(WINDOWS),,posix.c) version.c
 OBJS := $(SRCS:%.c=$(OUT)/%.o)
 # Windows code is always position-independent, and its libraries are named apart.
 PIC := $(if $(WINDOWS),,-fPIC)

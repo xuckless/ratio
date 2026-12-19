@@ -23,13 +23,15 @@ static int failures;
         }                                                                                         \
     } while (0)
 
-// One op with its data: `in` is copied by push, and `out` receives take's copy.
+// One op with its data: `in` is copied by push, and `out` receives take's copy, `msg`
+// (if not NULL) take_msg's.
 struct call {
     struct ratio_op op;
     const void *in;
     size_t in_len;
     void *out;
     size_t out_len;
+    struct ratio_msg *msg;
 };
 
 // Pushes the calls (users 1 .. n; 0 takes no data), waits until each has completed, takes
@@ -46,7 +48,7 @@ static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t 
         for (int i = 0; i < got; i++) {
             uint64_t k = done[i].user - 1;
             results[k] = done[i].result;
-            taken[k] = ratio_driver_take(d, done[i].user, calls[k].out, calls[k].out_len);
+            taken[k] = ratio_driver_take_msg(d, done[i].user, calls[k].out, calls[k].out_len, calls[k].msg, sizeof *calls[k].msg);
         }
         left -= got;
     }
@@ -112,7 +114,7 @@ static void single_ops(int64_t d) {
     memset(secret, 'S', sizeof secret);
     for (size_t i = 0; i < sizeof SINGLE / sizeof *SINGLE; i++) {
         memset(buffer, 0, sizeof buffer);
-        struct call call = {SINGLE[i].op, SINGLE[i].in, SINGLE[i].in_len, buffer, sizeof buffer};
+        struct call call = {SINGLE[i].op, SINGLE[i].in, SINGLE[i].in_len, buffer, sizeof buffer, NULL};
         if (call.op.opcode == RATIO_WRITE && call.op.fd == 0) call.op.fd = pipe_fds[1];
         if (call.op.opcode == RATIO_READ && call.op.fd == 0) call.op.fd = pipe_fds[0];
         int32_t result = 1 << 30, taken = 1 << 30;
@@ -277,8 +279,9 @@ static void tcp_round_trip(int64_t d) {
     int client = ratio_tcp_socket();
     CHECK("listen", listener >= 0, 1);
     CHECK("socket", client >= 0, 1);
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((uint16_t)ratio_local_port(listener)),
-                               .sin_addr.s_addr = htonl(0x7f000001)};
+    struct ratio_addr addr;
+    CHECK("listener's address", ratio_local_addr(listener, &addr, sizeof addr), 0);
+    CHECK("listener's port", addr.port, ratio_local_port(listener));
 
     struct call accept = {.op = {.opcode = RATIO_ACCEPT, .fd = listener}};
     int32_t results[4], taken[4];
@@ -356,6 +359,8 @@ static void close_cuts_off(int64_t d) {
         {"readable cut off by close", {.user = 1, .opcode = RATIO_READABLE}, 0, 1, -RATIO_ECANCELED, 0},
         {"recv done before close", {.user = 1, .opcode = RATIO_RECV, .len = 8}, 1, 1, 5, 0},
         {"failed close cuts nothing", {.user = 1, .opcode = RATIO_RECV, .len = 8}, 0, 0, -RATIO_ECANCELED, -RATIO_EBADF},
+        {"recvfrom cut off by close", {.user = 1, .opcode = RATIO_RECVFROM, .len = 8}, 0, 1, -RATIO_ECANCELED, 0},
+        {"recvfrom done before close", {.user = 1, .opcode = RATIO_RECVFROM, .len = 8}, 1, 1, 5, 0},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         int pair[2];
@@ -418,6 +423,201 @@ static void reused_fd(int64_t d) {
     CHECK("recv gets the new socket's bytes", memcmp(got, "hello", 5), 0);
     t_close(fresh[0]);
     t_close(fresh[1]);
+}
+
+// Portable addresses: loopback for each IP family, a temp path for Unix.
+static struct ratio_addr address(uint16_t family, const char *tag) {
+    struct ratio_addr a = {.family = family};
+    static const uint8_t V4[4] = {127, 0, 0, 1}, V6[16] = {[15] = 1};
+    if (family == RATIO_AF_INET) memcpy(a.bytes, V4, 4);
+    if (family == RATIO_AF_INET6) memcpy(a.bytes, V6, 16);
+    if (family == RATIO_AF_UNIX) {
+        t_path((char *)a.bytes, sizeof a.bytes, tag);
+        a.len = (uint32_t)strlen((const char *)a.bytes);
+        t_unlink((const char *)a.bytes);
+    }
+    return a;
+}
+
+static int same_addr(const struct ratio_addr *a, const struct ratio_addr *b) {
+    return a->family == b->family && a->port == b->port && a->len == b->len && memcmp(a->bytes, b->bytes, sizeof a->bytes) == 0;
+}
+
+// Whether a family is missing on this machine (no ::1, say): its rows are skipped, loudly.
+static int missing(const char *name, int r) {
+    if (r != -RATIO_EADDRNOTAVAIL && r != -RATIO_EAFNOSUPPORT) return 0;
+    fprintf(stderr, "skip %s: %d\n", name, r);
+    return 1;
+}
+
+// A datagram's bytes followed by its destination, as SENDTO takes them.
+static size_t datagram(uint8_t *out, const char *bytes, size_t n, const struct ratio_addr *to) {
+    memcpy(out, bytes, n);
+    memcpy(out + n, to, sizeof *to);
+    return n + sizeof *to;
+}
+
+// Datagram sockets of each family: two bound sockets, `a` sending to `b`. The rows run in
+// order on each family: datagram boundaries, a zero-length datagram, truncation, the
+// sender's address, a connected socket's SEND, and a RECVFROM cancelled with nothing to
+// receive. Windows has no Unix datagrams: binding one gives -EAFNOSUPPORT.
+static void datagrams(int64_t d) {
+    static const struct {
+        const char *name;
+        uint16_t family;
+        int windows; // what binding gives on Windows: 0 (a socket) or an error
+    } families[] = {
+        {"udp", RATIO_AF_INET, 0},
+        {"udp6", RATIO_AF_INET6, 0},
+        {"unix datagram", RATIO_AF_UNIX, -RATIO_EAFNOSUPPORT},
+    };
+    enum to { TO_B, CONNECTED, RECV_B };
+    static const struct {
+        const char *name;
+        enum to to;       // TO_B: SENDTO a→b; CONNECTED: SEND on a, connected to b; RECV_B: RECVFROM on b
+        const char *bytes; // what a sends
+        size_t len;       // the bytes sent, or RECVFROM's len
+        int32_t result;   // the op's result, and take's
+        uint32_t flags;   // RECVFROM's msg flags
+    } rows[] = {
+        {"first of two datagrams", TO_B, "hello", 5, 5, 0},
+        {"second of two datagrams", TO_B, "abc", 3, 3, 0},
+        {"a datagram's boundary: the first alone", RECV_B, "hello", 16, 5, 0},
+        {"a datagram's boundary: then the second", RECV_B, "abc", 16, 3, 0},
+        {"zero-length datagram", TO_B, "", 0, 0, 0},
+        {"zero-length datagram arrives", RECV_B, "", 16, 0, 0},
+        {"long datagram", TO_B, "0123456789", 10, 10, 0},
+        {"truncated: its head, flagged", RECV_B, "0123", 4, 4, RATIO_MSG_TRUNC},
+        {"send on a connected socket", CONNECTED, "ping", 4, 4, 0},
+        {"its datagram arrives", RECV_B, "ping", 16, 4, 0},
+    };
+    for (size_t f = 0; f < sizeof families / sizeof *families; f++) {
+        struct ratio_addr at[2] = {address(families[f].family, "dgram-a"), address(families[f].family, "dgram-b")};
+        int fds[2];
+        for (int k = 0; k < 2; k++) fds[k] = ratio_bind_datagram(&at[k], sizeof at[k]);
+#ifdef _WIN32
+        CHECK(families[f].name, fds[0] < 0 ? fds[0] : 0, families[f].windows);
+        if (families[f].windows) continue;
+#endif
+        if (missing(families[f].name, fds[0])) continue;
+        CHECK(families[f].name, fds[0] >= 0 && fds[1] >= 0, 1);
+        for (int k = 0; k < 2; k++) CHECK("bound address", ratio_local_addr(fds[k], &at[k], sizeof at[k]), 0);
+        for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+            uint8_t in[256], out[32] = {0};
+            struct ratio_msg msg;
+            memset(&msg, 0xff, sizeof msg);
+            struct call call = {.op = {.fd = fds[rows[i].to == RECV_B]}, .out = out, .out_len = sizeof out, .msg = &msg};
+            if (rows[i].to == RECV_B) {
+                call.op.opcode = RATIO_RECVFROM;
+                call.op.len = rows[i].len;
+            } else if (rows[i].to == TO_B) {
+                call.op.opcode = RATIO_SENDTO;
+                call.in = in;
+                call.in_len = datagram(in, rows[i].bytes, rows[i].len, &at[1]);
+            } else {
+                // The BSDs refuse SENDTO on a connected socket: it connects last.
+                CHECK("connect a datagram socket", ratio_connect_datagram(fds[0], &at[1], sizeof at[1]), 0);
+                call.op.opcode = RATIO_SEND;
+                call.in = rows[i].bytes;
+                call.in_len = rows[i].len;
+            }
+            int32_t result = 1 << 30, taken = 1 << 30;
+            run(d, &call, 1, &result, &taken);
+            char name[96];
+            snprintf(name, sizeof name, "%s, %s", families[f].name, rows[i].name);
+            CHECK(name, result, rows[i].result);
+            CHECK(name, taken, rows[i].to == RECV_B ? rows[i].result : 0);
+            // take_msg writes a msg for a RECVFROM only.
+            CHECK(name, msg.flags, rows[i].to == RECV_B ? rows[i].flags : UINT32_MAX);
+            if (rows[i].to != RECV_B) continue;
+            CHECK(name, memcmp(out, rows[i].bytes, strlen(rows[i].bytes)), 0);
+            CHECK(name, out[strlen(rows[i].bytes)], 0);
+            CHECK("the sender's address", same_addr(&msg.from, &at[0]), 1);
+        }
+        // Nothing to receive: the RECVFROM waits until cancelled, then gives no sender.
+        struct ratio_msg msg;
+        struct call cancel[2] = {
+            {.op = {.opcode = RATIO_RECVFROM, .fd = fds[1], .len = 8}, .msg = &msg},
+            {.op = {.opcode = RATIO_CANCEL, .addr = 1}},
+        };
+        int32_t results[2], taken[2];
+        run(d, cancel, 2, results, taken);
+        CHECK("cancelled recvfrom", results[0], -RATIO_ECANCELED);
+        CHECK("cancel finds the recvfrom", results[1], 0);
+        CHECK("a cancelled recvfrom names no sender", msg.from.family, RATIO_AF_NONE);
+        for (int k = 0; k < 2; k++) CHECK("close a datagram socket", ratio_close(fds[k]), 0);
+        for (int k = 0; k < 2; k++) if (at[k].family == RATIO_AF_UNIX) t_unlink((const char *)at[k].bytes);
+    }
+}
+
+// Stream sockets of each family: listen, CONNECT, ACCEPT, a round trip, and the addresses.
+static void streams(int64_t d) {
+    static const struct {
+        const char *name;
+        uint16_t family;
+    } families[] = {{"tcp", RATIO_AF_INET}, {"tcp6", RATIO_AF_INET6}, {"unix stream", RATIO_AF_UNIX}};
+    for (size_t f = 0; f < sizeof families / sizeof *families; f++) {
+        const char *name = families[f].name;
+        struct ratio_addr at = address(families[f].family, "stream");
+        int listener = ratio_listen(&at, sizeof at, 16);
+        if (missing(name, listener)) continue;
+        CHECK(name, listener >= 0, 1);
+        CHECK(name, ratio_local_addr(listener, &at, sizeof at), 0);
+        CHECK(name, at.family, families[f].family);
+        int client = ratio_socket(families[f].family);
+        CHECK(name, client >= 0, 1);
+        struct call connect = {.op = {.opcode = RATIO_CONNECT, .fd = client}, .in = &at, .in_len = sizeof at};
+        int32_t results[2], taken[2];
+        run(d, &connect, 1, results, taken);
+        CHECK(name, results[0], 0);
+        struct call accept = {.op = {.opcode = RATIO_ACCEPT, .fd = listener}};
+        run(d, &accept, 1, results, taken);
+        int server = results[0];
+        CHECK(name, server >= 0, 1);
+        char got[8] = {0};
+        struct call io[2] = {
+            {.op = {.opcode = RATIO_SEND, .fd = client}, .in = "hello", .in_len = 5},
+            {.op = {.opcode = RATIO_RECV, .fd = server, .len = sizeof got}, .out = got, .out_len = sizeof got},
+        };
+        run(d, io, 2, results, taken);
+        CHECK(name, results[1], 5);
+        CHECK(name, memcmp(got, "hello", 5), 0);
+        int fds[3] = {server, client, listener};
+        for (int k = 0; k < 3; k++) CHECK(name, ratio_close(fds[k]), 0);
+        if (at.family == RATIO_AF_UNIX) t_unlink((const char *)at.bytes);
+    }
+}
+
+// Addresses push and the helpers refuse, before any socket or op.
+static void bad_addresses(int64_t d) {
+    struct ratio_addr none = {.family = RATIO_AF_NONE}, alien = {.family = 99}, long_path = {.family = RATIO_AF_UNIX, .len = 200};
+    uint8_t in[256];
+    struct {
+        const char *name;
+        uint32_t opcode;
+        const struct ratio_addr *to;
+        size_t len; // the data's length: the address's, or a payload's and the address's
+        int want;
+    } rows[] = {
+        {"connect to no family", RATIO_CONNECT, &none, sizeof none, -RATIO_EAFNOSUPPORT},
+        {"connect to an unknown family", RATIO_CONNECT, &alien, sizeof alien, -RATIO_EAFNOSUPPORT},
+        {"connect to a path too long", RATIO_CONNECT, &long_path, sizeof long_path, -RATIO_EINVAL},
+        {"connect to a short address", RATIO_CONNECT, &alien, 16, -RATIO_EINVAL},
+        {"sendto an unknown family", RATIO_SENDTO, &alien, 3 + sizeof alien, -RATIO_EAFNOSUPPORT},
+        {"sendto with no room for an address", RATIO_SENDTO, &alien, sizeof alien - 1, -RATIO_EINVAL},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        size_t payload = rows[i].len >= sizeof(struct ratio_addr) ? rows[i].len - sizeof(struct ratio_addr) : 0;
+        memset(in, 'x', sizeof in);
+        memcpy(in + payload, rows[i].to, rows[i].len - payload < sizeof *rows[i].to ? rows[i].len - payload : sizeof *rows[i].to);
+        struct ratio_op op = {.user = 1, .opcode = rows[i].opcode, .fd = pipe_fds[1]};
+        CHECK(rows[i].name, ratio_driver_push(d, &op, in, rows[i].len), rows[i].want);
+    }
+    CHECK("recvfrom too large", ratio_driver_push(d, &(struct ratio_op){.user = 1, .opcode = RATIO_RECVFROM, .len = RATIO_MAX_DATAGRAM + 1}, NULL, 0), -RATIO_EINVAL);
+    CHECK("bind an unknown family", ratio_bind_datagram(&alien, sizeof alien), -RATIO_EAFNOSUPPORT);
+    CHECK("listen on an unknown family", ratio_listen(&alien, sizeof alien, 1), -RATIO_EAFNOSUPPORT);
+    CHECK("a socket of an unknown family", ratio_socket(99), -RATIO_EAFNOSUPPORT);
+    CHECK("bind a short address", ratio_bind_datagram(&alien, 16), -RATIO_EINVAL);
 }
 
 static void *notify_later(void *driver) {
@@ -746,6 +946,9 @@ int main(void) {
     owns_data(d);
     unwatched_beside_slot_zero(d);
     tcp_round_trip(d);
+    streams(d);
+    datagrams(d);
+    bad_addresses(d);
     close_cuts_off(d);
     reused_fd(d);
     notify_wakes_wait(d);

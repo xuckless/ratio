@@ -41,6 +41,7 @@ Errors are negative `RATIO_E*` values from `driver.h`, the same numbers on every
 | Version | Change |
 |---|---|
 | 1.0 | First version. |
+| 2.0 | CONNECT's data is a `struct ratio_addr`, not a `sockaddr` ([§3](#3-types)): no OS address layout reaches a binding. New: SENDTO and RECVFROM ([§8](#8-opcodes-and-their-data)), `take_msg`, the socket helpers for every family (IPv4, IPv6, Unix; stream and datagram), `RATIO_MAX_DATAGRAM`. A 1.x binding that never pushes CONNECT runs unchanged. |
 | 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). Errors are the `RATIO_E*` constants, Linux's numbers on every OS ([Errors](#errors)); on Linux nothing changes. |
 
 ## 3. Types
@@ -59,7 +60,16 @@ All integers are fixed-width, in the host's byte order. Layouts are C's, and bin
 | | `result` | i32 | The op's result: a count, an fd, a mask or 0, or -`RATIO_E*` ([Opcodes](#8-opcodes-and-their-data)). |
 | | `flags` | u32 | Backend-specific. [uring]: the CQE's flags. Bindings ignore it; other backends give 0. |
 
-A driver handle is an `int64_t`.
+| `struct ratio_addr` (120 bytes) | `family` | u16 | `RATIO_AF_INET` (1), `RATIO_AF_INET6` (2), `RATIO_AF_UNIX` (3), or `RATIO_AF_NONE` (0): no address, as a sender that never bound has. |
+| | `port` | u16 | INET, INET6: the port, host byte order. |
+| | `scope` | u32 | INET6: the scope id (an interface index). |
+| | `len` | u32 | UNIX: the path's length, no NUL; 0 is unnamed. At most 108 (Linux, Windows) or 104 (the BSDs); a longer one gives -EINVAL. Linux's abstract names begin with a 0 byte. |
+| | `bytes` | u8[108] | INET: the address in its first 4 bytes, network order as written; INET6: its first 16; UNIX: the path. |
+| `struct ratio_msg` (128 bytes) | `from` | `ratio_addr` | A RECVFROM's sender, from `take_msg`; family NONE if unnamed or the op failed. |
+| | `flags` | u32 | `RATIO_MSG_TRUNC` (1): the datagram was longer than the op's `len`; the rest is lost. |
+| | `reserved` | u32 | 0. |
+
+A driver handle is an `int64_t`. An address crosses the ABI as bytes with their length (push's `data`, the helpers' `addr, addr_len`), and is read only if that length is exactly 120 (CONNECT and the helpers) or at least 120 (SENDTO), so a binding can't hand a short one. The driver converts it to and from the OS's `sockaddr` (`socket.c`, every backend's), so a binding never builds one.
 
 ## 4. Handles and generations
 
@@ -75,7 +85,7 @@ A driver handle is an `int64_t`.
 | `ratio_driver_open` | any thread; that thread becomes the driver's owner | - |
 | `push`, `wait`, `reap`, `take`, `close` | the owner only | -EBADF, and nothing changes |
 | `notify` | any thread, even racing `close` | 0 on a live handle; -EBADF once closed |
-| `ratio_close`, `ratio_tcp_*`, `ratio_local_port` | any thread | - |
+| `ratio_close` and the socket helpers | any thread | - |
 
 - A driver has one owner for its life. There is no hand-off: to move work between threads, open a driver on each.
 - Ownership is a thread id unique for the life of the process, never an address or an OS thread id that may be reused: a thread that starts after the owner exits never passes the owner check (driver_test: "open on a thread that exits"). [uring]: a 64-bit id from a process-wide counter, given to each thread at its first call.
@@ -86,17 +96,17 @@ A driver handle is an `int64_t`.
 
 The driver owns all memory the OS reads or writes for an op ("held data"). The caller's buffers are touched only during `push` (input copied in) and `take` (output copied out).
 
-- An op "with data" is an input op (WRITE, CONNECT, SEND, TIMEOUT) or an output op (READ, RECV). Its held data is kept by the low 32 bits of its user ([§7](#7-users)) from push until `take`, which may free it only after the op's own completion was reaped. Until then `take` gives -EBUSY.
+- An op "with data" is an input op (WRITE, CONNECT, SEND, SENDTO, TIMEOUT) or an output op (READ, RECV, RECVFROM). Its held data is kept by the low 32 bits of its user ([§7](#7-users)) from push until `take`, which may free it only after the op's own completion was reaped. Until then `take` gives -EBUSY.
 - Input: `push` copies `data_len` bytes from `data`. The caller may reuse its buffer as soon as push returns; changes after push never reach the OS (driver_test: "bytes as pushed").
 - Output: `push` allocates `op->len` bytes. `take` copies only the bytes that arrived, `min(out_len, arrived)`, and never a byte the op's own OS call didn't write. Held buffers are reused (below) and may hold an earlier op's bytes, possibly another connection's, so a backend must never copy past `arrived`. Per opcode:
 
 | Opcode | Arrived bytes |
 |---|---|
-| `READ`, `RECV` | `min(op->len, max(result, 0))`: the count read; none on an error or a cancel |
+| `READ`, `RECV`, `RECVFROM` | `min(op->len, max(result, 0))`: the count read; none on an error or a cancel. A RECVFROM's sender is not counted: `take_msg` gives it apart, and only for an op that succeeded |
 | every other | none: input ops' data is never copied back, and no other op has output (ACCEPT asks for no peer address, so it writes none) |
 
   A new output opcode adds its row here; one whose OS call writes a length separately from its result (an ACCEPT that returns the peer's sockaddr, say) counts that length, not the result.
-- `RATIO_MAX_DATA` (64 MiB) is the most bytes one op carries in or out; more gives -EINVAL. Zero is allowed.
+- `RATIO_MAX_DATA` (64 MiB) is the most bytes one op carries in or out; more gives -EINVAL. Zero is allowed. SENDTO and RECVFROM carry at most `RATIO_MAX_DATAGRAM`, 256 bytes fewer: their held data begins with a 256-byte head, the peer as the OS's `sockaddr` and the backend's records of the call (`struct head` in `common.h`), which the OS reads or writes while it has the op.
 - Held data of ops still in flight at `close` is leaked, never freed under the OS ([§11](#11-close)).
 - Every backend (`common.c`): buffers come in power-of-two size classes from 64 bytes to 64 MiB; `take` keeps up to 4 MiB of freed ones per driver for `push` to reuse, without zeroing them: `take`'s bound on arrived bytes is what keeps their old bytes in. reap records each op's result for `take`.
 
@@ -128,13 +138,15 @@ A backend that needs no tag must still refuse the same users, so that a binding 
 | `READ` (1) | fd, len, offset | output, `len` bytes | bytes read, 0 at end of file | `IORING_OP_READ` | `pread`/`read` into the held buffer at once, with `O_NONBLOCK`; on `EAGAIN`, again at each `EVFILT_READ` | `NtReadFile`, overlapped, into the held buffer |
 | `WRITE` (2) | fd, offset | input | bytes written | `IORING_OP_WRITE` | `pwrite`/`write` at once, with `O_NONBLOCK`; on `EAGAIN`, again at each `EVFILT_WRITE` | `NtWriteFile`, overlapped |
 | `ACCEPT` (3) | fd (a listener) | none | a new fd, close-on-exec, blocking; -EAGAIN at once if no connection waits | `IORING_OP_ACCEPT`, `SOCK_CLOEXEC`, `IORING_ACCEPT_DONTWAIT` (Linux 6.10+) | `accept` on the listener, made `O_NONBLOCK` | `accept` on the listener, made non-blocking; see [below](#iocp) |
-| `CONNECT` (4) | fd | input: a `sockaddr` of `data_len` bytes | 0 | `IORING_OP_CONNECT`, the length in `off` | `connect` with `O_NONBLOCK` for the call; on `EINPROGRESS`, `SO_ERROR` at `EVFILT_WRITE` | `ConnectEx`, after binding the socket to any address |
+| `CONNECT` (4) | fd | input: exactly a `struct ratio_addr` (120 bytes), held as the OS's `sockaddr` | 0 | `IORING_OP_CONNECT`, the length in `off` | `connect` with `O_NONBLOCK` for the call; on `EINPROGRESS`, `SO_ERROR` at `EVFILT_WRITE` | `ConnectEx`, after binding the socket to any address; a Unix socket's is a non-blocking `connect` and an AFD poll ([below](#iocp)) |
 | `RECV` (5) | fd, len | output, `len` bytes | bytes received, 0 at end of stream | `IORING_OP_RECV`, flags 0 | `recv(MSG_DONTWAIT)` at once; on `EAGAIN`, again at each `EVFILT_READ` | `WSARecv`, overlapped |
 | `SEND` (6) | fd | input | bytes sent; -EPIPE, never `SIGPIPE`, on a closed peer | `IORING_OP_SEND`, `MSG_NOSIGNAL` | `send(MSG_DONTWAIT)` like RECV; `MSG_NOSIGNAL` on FreeBSD, `SO_NOSIGPIPE` on macOS | `WSASend`, overlapped |
 | `CLOSE` (7) | fd | none | 0; -EBADF for any live driver's fd ([§12](#12-the-drivers-fds)) | `IORING_OP_ASYNC_CANCEL` (`IORING_ASYNC_CANCEL_FD \| IORING_ASYNC_CANCEL_ALL`, hard-linked, its completion dropped by reap), then `IORING_OP_CLOSE` | `close` at the next wait; the fd's waiting ops complete with -ECANCELED | `closesocket`, or `CloseHandle` for a handle that is no socket, at the next wait |
 | `TIMEOUT` (8) | - | input, exactly 16 bytes: `int64_t seconds, nanoseconds` | -ETIME when it fires | `IORING_OP_TIMEOUT`, relative, `CLOCK_MONOTONIC`, count 0 | `EVFILT_TIMER`, `NOTE_NSECONDS`, one-shot | a timer list, checked by `wait`, which sleeps until the next |
 | `CANCEL` (9) | addr | none | 0 found and cancelled; -ENOENT none; -EALREADY found but already running ([§10](#10-completion-and-cancel)) | `IORING_OP_ASYNC_CANCEL` by user_data | take the target off its fd's list or delete its timer; complete it with -ECANCELED | `CancelIoEx` on the target's `OVERLAPPED` |
 | `READABLE` (10) | fd | none | > 0 once the fd has data, a connection waiting, or a hang-up | `IORING_OP_POLL_ADD`, `POLLIN`, one-shot; the result is the poll mask | `EVFILT_READ`, `EV_ONESHOT`; the result is `POLLIN`, with `POLLHUP` at end of stream | `IOCTL_AFD_POLL` on a socket, a zero-byte read on another handle; the result is AFD's event mask, or 1; see [below](#iocp) |
+| `SENDTO` (11) | fd | input: the datagram's bytes, then a `struct ratio_addr`, its destination (`data_len` ≥ 120) | bytes sent (the whole datagram, or an error) | `IORING_OP_SENDMSG`, `MSG_NOSIGNAL`, a `msghdr` in the head | `sendmsg` like SEND | `WSASendTo`, overlapped |
+| `RECVFROM` (12) | fd, len | output, `len` bytes; the sender, for `take_msg` | bytes received, at most `len`; a longer datagram's rest is lost and its `ratio_msg` says `RATIO_MSG_TRUNC` | `IORING_OP_RECVMSG`, flags 0; reap copies the `msghdr`'s `msg_namelen` and `MSG_TRUNC` into the head | `recvmsg(MSG_DONTWAIT)` like RECV, its `msg_flags` read at once | `WSARecvFrom`, overlapped; truncation is the completion's `STATUS_BUFFER_OVERFLOW` |
 
 Notes:
 
@@ -142,6 +154,8 @@ Notes:
 - **ACCEPT never waits.** Callers wait with READABLE, then ACCEPT. Every READABLE waiter wakes, so cancelling one can't strand another (ISSUES.md, kernel 1; driver_test: "other waiter wakes").
 - **TIMEOUT** is relative to the time its `wait` submitted it. A pushed TIMEOUT that is never waited on never starts. Negative seconds or nanoseconds give -EINVAL.
 - **offset** is read only by READ and WRITE, and **addr** only by CANCEL: no caller integer becomes an address (driver_test: "send ignores offset", "read ignores addr").
+- **Addresses** are converted at push: one whose family is no `RATIO_AF_*` (or NONE) refuses the push with -EAFNOSUPPORT, a Unix path too long or a CONNECT whose data is not exactly 120 bytes with -EINVAL (driver_test's `bad_addresses`). A family the OS lacks fails at the helper that makes the socket.
+- **Datagrams** keep their boundaries: one RECVFROM gets one datagram, a zero-length one included (result 0, its sender named). Truncation is never silent: the result is the bytes received and `take_msg`'s flags say `RATIO_MSG_TRUNC`. A RECVFROM on a stream socket works as RECV and names no sender. SENDTO on a connected datagram socket: Linux sends to the address given, the BSDs give -EISCONN; send with SEND there. RECV on a datagram socket truncates silently, as the OS does: use RECVFROM to know (ratio's `recv` does). driver_test's `datagrams`, per family.
 - A new opcode is one row in `driver.h`'s enum, one in each backend's table, and one here.
 
 ## 9. Functions
@@ -176,7 +190,10 @@ Queues the op; it reaches the OS at the next `wait`. Returns 0 (the op will comp
 | -EINVAL | unknown opcode (≥ `RATIO_OPCODES`) |
 | -EBADF | a CLOSE whose `fd` is any live driver's fd |
 | -EINVAL | data above `RATIO_MAX_DATA` (`data_len` for input, `len` for output); TIMEOUT's `data_len` not 16; input with `data_len` > 0 and `data` NULL |
-| -EINVAL | a reserved user ([§7](#7-users)): `UINT64_MAX` or tagged for any op; 0 or low 32 bits ≥ `RATIO_MAX_HELD` for an op with data |
+| -EINVAL | CONNECT's data not exactly 120 bytes; SENDTO's under 120; SENDTO's or RECVFROM's payload above `RATIO_MAX_DATAGRAM` |
+| -EINVAL | a reserved user ([§7](#7-users)): `UINT64_MAX` or tagged for any op |
+| -EAFNOSUPPORT, -EINVAL | CONNECT's or SENDTO's address: a family that is no `RATIO_AF_*`, or NONE; a Unix path longer than the OS takes |
+| -EINVAL | a reserved user ([§7](#7-users)): 0 or low 32 bits ≥ `RATIO_MAX_HELD` for an op with data |
 | -ENOMEM | out of memory growing the held table |
 | -EEXIST | an op with data already holds this user's slot ([§7](#7-users)) |
 | -EBUSY | the queue is full: call `wait` (which submits), then push again |
@@ -214,6 +231,10 @@ Owner only. `out` must be valid for `out_len` bytes, or NULL. Frees the held dat
 | -ENOENT | no data held under exactly this `user` (an op without data, a NOP, a slot held by another generation, or already taken) |
 | -EBUSY | the op's own completion wasn't reaped yet; nothing changes |
 
+### `int ratio_driver_take_msg(int64_t driver, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len)`
+
+`take`, which also gives a RECVFROM's sender and flags: for a RECVFROM, if `msg_len` ≥ 128, it writes one `struct ratio_msg` to `msg` (all zero if the op failed or was cancelled). For any other op, or a shorter `msg_len`, `msg` is left alone. `take(d, u, out, n)` is `take_msg(d, u, out, n, NULL, 0)`. `msg` must be valid for `msg_len` bytes, or NULL; it is written only during the call, like `out`.
+
 Taking is how data is freed. A binding takes after every reaped completion whose op had data, including failed and cancelled ones; `take` on a user that holds nothing is a cheap -ENOENT, so ratio takes after any completion it has no op for.
 
 ### `int ratio_driver_notify(int64_t driver)`
@@ -222,12 +243,16 @@ Any thread. Ends the owner's current or next `wait` ([`wait`](#int-ratio_driver_
 
 ### Socket helpers
 
-Blocking setup, on any thread; no backend runs these asynchronously. `ip` and `port` are host byte order. Each returns an fd (≥ 0) or -`RATIO_E*`.
+Blocking setup, on any thread; no backend runs these asynchronously. `addr` is a `struct ratio_addr` of `addr_len` bytes ([§3](#3-types)); `ip` and `port` are host byte order. Sockets are close-on-exec and blocking, IPv6 ones `IPV6_V6ONLY` (an IPv4 peer needs an IPv4 socket, as Windows has it by default). Each returns an fd (≥ 0), 0, or -`RATIO_E*`: -EINVAL for an `addr_len` not 120, -EAFNOSUPPORT for a family that is no `RATIO_AF_*`, or that the OS lacks.
 
 | Function | Does |
 |---|---|
-| `ratio_tcp_listen(ip, port, backlog)` | An IPv4 TCP socket, close-on-exec, `SO_REUSEADDR`, bound and listening. Port 0 picks one. |
-| `ratio_tcp_socket()` | An IPv4 TCP socket, close-on-exec, blocking. |
+| `ratio_listen(addr, addr_len, backlog)` | A stream socket bound to `addr` and listening: TCP (`SO_REUSEADDR`, but on Windows), or Unix on a path, which must not exist (-EADDRINUSE). Port 0 picks one. |
+| `ratio_socket(family)` | An unbound stream socket of the family, for CONNECT. |
+| `ratio_bind_datagram(addr, addr_len)` | A datagram socket bound to `addr`: UDP, or Unix. A Unix address of length 0 binds nothing: the socket can send but not be answered. Windows has no Unix datagrams: -EAFNOSUPPORT. [iocp]: UDP sockets have `SIO_UDP_CONNRESET` off, so an ICMP port-unreachable doesn't fail the next receive of an unconnected socket, as on POSIX. |
+| `ratio_connect_datagram(fd, addr, addr_len)` | Sets a datagram socket's peer at once (`connect(2)`, which sends nothing): SEND then goes there, and only its datagrams arrive. Returns 0. |
+| `ratio_local_addr(fd, addr, addr_len)` | Writes the address `fd` is bound to, as a `struct ratio_addr`. Returns 0. |
+| `ratio_tcp_listen(ip, port, backlog)`, `ratio_tcp_socket()` | IPv4 TCP shorthands for `ratio_listen` and `ratio_socket`. |
 | `ratio_local_port(fd)` | The port `fd` is bound to. |
 | `ratio_close(fd)` | `close(2)`, but -EBADF for any live driver's fd ([§12](#12-the-drivers-fds)). Returns 0. |
 
@@ -294,7 +319,8 @@ Bindings close every fd ratio may have seen through `ratio_close` or a pushed CL
 - **Reused numbers.** A list that goes from empty to not empty registers its filter again (`EV_ADD`, which re-arms a live knote), whatever it was before: a cancel that empties a list leaves its one-shot filter armed, and if the fd is then closed the knote goes with it, so a new file on the number would otherwise never be armed (driver_test's `reused_fd`).
 - **fds at or above 2^20** can't wait (the lists are indexed by fd, as the bitmap is): an op that would wait on one completes with -EBADF.
 - **CANCEL** finds an op with data through its held slot at once; one without data by a scan of the driver's ops in flight.
-- macOS has no `MSG_NOSIGNAL`: SEND sets `SO_NOSIGPIPE` on the socket first, a syscall per SEND. FreeBSD uses `MSG_NOSIGNAL`.
+- macOS has no `MSG_NOSIGNAL`: SEND and SENDTO set `SO_NOSIGPIPE` on the socket first, a syscall per op. FreeBSD uses `MSG_NOSIGNAL`.
+- **SENDTO, RECVFROM** are `sendmsg`/`recvmsg` on a `msghdr` built on the stack at each try, naming the head's `sockaddr` and the payload after it; a RECVFROM writes its sender's length and `MSG_TRUNC` into the head as it completes. The BSDs give -EISCONN for SENDTO on a connected socket.
 - ACCEPT gives a blocking, close-on-exec fd: `accept` then `fcntl(FD_CLOEXEC)` (macOS has no `accept4`), and clears `O_NONBLOCK`, which a BSD `accept` inherits from the listener.
 - FreeBSD's `<errno.h>` has no `ETIME`: a fired TIMEOUT gives -`RATIO_ETIME` all the same. Native errors map to `RATIO_E*` by `posix.c`'s table.
 - A wake that a `wait` with `min_complete` 0 sees is kept, and ends the next wait that would block.
@@ -311,7 +337,9 @@ Bindings close every fd ratio may have seen through `ratio_close` or a pushed CL
 - **Offsets.** Pipes and sockets ignore the offset. An overlapped file has no current position, so -1 can't mean it: a WRITE at -1 appends (`FILE_WRITE_TO_END_OF_FILE`), a READ at -1 fails with -EINVAL. Give files explicit offsets.
 - **ACCEPT** makes the listener non-blocking (`FIONBIO`) and calls `accept`: -EAGAIN when none waits. The new socket is made blocking and not inherited. `AcceptEx` would wait, which ACCEPT never does.
 - **READABLE** on a socket is `IOCTL_AFD_POLL` on an AFD device the backend opens once (`\Device\Afd\Ratio`), as wepoll, mio and libuv do, for data, a connection, a hang-up or a reset; several READABLEs on one listener all complete. On another handle it is a zero-byte read, which completes when data arrives. A poll ended only by the socket's local close gives -ECANCELED, as any op a CLOSE cuts off ([§10](#10-completion-and-cancel)).
-- **CONNECT** binds the socket to the family's any-address if it isn't bound (ConnectEx needs that), then `ConnectEx`, then `SO_UPDATE_CONNECT_CONTEXT`.
+- **CONNECT** binds the socket to the family's any-address if it isn't bound (ConnectEx needs that), then `ConnectEx`, then `SO_UPDATE_CONNECT_CONTEXT`. ConnectEx is TCP's: a Unix socket's CONNECT is a `connect` with the socket non-blocking for the call, then, if it would block, an `IOCTL_AFD_POLL` for `AFD_POLL_SEND` (connected) or `AFD_POLL_CONNECT_FAIL` (the socket's `SO_ERROR`), as mio connects. The socket is left blocking, as `ratio_socket` makes it; a Unix address on a socket of another family gives -EAFNOSUPPORT at once, as on Linux, and leaves its mode alone.
+- **Unix sockets**: stream only (Windows 10 1803 on, `afunix.h`). `ratio_bind_datagram` on a Unix address gives -EAFNOSUPPORT. ACCEPT, READABLE, RECV and SEND work on Unix streams as on TCP.
+- **SENDTO, RECVFROM** are `WSASendTo`/`WSARecvFrom`, overlapped, on the head's `sockaddr` and its length, which stay put until the packet comes. A datagram longer than the buffer completes with NT's warning `STATUS_BUFFER_OVERFLOW` (Winsock's `WSAEMSGSIZE`), its head received: RECVFROM gives the count and `RATIO_MSG_TRUNC`. A warning's packet comes even when the call fails at once with it, so an immediate `WSAEMSGSIZE` counts as started, as any warning does for `NtReadFile`.
 - **TIMEOUT** is a deadline on `QueryPerformanceCounter` in a per-driver list; `wait` fires the due ones and sleeps at most until the next. Waits are in milliseconds, rounded up.
 - **SEND** never raises a signal (Windows has none); a reset or shut-down peer gives -ECONNRESET or -EPIPE.
 - `ratio_tcp_listen` sets no `SO_REUSEADDR`: on Windows it lets another socket take the port, and Windows binds over `TIME_WAIT` without it.
@@ -347,7 +375,8 @@ The set, by who gives it:
 | `RATIO_ECANCELED` | 125 | any op's result, once cancelled |
 | `RATIO_EACCES`, `RATIO_EISDIR`, `RATIO_ENFILE`, `RATIO_EFBIG`, `RATIO_ENOSPC`, `RATIO_ESPIPE`, `RATIO_EROFS` | 13, 21, 23, 27, 28, 29, 30 | READ, WRITE, CLOSE results, socket helpers |
 | `RATIO_EPIPE` | 32 | SEND, WRITE on a closed peer or pipe |
-| `RATIO_ENOTSOCK`, `RATIO_EMSGSIZE`, `RATIO_EOPNOTSUPP`, `RATIO_EAFNOSUPPORT`, `RATIO_EADDRINUSE`, `RATIO_EADDRNOTAVAIL`, `RATIO_ENETDOWN`, `RATIO_ENETUNREACH`, `RATIO_ECONNABORTED`, `RATIO_ECONNRESET`, `RATIO_ENOBUFS`, `RATIO_EISCONN`, `RATIO_ENOTCONN`, `RATIO_ETIMEDOUT`, `RATIO_ECONNREFUSED`, `RATIO_EHOSTUNREACH`, `RATIO_EINPROGRESS` | 88, 90, 95, 97 to 101, 103 to 107, 110, 111, 113, 115 | socket op results (ACCEPT, CONNECT, RECV, SEND, READABLE) and socket helpers |
+| `RATIO_EAFNOSUPPORT` | 97 | push (an address whose family is no `RATIO_AF_*`); socket helpers (that, or a family the OS lacks: Unix datagrams on Windows) |
+| `RATIO_ENOTSOCK`, `RATIO_EMSGSIZE`, `RATIO_EOPNOTSUPP`, `RATIO_EADDRINUSE`, `RATIO_EADDRNOTAVAIL`, `RATIO_ENETDOWN`, `RATIO_ENETUNREACH`, `RATIO_ECONNABORTED`, `RATIO_ECONNRESET`, `RATIO_ENOBUFS`, `RATIO_EISCONN`, `RATIO_ENOTCONN`, `RATIO_ETIMEDOUT`, `RATIO_ECONNREFUSED`, `RATIO_EHOSTUNREACH`, `RATIO_EINPROGRESS` | 88, 90, 95, 98 to 101, 103 to 107, 110, 111, 113, 115 | socket op results (ACCEPT, CONNECT, RECV, SEND, SENDTO, RECVFROM, READABLE) and socket helpers |
 
 The per-call tables in [§9](#9-functions) list each call's own errors; op results may be any row.
 

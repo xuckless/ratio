@@ -21,13 +21,15 @@ const struct opcode OPCODES[RATIO_OPCODES] = {
     [RATIO_READ] = {OUT_LEN, 0},
     [RATIO_WRITE] = {IN_LEN, 0},
     [RATIO_ACCEPT] = {NO_DATA, 0},
-    [RATIO_CONNECT] = {IN_OFF, 0},
+    [RATIO_CONNECT] = {IN_PEER, 0},
     [RATIO_RECV] = {OUT_LEN, 0},
     [RATIO_SEND] = {IN_LEN, 0},
     [RATIO_CLOSE] = {NO_DATA, 1},
     [RATIO_TIMEOUT] = {IN_TIME, 0},
     [RATIO_CANCEL] = {KEY, 0},
     [RATIO_READABLE] = {NO_DATA, 0},
+    [RATIO_SENDTO] = {IN_MSG, 0},
+    [RATIO_RECVFROM] = {OUT_MSG, 0},
 };
 
 _Static_assert((size_t)1 << (MIN_SHIFT + CLASSES - 1) == RATIO_MAX_DATA, "the last class fits the largest op");
@@ -213,14 +215,25 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
         if (theirs) return -RATIO_EBADF;
     }
     enum data kind = OPCODES[op->opcode].data;
-    int input = kind == IN_LEN || kind == IN_OFF || kind == IN_TIME;
-    size_t len = input ? data_len : kind == OUT_LEN ? op->len : 0;
-    if (len > RATIO_MAX_DATA || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -RATIO_EINVAL;
-    if (input && len && !data) return -RATIO_EINVAL;
+    int input = kind == IN_LEN || kind == IN_PEER || kind == IN_MSG || kind == IN_TIME;
+    int output = kind == OUT_LEN || kind == OUT_MSG;
+    int msg = kind == IN_MSG || kind == OUT_MSG;
+    // The payload's length: a SENDTO's data less its address, which ends it.
+    size_t len = !input ? (output ? op->len : 0) : kind == IN_MSG && data_len >= sizeof(struct ratio_addr) ? data_len - sizeof(struct ratio_addr) : data_len;
+    if (len > (msg ? RATIO_MAX_DATAGRAM : RATIO_MAX_DATA) || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -RATIO_EINVAL;
+    if ((kind == IN_PEER && len != sizeof(struct ratio_addr)) || (kind == IN_MSG && data_len < sizeof(struct ratio_addr))) return -RATIO_EINVAL;
+    if (input && data_len && !data) return -RATIO_EINVAL;
     if (op->user == NOTIFY_USER || TAGGED(op->user)) return -RATIO_EINVAL;
+    // An address becomes the OS's sockaddr here, so a bad one refuses the push.
+    struct head head;
+    head.addr_len = sizeof head.addr;
+    if (kind == IN_PEER || kind == IN_MSG) {
+        int bad = to_sockaddr(data + (kind == IN_MSG ? len : 0), sizeof(struct ratio_addr), head.addr, &head.addr_len);
+        if (bad) return bad;
+    }
 
     struct held *held = NULL;
-    if (input || kind == OUT_LEN) {
+    if (input || output) {
         if (op->user == 0) return -RATIO_EINVAL;
         held = held_slot(d, op->user);
         if (!held) return (uint32_t)op->user >= RATIO_MAX_HELD ? -RATIO_EINVAL : -RATIO_ENOMEM;
@@ -229,7 +242,9 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
     int room = backend_room(d, op);
     if (room < 0) return room;
     if (held) {
-        unsigned k = class_of(len);
+        // CONNECT holds its sockaddr alone; a datagram op its head, then its payload.
+        size_t size = kind == IN_PEER ? (size_t)head.addr_len : len + (msg ? sizeof head : 0);
+        unsigned k = class_of(size);
         uint8_t *bytes = d->spare[k];
         if (bytes) {
             d->spare[k] = *(void **)bytes;
@@ -237,22 +252,35 @@ int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *
         } else if (!(bytes = malloc((size_t)1 << (MIN_SHIFT + k)))) {
             return -RATIO_ENOMEM;
         }
-        if (input && len) memcpy(bytes, data, len);
-        *held = (struct held){.user = op->user, .bytes = bytes, .len = len, .output = kind == OUT_LEN};
+        if (kind == IN_PEER) memcpy(bytes, head.addr, size);
+        if (msg) {
+            struct head *h = (struct head *)bytes;
+            // A RECVFROM's sockaddr names no family until the OS writes one.
+            if (kind == IN_MSG) memcpy(h->addr, head.addr, (size_t)head.addr_len);
+            else memset(h->addr, 0, 2);
+            h->addr_len = head.addr_len;
+            h->flags = 0;
+        }
+        if (input && kind != IN_PEER && len) memcpy(bytes + (msg ? sizeof head : 0), data, len);
+        *held = (struct held){.user = op->user, .bytes = bytes, .len = kind == IN_PEER ? size : len, .output = output, .msg = msg};
     }
     backend_queue(d, op, held);
     return 0;
 }
 
-void reaped(struct shared *d, uint64_t user, int32_t result) {
+struct held *reaped(struct shared *d, uint64_t user, int32_t result) {
     uint32_t index = (uint32_t)user;
-    if (index < d->held_cap && d->held[index].bytes && d->held[index].user == user) {
-        d->held[index].reaped = 1;
-        d->held[index].result = result;
-    }
+    if (index >= d->held_cap || !d->held[index].bytes || d->held[index].user != user) return NULL;
+    d->held[index].reaped = 1;
+    d->held[index].result = result;
+    return &d->held[index];
 }
 
 int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_len) {
+    return ratio_driver_take_msg(handle, user, out, out_len, NULL, 0);
+}
+
+int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len) {
     struct shared *d = owned(handle);
     if (!d) return -RATIO_EBADF;
     uint32_t index = (uint32_t)user;
@@ -263,8 +291,18 @@ int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_le
     size_t arrived = held->output && held->result > 0 ? (size_t)held->result : 0;
     if (arrived > held->len) arrived = held->len;
     size_t n = out_len < arrived ? out_len : arrived;
-    if (n && out) memcpy(out, held->bytes, n);
-    unsigned k = class_of(held->len);
+    struct head *head = held->msg ? (struct head *)held->bytes : NULL;
+    if (n && out) memcpy(out, held->bytes + (head ? sizeof *head : 0), n);
+    if (msg && msg_len >= sizeof(struct ratio_msg) && head && held->output) {
+        // The sender only of a RECVFROM that succeeded: its head holds no other op's.
+        struct ratio_msg m = {0};
+        if (held->result >= 0) {
+            from_sockaddr(head->addr, head->addr_len, &m.from);
+            m.flags = head->flags & RATIO_MSG_TRUNC;
+        }
+        memcpy(msg, &m, sizeof m);
+    }
+    unsigned k = class_of(held->len + (head ? sizeof *head : 0));
     size_t size = (size_t)1 << (MIN_SHIFT + k);
     if (d->spare_bytes + size <= SPARE_BYTES) {
         *(void **)held->bytes = d->spare[k];

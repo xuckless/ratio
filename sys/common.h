@@ -13,7 +13,10 @@
 enum data {
     NO_DATA,   // none
     IN_LEN,    // input bytes
-    IN_OFF,    // input bytes, a length the OS takes apart from the buffer (CONNECT's sockaddr)
+    IN_PEER,   // input: exactly a ratio_addr, held as the OS's sockaddr, whose length the OS
+               // takes apart from the buffer (CONNECT)
+    IN_MSG,    // input: the payload, then a ratio_addr; held as a head, then the payload (SENDTO)
+    OUT_MSG,   // output: a head, then a buffer of op->len bytes (RECVFROM)
     IN_TIME,   // exactly 16 input bytes: int64_t seconds, nanoseconds (TIMEOUT)
     OUT_LEN,   // output: a buffer of op->len bytes
     KEY,       // op->addr is a user value (CANCEL's target)
@@ -40,6 +43,24 @@ extern const struct opcode {
 #define CUT_USER DATA_TAG
 #define TAGGED(user) (((user) & DATA_TAG) && ((uint32_t)(user) & ~(uint32_t)DATA_TAG) < RATIO_MAX_HELD)
 
+// The start of the held bytes of an op with a peer (SENDTO, RECVFROM), before its payload:
+// the peer as the OS's sockaddr, and room for the backend's own records of the call, which
+// must stay put while the OS has the op. Backends write `addr_len` and `flags` of a
+// RECVFROM by the time its completion is reaped; take_msg reads them.
+struct head {
+    _Alignas(16) uint8_t addr[128]; // a sockaddr: SENDTO's destination, RECVFROM's sender
+    int32_t addr_len;               // its length; RECVFROM: the room, then the sender's
+    uint32_t flags;                 // RECVFROM: RATIO_MSG_TRUNC
+    _Alignas(16) uint8_t os[112];   // uring, kqueue: a msghdr and an iovec; iocp: unused
+};
+_Static_assert(sizeof(struct head) == RATIO_MAX_DATA - RATIO_MAX_DATAGRAM, "a head is what a datagram op gives up");
+
+// `ratio`, a struct ratio_addr of `ratio_len` bytes, as the OS's sockaddr in `addr` (128
+// bytes) with its length in *len: 0, -RATIO_EAFNOSUPPORT or -RATIO_EINVAL. And back, for a
+// sockaddr of `len` bytes, into a whole struct ratio_addr. socket.c, for every backend.
+int to_sockaddr(const void *ratio, size_t ratio_len, void *addr, int32_t *len);
+void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio);
+
 // Op buffers come in size classes: class k holds 2^(MIN_SHIFT + k) bytes, up to
 // RATIO_MAX_DATA. take keeps up to SPARE_BYTES of them per driver for push to reuse,
 // which saves a malloc and a free per op. Only ops already reaped give theirs back.
@@ -54,6 +75,7 @@ struct held {
     uint8_t *bytes; // NULL: the slot is free
     size_t len;
     int output;     // take copies bytes out
+    int msg;        // the bytes begin with a struct head (SENDTO, RECVFROM)
     int reaped;     // axiom: take frees only after the OS is done
     int32_t result; // the op's result, once reaped: an output op's count of arrived bytes
     uint32_t op;    // the backend's own name for the op holding the bytes, if it needs one
@@ -87,13 +109,17 @@ void keep_driver_fd(int fd);
 struct shared *owned(int64_t handle);
 
 // Records that the completion of the op with data under `user` was reaped with `result`,
-// so take may free its bytes. Backends call it only for that op's own completion.
-void reaped(struct shared *d, uint64_t user, int32_t result);
+// so take may free its bytes. Backends call it only for that op's own completion. Gives
+// its held slot, or NULL if none holds `user`.
+struct held *reaped(struct shared *d, uint64_t user, int32_t result);
 
 // The native error `e` (errno), as -RATIO_E* (posix.c).
 int error_of(int e);
 
 // ---- Each backend defines these. -------------------------------------------------------
+
+// Whether the OS's sockets are ready to use: [iocp] Winsock started; elsewhere always.
+int sockets_ready(void);
 
 // Under `table_lock`: a new driver for at least `entries` queued ops with its fds in
 // fds[], zeroed but for its own fields, or NULL with -RATIO_E* in *err.

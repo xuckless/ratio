@@ -20,6 +20,7 @@
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 // What an op waits for when its first try would block: its fd's filter, or a timer. Ops
@@ -32,6 +33,8 @@ static const short FILTER[RATIO_OPCODES] = {
     [RATIO_SEND] = EVFILT_WRITE,
     [RATIO_TIMEOUT] = EVFILT_TIMER,
     [RATIO_READABLE] = EVFILT_READ,
+    [RATIO_SENDTO] = EVFILT_WRITE,
+    [RATIO_RECVFROM] = EVFILT_READ,
 };
 
 // SEND never raises SIGPIPE: FreeBSD has MSG_NOSIGNAL; macOS sets SO_NOSIGPIPE first.
@@ -266,12 +269,27 @@ static int32_t attempt(struct ratio_driver *d, uint32_t i, const struct kevent *
     }
     case RATIO_RECV:
         return result(recv(o->fd, o->bytes, o->len, MSG_DONTWAIT), EAGAIN);
-    case RATIO_SEND: {
+    case RATIO_SEND:
+    case RATIO_SENDTO: {
 #ifdef SO_NOSIGPIPE
         int on = 1;
         if (!ev) setsockopt(o->fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
 #endif
-        return result(send(o->fd, o->bytes, o->len, SEND_FLAGS), EAGAIN);
+        if (o->opcode == RATIO_SEND) return result(send(o->fd, o->bytes, o->len, SEND_FLAGS), EAGAIN);
+        struct head *h = (struct head *)o->bytes;
+        struct iovec iov = {o->bytes + sizeof *h, o->len};
+        struct msghdr m = {.msg_name = h->addr, .msg_namelen = (socklen_t)h->addr_len, .msg_iov = &iov, .msg_iovlen = 1};
+        return result(sendmsg(o->fd, &m, SEND_FLAGS), EAGAIN);
+    }
+    case RATIO_RECVFROM: {
+        // The sender and truncation go to the head at once: the call is done here.
+        struct head *h = (struct head *)o->bytes;
+        struct iovec iov = {o->bytes + sizeof *h, o->len};
+        struct msghdr m = {.msg_name = h->addr, .msg_namelen = sizeof h->addr, .msg_iov = &iov, .msg_iovlen = 1};
+        ssize_t n = recvmsg(o->fd, &m, MSG_DONTWAIT);
+        h->addr_len = n < 0 ? 0 : (int32_t)m.msg_namelen;
+        h->flags = n >= 0 && (m.msg_flags & MSG_TRUNC) ? RATIO_MSG_TRUNC : 0;
+        return result(n, EAGAIN);
     }
     case RATIO_CLOSE: {
         // Only EBADF leaves no fd closed: after EINTR or EIO the number is gone too.
