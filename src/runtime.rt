@@ -855,8 +855,9 @@ fn errand(local: &Local, worker: usize, op: sys::Op)
     }
 }
 
-/// Queues a cancel on the ring of `worker`, which submitted the op. Off a worker, as when
-/// a runtime is being torn down, it does nothing: the ring's close cancels everything.
+/// Queues `op`, which nobody waits for, on the ring of `worker`: a cancel, on the ring that
+/// submitted its target, or `close`'s CLOSE. Off a worker, as when a runtime is being torn down,
+/// it does nothing: the ring's close cancels everything.
 pub fn cancel(worker: usize, op: sys::Op)
     panics_only_if { ⊥ }
 {
@@ -872,4 +873,15 @@ pub fn cancel(worker: usize, op: sys::Op)
         }
     }
     errand(local, worker, op);
+}
+
+/// Closes `fd` with a CLOSE on this worker's ring, which nobody waits for: the ring cuts the fd's
+/// own ops off first. Off a worker, at once (`ratio_close`).
+pub fn close(fd: i32) {
+    let current = try_current();
+    let Some(local) = &current.0 else {
+        sys::ratio_close(fd);
+        return;
+    };
+    cancel(local.index, sys::Op::of(sys::CLOSE, fd, 0, 0));
 }

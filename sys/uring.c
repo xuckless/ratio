@@ -16,6 +16,7 @@
 #include "common.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/io_uring.h>
 #include <poll.h>
 #include <stdlib.h>
@@ -23,13 +24,14 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 // ratio opcode -> io_uring opcode, its per-op flags, its ioprio flags, and whether
 // op->offset is a file position; where its bytes go is common.c's OPCODES. Every other SQE
 // field is 0 or the driver's own: axiom: no integer from the caller becomes an address,
-// so `off` (ACCEPT's and SEND's addr2) passes only for READ and WRITE.
+// so `off` (ACCEPT's and SEND's addr2) passes only for READ, WRITE and FTRUNCATE (its length).
 // A new opcode is one row here, one in common.c and one in driver.h.
 static const struct {
     uint8_t op;
@@ -62,7 +64,14 @@ static const struct {
     // the packet info back in.
     [RATIO_SENDMSG] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
     [RATIO_RECVMSG] = {IORING_OP_RECVMSG, 0, 0, 0},
+    // Files (2.5): the kernel runs the blocking ones in its own workers. STATX of the fd itself:
+    // an empty path, and the room as its buffer, which reap turns into a ratio_stat.
+    [RATIO_OPENAT] = {IORING_OP_OPENAT, 0, 0, 0},
+    [RATIO_FSYNC] = {IORING_OP_FSYNC, 0, 0, 0},
+    [RATIO_STATX] = {IORING_OP_STATX, AT_EMPTY_PATH, 0, 0},
+    [RATIO_FTRUNCATE] = {IORING_OP_FTRUNCATE, 0, 0, 1}, // 6.9
 };
+_Static_assert(sizeof(struct statx) <= STAT_ROOM, "STATX's room holds a statx");
 
 // A datagram op's msghdr and iovec, in its head's `os`, where they stay while the kernel
 // has the op: the kernel writes a RECVFROM's sender's length and its flags back into it.
@@ -258,7 +267,19 @@ void backend_queue(struct shared *shared, const struct ratio_op *op, struct held
     if (held) held->op = (uint32_t)op->fd;
     uint32_t len = held ? (uint32_t)held->len : 0, target = (uint32_t)op->addr;
     switch (OPCODES[op->opcode].data) {
-    case NO_DATA: break;
+    case NO_DATA:
+        if (op->opcode == RATIO_FSYNC && (op->len & RATIO_FSYNC_DATA)) sqe->fsync_flags = IORING_FSYNC_DATASYNC;
+        break;
+    case IN_PATH:
+        sqe->fd = AT_FDCWD;
+        sqe->open_flags = (uint32_t)open_flags(op->len);
+        sqe->len = (uint32_t)(op->offset & 07777);
+        break;
+    case OUT_STAT:
+        sqe->addr = (uint64_t)(uintptr_t)"";
+        sqe->len = STATX_SIZE;
+        sqe->off = (uint64_t)(uintptr_t)held->bytes;
+        break;
     case IN_LEN: case OUT_LEN: sqe->len = len; break;
     case IN_PEER: sqe->off = len; break;
     // The head's msghdr names its sockaddr and the payload after it.
@@ -393,6 +414,13 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
         if (held && held->opcode == RATIO_RECV_DGRAM && result > (int64_t)held->len) {
             flags = RATIO_MSG_TRUNC;
             result = (int32_t)held->len;
+        }
+        // A STATX's statx, as the ratio_stat that take copies out.
+        if (held && held->opcode == RATIO_STATX && result >= 0) {
+            struct statx sx;
+            memcpy(&sx, held->bytes, sizeof sx);
+            memcpy(held->bytes, &(struct ratio_stat){sx.stx_size}, sizeof(struct ratio_stat));
+            result = sizeof(struct ratio_stat);
         }
         if (held) reaped(&d->shared, user, result, flags);
         if (held && held->notifs > 0) held->phase = NOTIFYING;

@@ -3,6 +3,7 @@
 
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::lifecycle::{self, TimerEvent, TimerPhase};
 use crate::wheel::{self, Timer, Wheel};
 
+use crate::fs::{File, OpenOptions};
 use crate::net::{Datagram, DgramMeta, Listener, SocketAddr, SocketOption, Stream, TcpListener, TcpStream};
 use crate::time::{sleep, timeout};
 use crate::{run, spawn, Lease};
@@ -1652,4 +1654,223 @@ fn timeouts_dropped_on_any_worker_never_fire() {
         });
         assert_eq!((done, churned), (64 * 20, 10_000), "workers {}", workers);
     }
+}
+
+/// A file path for a test, unique to this process, and gone.
+fn file_path(name: &str) -> String {
+    let path = format!("/tmp/ratio-test-{}-{}", std::process::id(), name);
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// A byte at `at` of the test pattern: no two chunks alike, so a chunk read at the wrong offset shows.
+fn pattern(at: usize) -> u8 {
+    ((at % 251) ^ (at / 4096 % 256)) as u8
+}
+
+#[test]
+fn a_large_file_written_in_chunks_reads_back_the_same() {
+    const CHUNK: usize = 64 << 10;
+    const SIZE: usize = 4 << 20;
+    for workers in WORKER_COUNTS {
+        let path = file_path("large");
+        let (len, synced, back) = run(workers, {
+            let path = path.clone();
+            async move {
+                let options = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600);
+                let file = File::open(path.as_bytes(), options).await.expect("open");
+                for at in (0..SIZE).step_by(CHUNK) {
+                    let chunk: Vec<u8> = (at..at + CHUNK).map(pattern).collect();
+                    let (written, given) = file.write_all_at(chunk.clone(), at as u64).await;
+                    written.expect("write_all_at");
+                    assert_eq!(given, chunk, "write_all_at gives its buffer back as it was");
+                }
+                let synced = (file.sync_all().await.is_ok(), file.sync_data().await.is_ok());
+                let len = file.len().await.expect("len");
+                let mut back = Vec::with_capacity(SIZE);
+                for at in (0..SIZE).step_by(CHUNK) {
+                    let (read, buffer) = file.read_at(vec![0u8; CHUNK], at as u64).await;
+                    assert_eq!(read.expect("read_at"), CHUNK);
+                    back.extend_from_slice(&buffer);
+                }
+                (len, synced, back)
+            }
+        });
+        assert_eq!(len, SIZE as u64, "workers {}", workers);
+        assert_eq!(synced, (true, true), "workers {}", workers);
+        assert!(back.iter().enumerate().all(|(at, byte)| *byte == pattern(at)), "workers {}", workers);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn reads_at_offsets_from_many_tasks_at_once_each_get_their_own() {
+    const TASKS: usize = 64;
+    const CHUNK: usize = 4096;
+    for workers in WORKER_COUNTS {
+        let path = file_path("shared");
+        std::fs::write(&path, (0..TASKS * CHUNK).map(pattern).collect::<Vec<u8>>()).expect("fixture");
+        let wrong = run(workers, {
+            let path = path.clone();
+            async move {
+                let file = Arc::new(File::open(path.as_bytes(), OpenOptions::new().read(true)).await.expect("open"));
+                let readers: Vec<_> = (0..TASKS)
+                    .map(|task| {
+                        let file = file.clone();
+                        spawn(async move {
+                            // Backwards, so neighbours' reads cross in flight.
+                            let at = (TASKS - 1 - task) * CHUNK;
+                            let (read, buffer) = file.read_at(vec![0u8; CHUNK], at as u64).await;
+                            read.expect("read_at") == CHUNK && buffer.iter().enumerate().all(|(k, byte)| *byte == pattern(at + k))
+                        })
+                    })
+                    .collect();
+                let mut wrong = 0;
+                for reader in readers {
+                    wrong += !reader.await as usize;
+                }
+                wrong
+            }
+        });
+        assert_eq!(wrong, 0, "workers {}", workers);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn file_ops_give_back_their_buffers_and_say_where_the_file_ends() {
+    let path = file_path("ops");
+    let rows = run(2, {
+        let path = path.clone();
+        async move {
+            let rw = OpenOptions::new().read(true).write(true).create(true);
+            let file = File::open(path.as_bytes(), rw).await.expect("open");
+            let mut rows = Vec::new();
+            let (written, given) = file.write_at(b"hello world".to_vec(), 0).await;
+            rows.push(("write_at at 0", written.ok(), given.len()));
+            let (written, given) = file.write_at(b"!".to_vec(), 20).await;
+            rows.push(("write_at past the end", written.ok(), given.len()));
+            let (read, given) = file.read_at(vec![0u8; 64], 6).await;
+            rows.push(("read_at: up to the end", read.ok(), given.len()));
+            let (read, given) = file.read_at(vec![0u8; 8], 21).await;
+            rows.push(("read_at the end", read.ok(), given.len()));
+            let (written, given) = file.write_all_at(Vec::new(), 0).await;
+            rows.push(("write_all_at of nothing", written.ok().map(|_| 0), given.len()));
+            rows.push(("len", file.len().await.ok().map(|n| n as usize), 0));
+            file.set_len(5).await.expect("set_len");
+            rows.push(("len after set_len", file.len().await.ok().map(|n| n as usize), 0));
+            let (read, buffer) = file.read_at(vec![0u8; 64], 0).await;
+            rows.push(("what set_len kept", read.ok().filter(|n| buffer[..*n] == b"hello"[..]), buffer.len()));
+            file.set_len(1 << 20).await.expect("set_len to grow");
+            rows.push(("len grown", file.len().await.ok().map(|n| n as usize), 0));
+            rows
+        }
+    });
+    let want = [
+        ("write_at at 0", Some(11), 11),
+        ("write_at past the end", Some(1), 1),
+        ("read_at: up to the end", Some(15), 64),
+        ("read_at the end", Some(0), 8),
+        ("write_all_at of nothing", Some(0), 0),
+        ("len", Some(21), 0),
+        ("len after set_len", Some(5), 0),
+        ("what set_len kept", Some(5), 64),
+        ("len grown", Some(1 << 20), 0),
+    ];
+    assert_eq!(rows, want.to_vec());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn file_opens_that_fail_say_why() {
+    let path = file_path("exists");
+    std::fs::write(&path, b"x").expect("fixture");
+    let long = "a".repeat(crate::sys::FILE_PATH_MAX);
+    let at_limit = "a".repeat(crate::sys::FILE_PATH_MAX - 1);
+    let read = OpenOptions::new().read(true);
+    let write = OpenOptions::new().write(true);
+    // (row, path, options, the error: its OS error, or 0 for ratio's own InvalidInput).
+    let rows: Vec<(&str, Vec<u8>, OpenOptions, i32)> = vec![
+        ("a missing file", b"/tmp/ratio-test-no-such-file".to_vec(), read, 2),
+        ("create_new of one that exists", path.clone().into_bytes(), write.create_new(true), 17),
+        ("an empty path", Vec::new(), read, 0),
+        ("a NUL inside", b"/tmp/a\0b".to_vec(), read, 0),
+        ("a path of FILE_PATH_MAX bytes", long.into_bytes(), read, 0),
+        ("one byte less: the OS's to refuse", at_limit.into_bytes(), read, 36),
+        ("neither read nor write", path.clone().into_bytes(), OpenOptions::new(), 22),
+        ("create, to read", path.clone().into_bytes(), read.create(true), 22),
+        ("truncate, to read", path.clone().into_bytes(), read.truncate(true), 22),
+        ("a directory, to write", b"/tmp".to_vec(), write, 21),
+    ];
+    for workers in WORKER_COUNTS {
+        let given = rows.clone();
+        let got = run(workers, async move {
+            let mut got = Vec::new();
+            for (row, path, options, _) in given {
+                let error = File::open(&path, options).await.err().map(|e| match e.raw_os_error() {
+                    Some(errno) => errno,
+                    None if e.kind() == io::ErrorKind::InvalidInput => 0,
+                    None => -1,
+                });
+                got.push((row, error));
+            }
+            got
+        });
+        let want: Vec<_> = rows.iter().map(|(row, _, _, errno)| (*row, Some(*errno))).collect();
+        assert_eq!(got, want, "workers {}", workers);
+    }
+    // The checks alone, as the driver would see them: (path, OPENAT's data).
+    let paths: [(&[u8], Option<Vec<u8>>); 4] = [(b"a", Some(b"a\0".to_vec())), (b"", None), (b"\0", None), (b"ab\0", None)];
+    for (path, want) in paths {
+        assert_eq!(crate::fs::encode_path(path), want, "{:?}", path);
+    }
+    // (row, the size, how many bytes arrived, the length): short, or past i64::MAX, is none.
+    let lens: [(&str, u64, usize, Option<u64>); 4] =
+        [("whole", 17, 8, Some(17)), ("short", 17, 7, None), ("i64::MAX", i64::MAX as u64, 8, Some(i64::MAX as u64)), ("past it", u64::MAX, 8, None)];
+    for (row, size, count, want) in lens {
+        assert_eq!(crate::fs::decode_len(&size.to_ne_bytes(), count), want, "{}", row);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// How many fds this process has open on `path`: other fds come and go with the workers' rings.
+fn open_on(path: &str) -> usize {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else { return 0 };
+    dir.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok()).filter(|target| target.as_os_str() == path).count()
+}
+
+#[test]
+fn dropping_a_file_closes_it_on_a_worker_or_off_one() {
+    const FILES: usize = 32;
+    let path = file_path("drops");
+    std::fs::write(&path, b"x").expect("fixture");
+    for workers in WORKER_COUNTS {
+        let (opened, left, kept) = run(workers, {
+            let path = path.clone();
+            async move {
+                let mut files = Vec::new();
+                for _ in 0..FILES {
+                    files.push(File::open(path.as_bytes(), OpenOptions::new().read(true)).await.expect("open"));
+                }
+                let opened = open_on(&path);
+                let kept = files.pop().expect("one to keep");
+                drop(files);
+                // The CLOSEs go to the ring at its next wait: a sleep is one.
+                let mut left = opened;
+                for _ in 0..100 {
+                    sleep(ms(5)).await;
+                    left = open_on(&path);
+                    if left == 1 {
+                        break;
+                    }
+                }
+                (opened, left, kept)
+            }
+        });
+        assert_eq!((opened, left), (FILES, 1), "workers {}", workers);
+        // Off a worker, the drop closes at once.
+        drop(kept);
+        assert_eq!(open_on(&path), 0, "workers {}", workers);
+    }
+    let _ = std::fs::remove_file(&path);
 }

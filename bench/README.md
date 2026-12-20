@@ -141,6 +141,25 @@ make -C sys && cc -O2 -Isys -o build/driver_quic bench/driver_quic.c sys/build/l
 sh bench/quic.sh build/driver_quic > bench/results-quic.csv
 ```
 
+## Files (driver 2.5, one session)
+
+`bench/files.sh`: `examples/files` writes a 1 GiB file in 1 MiB blocks (`write_all_at`, one block in flight), then
+reads it back (`read_at`), on io_uring and on epoll, where file ops are the blocking call inline (THROUGHPUT_NERFS.md
+#31). One worker, pinned to CPU 2 (a P-core), a warm-up run of each, then 5 interleaved rounds; median [min–max].
+CPU is perf's task-clock for the process, io_uring's kernel workers included. Raw rows: `results-files.csv`.
+
+| | write MB/s | write CPU ms/MB | read MB/s | read CPU ms/MB |
+|---|---:|---:|---:|---:|
+| io_uring | 4633 [4633–4655] | 0.216 [0.215–0.217] | 6966 [6737–7014] | 0.145 [0.143–0.149] |
+| epoll, inline | 4697 [4676–4719] | 0.213 [0.213–0.215] | 7062 [7014–7111] | 0.142 [0.141–0.144] |
+
+**Warm cache only.** The file is on tmpfs (`/tmp`), so it is its own page cache: both backends copy pages and never
+wait for a disk, and dropping the cache needs root. That is the case where inline costs nothing: io_uring's READ and
+WRITE on a cached page complete inline in the submitting call too, and the rest is the same 1 MiB copy (about 70% of
+the CPU), so the two are within 1–2%, epoll ahead by its cheaper submission. The nerf shows only where a call blocks
+(a cold read, a disk-bound write, `fsync`, a slow NFS server): there epoll's worker stops for the call's whole
+latency, while io_uring's hands it to a kernel worker and goes on with other tasks. Not measured here.
+
 ## Superseded: comparison at 3f694ba
 
 Superseded by the table above (before cap-4 run-again, the `poll_io` fix and leases); data in `results-compare-3f694ba.csv`.

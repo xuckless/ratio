@@ -1699,6 +1699,137 @@ static void close_races_router(void) {
     for (int i = 0; i < CHURNERS; i++) pthread_join(churners[i], NULL);
 }
 
+// Files (2.5): OPENAT, READ and WRITE at offsets, FSYNC, STATX, FTRUNCATE, CLOSE, one op a row in
+// order on the file the last OPENAT that succeeded opened. `on` names the path an OPENAT opens, or
+// the fd another op takes; `size` is what a STATX says. [iocp]: each completes with -EOPNOTSUPP.
+#define OPENED INT32_MAX
+static void files(int64_t d) {
+    enum on { FILE_, MISSING, DIR_, LONG, BAD_FD };
+    static char paths[4][RATIO_FILE_PATH_MAX];
+    t_path(paths[FILE_], sizeof paths[FILE_], "file");
+    t_path(paths[MISSING], sizeof paths[MISSING], "no-such-file");
+    strcpy(paths[DIR_], ".");
+    // One byte under the limit with its NUL: the driver takes it, the OS refuses it.
+    memset(paths[LONG], 'a', RATIO_FILE_PATH_MAX - 1);
+    t_unlink(paths[FILE_]);
+    enum { RW = RATIO_O_READ | RATIO_O_WRITE };
+    static const struct {
+        const char *name;
+        uint32_t opcode;
+        enum on on;
+        uint64_t len, offset;
+        const char *in;
+        size_t in_len;
+        int32_t want;
+        const char *out; // READ: the bytes that arrived
+        uint64_t size;   // STATX: the file's
+    } rows[] = {
+        {"open a missing file", RATIO_OPENAT, MISSING, RATIO_O_READ, 0, NULL, 0, -RATIO_ENOENT, NULL, 0},
+        {"create it, exclusive", RATIO_OPENAT, FILE_, RW | RATIO_O_EXCL, 0600, NULL, 0, OPENED, NULL, 0},
+        {"exclusive again: it exists", RATIO_OPENAT, FILE_, RW | RATIO_O_EXCL, 0600, NULL, 0, -RATIO_EEXIST, NULL, 0},
+        {"a new file is empty", RATIO_STATX, FILE_, 0, 0, NULL, 0, sizeof(struct ratio_stat), NULL, 0},
+        {"read an empty file: end of file", RATIO_READ, FILE_, 64, 0, NULL, 0, 0, "", 0},
+        {"write at 0", RATIO_WRITE, FILE_, 0, 0, "hello world", 11, 11, NULL, 0},
+        {"write at 6, over it", RATIO_WRITE, FILE_, 0, 6, "there", 5, 5, NULL, 0},
+        {"write past the end leaves a hole", RATIO_WRITE, FILE_, 0, 16, "!", 1, 1, NULL, 0},
+        {"read at 0", RATIO_READ, FILE_, 64, 0, NULL, 0, 17, "hello there\0\0\0\0\0!", 0},
+        {"read at 6, short", RATIO_READ, FILE_, 5, 6, NULL, 0, 5, "there", 0},
+        {"read near the end: what is left", RATIO_READ, FILE_, 64, 14, NULL, 0, 3, "\0\0!", 0},
+        {"read at the end", RATIO_READ, FILE_, 64, 17, NULL, 0, 0, "", 0},
+        {"read past the end", RATIO_READ, FILE_, 64, 1u << 30, NULL, 0, 0, "", 0},
+        {"its length", RATIO_STATX, FILE_, 0, 0, NULL, 0, sizeof(struct ratio_stat), NULL, 17},
+        {"fsync", RATIO_FSYNC, FILE_, 0, 0, NULL, 0, 0, NULL, 0},
+        {"fsync, the data alone", RATIO_FSYNC, FILE_, RATIO_FSYNC_DATA, 0, NULL, 0, 0, NULL, 0},
+        {"truncate to 5", RATIO_FTRUNCATE, FILE_, 0, 5, NULL, 0, 0, NULL, 0},
+        {"its length after", RATIO_STATX, FILE_, 0, 0, NULL, 0, sizeof(struct ratio_stat), NULL, 5},
+        {"what is left of it", RATIO_READ, FILE_, 64, 0, NULL, 0, 5, "hello", 0},
+        {"truncate to grow it", RATIO_FTRUNCATE, FILE_, 0, 4096, NULL, 0, 0, NULL, 0},
+        {"its length grown", RATIO_STATX, FILE_, 0, 0, NULL, 0, sizeof(struct ratio_stat), NULL, 4096},
+        {"truncate to a length past off_t's", RATIO_FTRUNCATE, FILE_, 0, UINT64_MAX, NULL, 0, -RATIO_EINVAL, NULL, 0},
+        {"close it", RATIO_CLOSE, FILE_, 0, 0, NULL, 0, 0, NULL, 0},
+        {"open it to read", RATIO_OPENAT, FILE_, RATIO_O_READ, 0, NULL, 0, OPENED, NULL, 0},
+        {"its bytes are kept", RATIO_READ, FILE_, 5, 0, NULL, 0, 5, "hello", 0},
+        {"no write to a file opened to read", RATIO_WRITE, FILE_, 0, 0, "x", 1, -RATIO_EBADF, NULL, 0},
+        {"open it truncated", RATIO_OPENAT, FILE_, RATIO_O_WRITE | RATIO_O_TRUNCATE, 0, NULL, 0, OPENED, NULL, 0},
+        {"truncated to nothing", RATIO_STATX, FILE_, 0, 0, NULL, 0, sizeof(struct ratio_stat), NULL, 0},
+        {"open it to append", RATIO_OPENAT, FILE_, RATIO_O_APPEND, 0, NULL, 0, OPENED, NULL, 0},
+        {"an append at 0 goes at the end", RATIO_WRITE, FILE_, 0, UINT64_MAX, "ab", 2, 2, NULL, 0},
+        {"and another after it", RATIO_WRITE, FILE_, 0, UINT64_MAX, "cd", 2, 2, NULL, 0},
+        {"the appends' length", RATIO_STATX, FILE_, 0, 0, NULL, 0, sizeof(struct ratio_stat), NULL, 4},
+        {"create an existing one keeps it", RATIO_OPENAT, FILE_, RW | RATIO_O_CREATE, 0600, NULL, 0, OPENED, NULL, 0},
+        {"its bytes, by the cursor", RATIO_READ, FILE_, 64, UINT64_MAX, NULL, 0, 4, "abcd", 0},
+        {"a directory, to write", RATIO_OPENAT, DIR_, RATIO_O_WRITE, 0, NULL, 0, -RATIO_EISDIR, NULL, 0},
+        {"a path the OS finds too long", RATIO_OPENAT, LONG, RATIO_O_READ, 0, NULL, 0, -RATIO_ENAMETOOLONG, NULL, 0},
+        {"statx a bad fd", RATIO_STATX, BAD_FD, 0, 0, NULL, 0, -RATIO_EBADF, NULL, 0},
+        {"fsync a bad fd", RATIO_FSYNC, BAD_FD, 0, 0, NULL, 0, -RATIO_EBADF, NULL, 0},
+        {"truncate a bad fd", RATIO_FTRUNCATE, BAD_FD, 0, 0, NULL, 0, -RATIO_EBADF, NULL, 0},
+    };
+    int fd = -1;
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        char out[64] = {0};
+        struct ratio_stat stat = {UINT64_MAX};
+        int opens = rows[i].opcode == RATIO_OPENAT;
+        const char *path = paths[rows[i].on];
+        struct call call = {{.opcode = rows[i].opcode, .fd = rows[i].on == BAD_FD ? -1 : fd, .len = rows[i].len, .offset = rows[i].offset},
+                            opens ? path : rows[i].in, opens ? strlen(path) + 1 : rows[i].in_len,
+                            rows[i].opcode == RATIO_STATX ? (void *)&stat : out, rows[i].opcode == RATIO_STATX ? sizeof stat : sizeof out, NULL, 0, NULL};
+        int32_t result, taken;
+        run(d, &call, 1, &result, &taken);
+#ifdef _WIN32
+        CHECK(rows[i].name, result, -RATIO_EOPNOTSUPP);
+        continue;
+#endif
+        CHECK(rows[i].name, rows[i].want == OPENED ? result >= 0 : result == rows[i].want, 1);
+        if (rows[i].want == OPENED && result >= 0) {
+            if (fd >= 0) ratio_close(fd);
+            fd = result;
+        }
+        if (rows[i].opcode == RATIO_CLOSE && result == 0) fd = -1;
+        if (rows[i].out) CHECK(rows[i].name, memcmp(out, rows[i].out, (size_t)rows[i].want), 0);
+        if (rows[i].opcode == RATIO_STATX && result > 0) CHECK(rows[i].name, stat.size, rows[i].size);
+    }
+    if (fd >= 0) ratio_close(fd);
+    t_unlink(paths[FILE_]);
+}
+
+// OPENAT's data and flags, refused at push, and the file ops no lent buffer carries.
+static void file_rejects(int64_t d) {
+    static char at_limit[RATIO_FILE_PATH_MAX + 1];
+    memset(at_limit, 'a', RATIO_FILE_PATH_MAX);
+    struct {
+        const char *name;
+        uint32_t opcode;
+        uint64_t len;
+        const void *in;
+        size_t in_len;
+    } rows[] = {
+        {"a path without its NUL", RATIO_OPENAT, RATIO_O_READ, "file", 4},
+        {"a path with a NUL inside", RATIO_OPENAT, RATIO_O_READ, "fi\0le", 6},
+        {"an empty path", RATIO_OPENAT, RATIO_O_READ, "", 0},
+        {"a path past RATIO_FILE_PATH_MAX", RATIO_OPENAT, RATIO_O_READ, at_limit, sizeof at_limit},
+        {"no path at all", RATIO_OPENAT, RATIO_O_READ, NULL, 5},
+        {"an unknown flag", RATIO_OPENAT, RATIO_O_READ | 64, "file", 5},
+        {"neither read nor write", RATIO_OPENAT, 0, "file", 5},
+        {"create, to read", RATIO_OPENAT, RATIO_O_READ | RATIO_O_CREATE, "file", 5},
+        {"truncate, to read", RATIO_OPENAT, RATIO_O_READ | RATIO_O_TRUNCATE, "file", 5},
+        {"exclusive, to read", RATIO_OPENAT, RATIO_O_READ | RATIO_O_EXCL, "file", 5},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        struct ratio_op op = {.user = 1, .opcode = rows[i].opcode, .len = rows[i].len};
+        CHECK(rows[i].name, ratio_driver_push(d, &op, rows[i].in, rows[i].in_len), -RATIO_EINVAL);
+    }
+    uint64_t id;
+    uint8_t *ptr;
+    CHECK("alloc", ratio_buf_alloc(d, 8, &id, &ptr), 0);
+    memcpy(ptr, "file", 5);
+    static const uint32_t unlent[] = {RATIO_OPENAT, RATIO_STATX};
+    for (size_t i = 0; i < sizeof unlent / sizeof *unlent; i++) {
+        struct ratio_op op = {.user = 1, .opcode = unlent[i], .len = RATIO_O_READ};
+        CHECK("a file op on a lent buffer", ratio_driver_push_buf(d, &op, id, 5), -RATIO_EINVAL);
+    }
+    CHECK("free", ratio_buf_free(d, id), 0);
+}
+
 // ---- io_uring only -------------------------------------------------------------------
 // How the Linux backend meets the contract, not the contract itself: a binding may not
 // rely on these, and other backends skip them, epoll too.
@@ -1882,6 +2013,8 @@ int main(void) {
     datagrams(d);
     datagram_meta(d);
     bad_addresses(d);
+    files(d);
+    file_rejects(d);
     close_cuts_off(d);
     lent_buffers(d);
     returns(d);

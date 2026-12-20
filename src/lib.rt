@@ -15,6 +15,7 @@ mod sys;
 mod task;
 mod wheel;
 
+pub mod fs;
 pub mod net;
 pub mod sync;
 pub mod time;

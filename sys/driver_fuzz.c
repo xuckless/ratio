@@ -73,6 +73,30 @@ static struct {
 #define UDP_SELF 3
 
 #define NFDS 13
+
+// OPENAT's paths, good and bad, and whether push takes each: a scratch file (t_path, filled in
+// at the start), a missing one, a directory; then none ending in its only NUL, and one too long.
+static char too_long[RATIO_FILE_PATH_MAX + 1];
+static struct {
+    char path[128];
+    size_t len; // with the NUL; 0: strlen + 1
+    int push;
+} PATHS[] = {
+    {"", 0, 0},
+    {"", 0, 0},
+    {".", 0, 0},
+    {"", 1, 0},
+    {"file", 4, -RATIO_EINVAL},
+    {"fi\0le", 6, -RATIO_EINVAL},
+};
+#define NPATHS (sizeof PATHS / sizeof *PATHS)
+
+// Whether push takes OPENAT `flags` (driver.h): known ones that read or write, making or cutting
+// the file only with a write.
+static int open_flags_ok(uint64_t flags) {
+    uint64_t writes = RATIO_O_WRITE | RATIO_O_APPEND, makes = RATIO_O_CREATE | RATIO_O_TRUNCATE | RATIO_O_EXCL;
+    return !(flags & ~(RATIO_O_READ | writes | makes)) && (flags & (RATIO_O_READ | writes)) && (!(flags & makes) || (flags & writes));
+}
 // Opens a driver and puts the fds it opened for itself, those open after the open that
 // weren't before, into fds[at] and fds[at + 1]. A backend with one fd fills both slots
 // with it; one with more than two fails here.
@@ -232,6 +256,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     static pthread_t thread;
     if (!thread) {
         t_init();
+        t_path(PATHS[0].path, sizeof PATHS[0].path, "fuzz-file");
+        t_path(PATHS[1].path, sizeof PATHS[1].path, "fuzz-missing");
+        memset(too_long, 'a', sizeof too_long);
         pthread_create(&thread, NULL, notifier, NULL);
         // A backend may make fds for the whole process at its first open (IOCP's shared
         // port, and its router thread's), which aren't a driver's own: make them before any
@@ -240,6 +267,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
     struct input in = {data, size};
     memset(model, 0, sizeof model);
+#ifndef _WIN32
+    // What OPENAT opens is closed at the end: every fd open then that isn't now.
+    static char open_before[T_FD_END / T_FD_STEP];
+    for (int fd = 0; fd < T_FD_END; fd += T_FD_STEP) open_before[fd / T_FD_STEP] = t_open(fd);
+#endif
     cancels_in_flight = 0;
 
     // fds: pipe read, pipe write, socket pair ends, /dev/null, all non-blocking; then bad
@@ -298,11 +330,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             int spare = -1;
             if (opcode == RATIO_CLOSE) op.fd = next(&in, 1) % 4 ? (spare = t_dup(fds[0])) : fds[6 + next(&in, 1) % 6];
             const uint8_t *bytes = next(&in, 1) % 8 ? big : NULL;
+            // OPENAT: a path from PATHS, or the too long one, with any flags and mode.
+            size_t p = (size_t)next(&in, 1) % (NPATHS + 1);
+            if (opcode == RATIO_OPENAT) {
+                const char *path = p < NPATHS ? PATHS[p].path : too_long;
+                data_len = p == NPATHS ? sizeof too_long : PATHS[p].len ? PATHS[p].len : strlen(path) + 1;
+                memcpy(big, path, data_len);
+                op.len = next(&in, 1) % 128;
+            }
             int r = ratio_driver_push(d, &op, bytes, data_len);
             if (r != 0 && spare >= 0) t_close(spare);
             int input = opcode == RATIO_WRITE || opcode == RATIO_CONNECT || opcode == RATIO_SEND || opcode == RATIO_TIMEOUT ||
-                        opcode == RATIO_SENDTO || opcode == RATIO_SEND_ZC || opcode == RATIO_SENDMSG;
-            int output = opcode == RATIO_READ || opcode == RATIO_RECV || opcode == RATIO_RECVFROM || opcode == RATIO_RECV_DGRAM || opcode == RATIO_RECVMSG;
+                        opcode == RATIO_SENDTO || opcode == RATIO_SEND_ZC || opcode == RATIO_SENDMSG || opcode == RATIO_OPENAT;
+            int output = opcode == RATIO_READ || opcode == RATIO_RECV || opcode == RATIO_RECVFROM || opcode == RATIO_RECV_DGRAM || opcode == RATIO_RECVMSG ||
+                         opcode == RATIO_STATX;
+            // OPENAT's path and flags, checked after its bytes are known to be there.
+            int bad_path = opcode == RATIO_OPENAT && bytes && data_len && ((p < NPATHS ? PATHS[p].push : -RATIO_EINVAL) || !open_flags_ok(op.len));
             int meta_op = opcode == RATIO_SENDMSG || opcode == RATIO_RECVMSG;
             int msg = opcode == RATIO_SENDTO || opcode == RATIO_RECVFROM;
             uint64_t most = meta_op ? RATIO_MAX_DATAGRAM_MSG : msg ? RATIO_MAX_DATAGRAM : RATIO_MAX_DATA;
@@ -311,7 +354,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             // In push's order: what it refuses before reading the address, the address, then the rest.
             int early = opcode >= RATIO_OPCODES || USERS[u].takes == NOTHING ||
                         (input && (payload > most || (data_len && !bytes))) ||
-                        (opcode == RATIO_TIMEOUT && data_len != 16) || (output && op.len > most) ||
+                        (opcode == RATIO_TIMEOUT && data_len != 16) || (output && opcode != RATIO_STATX && op.len > most) || bad_path ||
                         (opcode == RATIO_CONNECT && data_len != addr) || data_len < tail;
             int addressed = !early && (opcode == RATIO_CONNECT || opcode == RATIO_SENDTO || opcode == RATIO_SENDMSG);
             struct ratio_addr sent;
@@ -336,7 +379,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 if (input || output) {
                     EXPECT(model[u].data == NONE);
                     model[u].data = IN_FLIGHT;
-                    model[u].len = input ? data_len : (size_t)op.len;
+                    model[u].len = input ? data_len : opcode == RATIO_STATX ? 256 : (size_t)op.len;
                     model[u].plain = opcode == RATIO_READ || opcode == RATIO_WRITE || opcode == RATIO_RECV || opcode == RATIO_SEND || opcode == RATIO_SEND_ZC ||
                                      opcode == RATIO_RECV_DGRAM;
                     model[u].zc = opcode == RATIO_SEND_ZC;
@@ -546,5 +589,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     EXPECT(ratio_driver_close(other) == 0);
     for (int i = 0; i < 5; i++) t_close(fds[i]);
     t_close(fds[12]);
+#ifndef _WIN32
+    for (int fd = 0; fd < T_FD_END; fd += T_FD_STEP) {
+        if (!open_before[fd / T_FD_STEP] && t_open(fd)) t_close(fd);
+    }
+#endif
+    // An OPENAT with CREATE may have made the missing one too.
+    t_unlink(PATHS[0].path);
+    t_unlink(PATHS[1].path);
     return 0;
 }

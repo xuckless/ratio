@@ -1,7 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.ratio.crate.given use sync-oneshot-Slot-is_parametric-goal
+from Rattle.ratio.crate.given use sync-oneshot-Slot-is_parametric-goal, fs-encode_path-given
+from Rattle.ratio.specs use zero_free
+from std.Path use ◌≡◌
 
 -- Whether a slot holds an output doesn't depend on how the output is read.
 pub sync-oneshot-Slot-is_parametric {𝓁} : sync-oneshot-Slot-is_parametric-goal {𝓁}
 sync-oneshot-Slot-is_parametric = grind
+
+-- The bytes looked at so far had no 0: the path is zero-free just when what is left is.
+abbrev pub fs-encode_path {𝓁} : fs-encode_path-given {𝓁, _}
+fs-encode_path = record { loop-byte = λ now. zero_free now.path.now ≡ zero_free now.byte-iterator; }

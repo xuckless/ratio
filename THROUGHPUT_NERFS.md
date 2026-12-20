@@ -40,6 +40,7 @@ Groups: **M** memory safety, **C** correctness or liveness, **P** provability on
 | [28](#28-epoll-backend-completions-emulated-on-readiness) | C | epoll backend: completions emulated on readiness, an fd armed one-shot per op that would block | Same contract where io_uring is refused (Docker's seccomp, `io_uring_disabled`); a reused fd number never left unarmed | user cycles per MB ×2 on the driver echo, total CPU per MB within ±1% of io_uring (measured) | Edge-triggered, registered once per fd, if every close is seen |
 | [29](#29-datagram-metadata-ops-copy-and-carry-a-512-byte-head) | M | SENDMSG and RECVMSG copy their payload and carry a 512-byte head | The kernel reads its `msghdr`, address and control messages only from driver memory; no OS `cmsg` in bindings | a copy per op and a size class up; at 1200-byte GSO bursts 0.09 ms CPU per MB in all (not split out) | A lent buffer with room for the head, as #3's leases |
 | [30](#30-channels-a-lock-per-message-and-every-waiting-sender-woken) | C | Channels: a lock per send and receive; every waiting sender woken per receive | The queue's bounds, order and phase are proved through the lock; a woken sender that is dropped can't strand the others | not measured: a lock pair per message, and with n senders waiting, n wakes per receive | A lock-free ring with one waker handed on per slot freed |
+| [31](#31-epoll-and-kqueue-file-ops-block-the-worker) | C | epoll and kqueue: OPENAT, FSYNC, STATX, FTRUNCATE (and file READ, WRITE) are the blocking call, made by the worker | One contract for files on every backend, with no thread pool outside what the driver's tests check | 0 with a warm cache (measured: 1 GiB in 1 MiB blocks within 2% of io_uring); a cold read, a disk-bound write or an `fsync` stops the worker for its whole latency (not measured) | A blocking pool in the driver: a thread, a queue and a wake per op. io_uring, the Linux default, already runs them in kernel workers |
 
 ## How to read the costs
 
@@ -253,6 +254,15 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `src/sync/mpsc.rt` `Chan::take` (it takes all of `waiting`), `Send::poll`.
 - **To reverse:** wake one sender per freed slot, and have a `Send` dropped after its wake pass the wake on; or a lock-free ring (as tokio's bounded channel, a semaphore over a block list). Must hold: a freed slot always reaches a waiting sender.
 - **In other languages:** tokio's bounded `mpsc` wakes one waiter per permit and hands a dropped waiter's permit on; Go's channels take a lock per operation.
+
+### 31. epoll and kqueue file ops block the worker
+
+- **What:** readiness APIs have no file operations and call a regular file always ready, so on epoll and kqueue the driver's `wait` makes OPENAT's `open`, FSYNC's `fsync`/`fdatasync`, STATX's `fstat` and FTRUNCATE's `ftruncate` itself as it starts each op (driver 2.5), as READ and WRITE on a file already did. io_uring runs all of them in its kernel workers.
+- **Protects against:** nothing unsafe; it buys simplicity. One contract and one Rattle `File` on every backend, with no thread pool in the driver for the tests, the fuzzer and a later Frama-C proof to cover.
+- **Cost:** with the file in the page cache, none: 1 GiB written and read in 1 MiB blocks ran within 2% of io_uring, epoll ahead (`bench/README.md`, "Files"). Where a call blocks, the worker stops for its whole latency and its other tasks wait (thieves can take them, nerf #1): a cold read, a disk-bound write, an `fsync`, an NFS server. Not measured: tmpfs has no cold case, and dropping the cache needs root.
+- **Where:** `sys/epoll.c` and `sys/kqueue.c` `attempt` (the file arms), `sys/posix.c` `file_op`.
+- **To reverse:** a pool of blocking threads in `epoll.c` and `kqueue.c` that runs the call and posts the completion with a notify. Must hold: the op's held buffer stays the driver's until the pool's call returns, and CLOSE and cancel wait for it.
+- **In other languages:** tokio runs every file op on its blocking pool on every backend; Go parks the goroutine and blocks an OS thread.
 
 ## Provability only
 

@@ -174,6 +174,18 @@ until `claim` stated the phase each answer comes from. Not stated: that the futu
 gave (a ghost would have to hold a `T`), and that the sender count is right. Tests: up to 32 senders across workers,
 a stress row of 160000 messages, back-pressure, every way a channel ends, and `examples/pipeline`.
 
+## Files (driver 2.5)
+
+`fs::File` on four new driver opcodes: OPENAT, FSYNC, STATX and FTRUNCATE. The driver owns the path as it owns every
+byte the kernel reads, so push checks it: one NUL, at the end, 4096 bytes at most; the Rattle side checks the same
+before it gets there, and proves it (`encode_path`, a loop invariant over the bytes). STATX gives a portable
+`ratio_stat`: io_uring writes a `struct statx` into 256 bytes of held room after push returns, and reap writes the
+8-byte answer over its start. No cursor reads or writes: a `File` is shared by `&self`, and a cursor would race
+between tasks; `read_at` and `write_at` carry their offset, as `pread` does. `write_all_at` and `Stream::write_all`
+now share one proved loop. No lifecycle row was added: file ops are copied ops, and a `File` drops through the same
+unwatched-op path as a cancel. epoll and kqueue make the calls inline (nerf 31), which costs nothing with a warm cache;
+Windows gives -EOPNOTSUPP until IOCP has an OPENAT. A dropped `open` future leaks its fd, as a dropped `accept` does.
+
 ## In progress
 
 - **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too: see

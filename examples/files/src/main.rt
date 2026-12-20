@@ -1,0 +1,89 @@
+//! Files through ratio, one block in flight at a time:
+//!
+//! - `files copy SRC DST [BLOCK_KB]`: copies SRC to DST (made, or cut to nothing), then syncs it.
+//! - `files write PATH MB [BLOCK_KB]`: writes MB megabytes (MiB) of a pattern to PATH, made new.
+//! - `files read PATH [BLOCK_KB]`: reads PATH to its end.
+//!
+//! Each prints the mode, the bytes moved, and the seconds taken. BLOCK_KB is 1024 unless given.
+
+use std::time::Instant;
+
+use ratio::fs::{File, OpenOptions};
+
+/// Copies `src` to `dst` in blocks of `block` bytes: each block read at its offset, then written
+/// whole at the same one. The bytes copied.
+async fn copy(src: String, dst: String, block: usize) -> std::io::Result<u64> {
+    let from = File::open(src.as_bytes(), OpenOptions::new().read(true)).await?;
+    let to = File::open(dst.as_bytes(), OpenOptions::new().write(true).create(true).truncate(true)).await?;
+    let mut buffer = vec![0u8; block];
+    let mut at = 0u64;
+    loop {
+        let (read, mut filled) = from.read_at(buffer, at).await;
+        let count = read?;
+        if count == 0 {
+            to.sync_all().await?;
+            return Ok(at);
+        }
+        filled.truncate(count);
+        let (written, mut back) = to.write_all_at(filled, at).await;
+        written?;
+        at += count as u64;
+        back.resize(block, 0);
+        buffer = back;
+    }
+}
+
+/// Writes `size` bytes of a pattern to `path`, made new, in blocks of `block` bytes.
+async fn write(path: String, size: u64, block: usize) -> std::io::Result<u64> {
+    let file = File::open(path.as_bytes(), OpenOptions::new().write(true).create_new(true)).await?;
+    let mut buffer: Vec<u8> = (0..block).map(|k| (k % 251) as u8).collect();
+    let mut at = 0u64;
+    while at < size {
+        let (written, back) = file.write_all_at(buffer, at).await;
+        written?;
+        at += back.len() as u64;
+        buffer = back;
+    }
+    Ok(at)
+}
+
+/// Reads `path` to its end in blocks of `block` bytes.
+async fn read(path: String, block: usize) -> std::io::Result<u64> {
+    let file = File::open(path.as_bytes(), OpenOptions::new().read(true)).await?;
+    let mut buffer = vec![0u8; block];
+    let mut at = 0u64;
+    loop {
+        let (read, back) = file.read_at(buffer, at).await;
+        let count = read?;
+        if count == 0 {
+            return Ok(at);
+        }
+        at += count as u64;
+        buffer = back;
+    }
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |k: usize| args.get(k).cloned().unwrap_or_default();
+    let number = |k: usize, default: usize| args.get(k).and_then(|a| a.parse().ok()).unwrap_or(default);
+    let mode = arg(1);
+    let start = Instant::now();
+    let moved = match mode.as_str() {
+        "copy" => ratio::run(1, copy(arg(2), arg(3), number(4, 1024) << 10)),
+        "write" => ratio::run(1, write(arg(2), (number(3, 1) as u64) << 20, number(4, 1024) << 10)),
+        "read" => ratio::run(1, read(arg(2), number(3, 1024) << 10)),
+        _ => {
+            eprintln!("usage: files copy SRC DST [BLOCK_KB] | write PATH MB [BLOCK_KB] | read PATH [BLOCK_KB]");
+            std::process::exit(2);
+        }
+    };
+    match moved {
+        Ok(bytes) => println!("files: {} {} bytes in {:.3} s", mode, bytes, start.elapsed().as_secs_f64()),
+        Err(error) => {
+            eprintln!("files: {}: {}", mode, error);
+            std::process::exit(1);
+        }
+    }
+}

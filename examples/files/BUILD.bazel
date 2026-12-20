@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "files",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//:ratio",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "files_test",
+    size = "small",
+    srcs = ["files_test.sh"],
+    args = ["$(rootpath :files)"],
+    data = [":files"],
+)

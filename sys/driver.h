@@ -35,7 +35,7 @@
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATIO_DRIVER_VERSION_MAJOR 2
-#define RATIO_DRIVER_VERSION_MINOR 4
+#define RATIO_DRIVER_VERSION_MINOR 5
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -52,6 +52,7 @@
     X(EACCES, 13)                  \
     X(EBUSY, 16)                   \
     X(EEXIST, 17)                  \
+    X(ENOTDIR, 20)                 \
     X(EISDIR, 21)                  \
     X(EINVAL, 22)                  \
     X(ENFILE, 23)                  \
@@ -61,7 +62,9 @@
     X(ESPIPE, 29)                  \
     X(EROFS, 30)                   \
     X(EPIPE, 32)                   \
+    X(ENAMETOOLONG, 36)            \
     X(ENOSYS, 38)                  \
+    X(ELOOP, 40)                   \
     X(ETIME, 62)                   \
     X(ENOTSOCK, 88)                \
     X(EDESTADDRREQ, 89)            \
@@ -120,7 +123,14 @@ enum ratio_opcode {
                          // source address); one datagram, or with a segment many (2.3)
     RATIO_RECVMSG = 16,  // fd, len; output, and a struct ratio_dgram for take_msg: sender, GRO segment,
                          // TOS, local address, truncation (2.3)
-    RATIO_OPCODES = 17,
+    // Files (2.5). [iocp]: -EOPNOTSUPP, all four.
+    RATIO_OPENAT = 17,    // data (a path, relative to the working directory, ending in its only NUL, at
+                          // most RATIO_FILE_PATH_MAX bytes with it), len (RATIO_O_*), offset (the
+                          // permission bits a CREATE gives); result is the new fd, close-on-exec, blocking
+    RATIO_FSYNC = 18,     // fd, len (RATIO_FSYNC_DATA: the data alone, as fdatasync)
+    RATIO_STATX = 19,     // fd; output, one struct ratio_stat (op->len is ignored); result is its size
+    RATIO_FTRUNCATE = 20, // fd, offset (the new length)
+    RATIO_OPCODES = 21,
 };
 
 // The most bytes one op may carry in or out. SENDTO and RECVFROM carry 256 fewer: the
@@ -129,6 +139,23 @@ enum ratio_opcode {
 #define RATIO_MAX_DATAGRAM (RATIO_MAX_DATA - 256u)
 // SENDMSG and RECVMSG carry 512 fewer: the driver keeps the address and the control messages.
 #define RATIO_MAX_DATAGRAM_MSG (RATIO_MAX_DATA - 512u)
+
+// OPENAT's path, its NUL included: Linux's PATH_MAX.
+#define RATIO_FILE_PATH_MAX 4096u
+// OPENAT's flags; push refuses others, a set with none of READ, WRITE, APPEND, and CREATE,
+// TRUNCATE or EXCL without WRITE or APPEND.
+#define RATIO_O_READ 1u
+#define RATIO_O_WRITE 2u
+#define RATIO_O_APPEND 4u   // every write at the end; writes too
+#define RATIO_O_CREATE 8u   // makes the file if it is missing
+#define RATIO_O_TRUNCATE 16u
+#define RATIO_O_EXCL 32u    // makes the file, -EEXIST if it exists
+// FSYNC's flag.
+#define RATIO_FSYNC_DATA 1u
+// What STATX gives of a file, the same on every OS: what a newer minor adds goes after.
+struct ratio_stat {
+    uint64_t size; // in bytes
+};
 
 // A socket address, the same on every OS: the driver converts it to and from the OS's
 // sockaddr, so no sockaddr layout reaches a binding. Addresses cross the ABI as bytes

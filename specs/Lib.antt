@@ -14,6 +14,7 @@ from Rattle.ratio.types use lifecycle-JoinEvent, Fill, Claim, Detach, Abandon
 from Rattle.ratio.types use lifecycle-ChanPhase, Open, Shut, Deserted
 from Rattle.ratio.types use lifecycle-ChanEvent, Push, Close, Hangup, Leave
 from Prim.Native.Nat use suc, zero
+from std.List use List, [], ◌∷◌
 -- A task's transitions, as `lifecycle::next` makes them.
 abbrev pub task_next : lifecycle-State → lifecycle-Event → Option lifecycle-State
 task_next Idle Wake = Some Scheduled
@@ -130,3 +131,9 @@ chan_table Shut Hangup = Some Shut
 chan_table Shut Leave = Some Deserted
 chan_table Deserted Hangup = Some Deserted
 chan_table _ _ = None
+
+-- Whether a list of bytes has no 0 in it: a path that OPENAT takes whole, not cut at a NUL.
+abbrev pub zero_free : List ℕ → Bool
+zero_free [] = true
+zero_free (zero ∷ _) = false
+zero_free (suc _ ∷ rest) = zero_free rest

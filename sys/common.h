@@ -21,6 +21,8 @@ enum data {
     OUT_META,  // output: a struct mhead, then a buffer of op->len bytes (RECVMSG)
     IN_TIME,   // exactly 16 input bytes: int64_t seconds, nanoseconds (TIMEOUT)
     OUT_LEN,   // output: a buffer of op->len bytes
+    IN_PATH,   // input: a path ending in its only NUL, and op->len its RATIO_O_* flags (OPENAT)
+    OUT_STAT,  // output: STAT_ROOM bytes, for the OS's own stat; reaped as a struct ratio_stat (STATX)
     KEY,       // op->addr is a user value (CANCEL's target)
 };
 
@@ -85,6 +87,17 @@ void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgra
 // sockaddr of `len` bytes, into a whole struct ratio_addr. socket.c, for every backend.
 int to_sockaddr(const void *ratio, size_t ratio_len, void *addr, int32_t *len);
 void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio);
+
+// STATX's held room: the OS's stat (Linux's struct statx, 256 bytes) goes there, and its struct
+// ratio_stat over its start once reaped.
+#define STAT_ROOM 256u
+
+// The file ops on POSIX, for the readiness backends (epoll, kqueue), blocking: OPENAT of the path
+// in `bytes` with RATIO_O_* `flags` and the mode in `offset`, FSYNC of fd with `flags`, STATX of fd
+// into `bytes` (STAT_ROOM), FTRUNCATE of fd to `offset`. Their result. And the RATIO_O_* flags
+// push let through, as open(2)'s (close-on-exec), for io_uring's OPENAT too. posix.c.
+int32_t file_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_t offset);
+int open_flags(uint64_t flags);
 
 // Op buffers come in size classes: class k holds 2^(MIN_SHIFT + k) bytes, up to
 // RATIO_MAX_DATA. take keeps up to SPARE_BYTES of them per driver for push to reuse,

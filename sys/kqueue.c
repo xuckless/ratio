@@ -69,7 +69,9 @@ enum phase { FREE, QUEUED, WATCHING, TIMING };
 
 struct op {
     uint64_t user;
-    uint64_t arg;   // READ, WRITE: the file position; CANCEL: the target's user
+    uint64_t arg;   // READ, WRITE: the file position; CANCEL: the target's user; OPENAT: the mode;
+                    // FTRUNCATE: the length
+    uint64_t flags; // OPENAT: RATIO_O_*; FSYNC: RATIO_FSYNC_DATA (op->len)
     uint8_t *bytes; // the op's held data, or NULL
     size_t len;
     int32_t fd;
@@ -340,6 +342,12 @@ static int32_t attempt(struct ratio_driver *d, uint32_t i, const struct kevent *
     }
     case RATIO_CANCEL:
         return cancel(d, o->arg);
+    // A file is always ready, and kqueue has no file ops: the blocking call, here (THROUGHPUT_NERFS.md).
+    case RATIO_OPENAT:
+    case RATIO_FSYNC:
+    case RATIO_STATX:
+    case RATIO_FTRUNCATE:
+        return file_op(o->opcode, o->fd, o->bytes, o->flags, o->arg);
     case RATIO_READABLE:
         return ev ? POLLIN | (ev->flags & EV_EOF ? POLLHUP : 0) : WAIT;
     }
@@ -483,6 +491,7 @@ void backend_queue(struct shared *s, const struct ratio_op *op, struct held *hel
     *o = (struct op){
         .user = op->user,
         .arg = op->opcode == RATIO_CANCEL ? op->addr : op->offset,
+        .flags = op->len,
         .bytes = held ? held->bytes : NULL,
         .len = held ? held->len : 0,
         .fd = op->fd,

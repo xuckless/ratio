@@ -312,14 +312,14 @@ impl Stream {
     pub async fn read(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
         ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
     {
-        transfer(sys::RECV, self.fd.0, buffer).await
+        transfer(sys::RECV, self.fd.0, buffer, 0).await
     }
 
     /// Writes all of `buffer` or a prefix of it, whose length is the count.
     pub async fn write(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
         ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
     {
-        transfer(sys::SEND, self.fd.0, buffer).await
+        transfer(sys::SEND, self.fd.0, buffer, 0).await
     }
 
     /// Reads into all of `lease`'s buffer, in place: the lease that comes back holds what came.
@@ -357,26 +357,7 @@ impl Stream {
     pub async fn write_all(&self, buffer: Vec<u8>) -> (io::Result<()>, Vec<u8>)
         ensures { length result.1 ≡ length buffer }
     {
-        if buffer.is_empty() {
-            return (Ok(()), buffer);
-        }
-        let (written, buffer) = self.write(buffer).await;
-        // Usually one write sends it all. After a short one, the rest goes from a copy.
-        let mut rest = match written {
-            Ok(count) => unsent(&buffer, count),
-            Err(error) => return (Err(error), buffer),
-        };
-        loop {
-            let Some(left) = rest else { return (Err(io::ErrorKind::WriteZero.into()), buffer) };
-            if left.is_empty() {
-                return (Ok(()), buffer);
-            }
-            let (written, left) = self.write(left).await;
-            rest = match written {
-                Ok(count) => unsent(&left, count),
-                Err(error) => return (Err(error), buffer),
-            };
-        }
+        write_whole(sys::SEND, self.fd.0, buffer, 0).await
     }
 }
 
@@ -500,7 +481,7 @@ impl ConnectedDatagram {
     pub async fn send(&self, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
         ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
     {
-        transfer(sys::SEND, self.fd.0, buffer).await
+        transfer(sys::SEND, self.fd.0, buffer, 0).await
     }
 
     /// Sends `lease`'s bytes as one datagram to the peer, from its own buffer. It comes back
@@ -554,19 +535,48 @@ pub fn unsent(rest: &[u8], count: usize) -> Option<Vec<u8>>
     if count == 0 { None } else { Some(rest[count..].to_vec()) }
 }
 
-/// Sends or receives `buffer`. The count is clamped to the buffer the op gives back,
-/// whatever the kernel says.
-async fn transfer(opcode: u32, fd: i32, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>)
+/// Sends or receives `buffer`, a file's at `offset` (sockets ignore it). The count is clamped to
+/// the buffer the op gives back, whatever the kernel says.
+pub(crate) async fn transfer(opcode: u32, fd: i32, buffer: Vec<u8>, offset: u64) -> (io::Result<usize>, Vec<u8>)
     ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
 {
     let len = buffer.len();
-    let (result, buffer, _) = Op::new(sys::Op::of(opcode, fd, len as u64, 0), buffer).await;
+    let (result, buffer, _) = Op::new(sys::Op::of(opcode, fd, len as u64, offset), buffer).await;
     match sys::check(result) {
         Ok(_) => {
             let count = sys::count(result, buffer.len());
             (Ok(count), buffer)
         }
         Err(error) => (Err(error), buffer),
+    }
+}
+
+/// Writes every byte of `buffer` with `opcode`, a file's from `offset` on, and gives it back as it
+/// was. Usually one write sends it all; after a short one, the rest goes from a copy, further on
+/// by the count. A zero write is `WriteZero`: writing the same bytes again could give 0 forever.
+pub(crate) async fn write_whole(opcode: u32, fd: i32, buffer: Vec<u8>, offset: u64) -> (io::Result<()>, Vec<u8>)
+    ensures { length result.1 ≡ length buffer }
+{
+    if buffer.is_empty() {
+        return (Ok(()), buffer);
+    }
+    let (written, buffer) = transfer(opcode, fd, buffer, offset).await;
+    let (mut rest, mut at) = match written {
+        Ok(count) => (unsent(&buffer, count), offset.checked_add(count as u64)),
+        Err(error) => return (Err(error), buffer),
+    };
+    loop {
+        let Some(left) = rest else { return (Err(io::ErrorKind::WriteZero.into()), buffer) };
+        if left.is_empty() {
+            return (Ok(()), buffer);
+        }
+        // Past the last offset a file has: no write can go there.
+        let Some(next) = at else { return (Err(io::ErrorKind::InvalidInput.into()), buffer) };
+        let (written, left) = transfer(opcode, fd, left, next).await;
+        (rest, at) = match written {
+            Ok(count) => (unsent(&left, count), next.checked_add(count as u64)),
+            Err(error) => return (Err(error), buffer),
+        };
     }
 }
 

@@ -151,6 +151,10 @@ static const int32_t AT_END[RATIO_OPCODES] = {
     [RATIO_RECV_DGRAM] = 0,
     [RATIO_SENDMSG] = END_FAILS,
     [RATIO_RECVMSG] = 0,
+    [RATIO_OPENAT] = END_FAILS,
+    [RATIO_FSYNC] = END_FAILS,
+    [RATIO_STATX] = END_FAILS,
+    [RATIO_FTRUNCATE] = END_FAILS,
 };
 
 // The most queued ops a driver takes, as io_uring's limit.
@@ -865,6 +869,13 @@ static void start(struct ratio_driver *d, const struct queued *q) {
         return;
     case RATIO_CANCEL:
         cancel(d, op->user, op->addr);
+        return;
+    // Files (2.5) need handles opened overlapped, which no fd here names yet (CONTRACT.md, "IOCP").
+    case RATIO_OPENAT:
+    case RATIO_FSYNC:
+    case RATIO_STATX:
+    case RATIO_FTRUNCATE:
+        complete(d, op->user, -RATIO_EOPNOTSUPP, held);
         return;
     }
     struct io *io = malloc(sizeof *io);

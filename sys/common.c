@@ -35,7 +35,12 @@ const struct opcode OPCODES[RATIO_OPCODES] = {
     [RATIO_RECV_DGRAM] = {OUT_LEN, 0, sizeof(struct ratio_msg), 0},
     [RATIO_SENDMSG] = {IN_META, 0, 0, sizeof(struct mhead)},
     [RATIO_RECVMSG] = {OUT_META, 0, sizeof(struct ratio_dgram), sizeof(struct mhead)},
+    [RATIO_OPENAT] = {IN_PATH, 0, 0, 0},
+    [RATIO_FSYNC] = {NO_DATA, 0, 0, 0},
+    [RATIO_STATX] = {OUT_STAT, 0, 0, 0},
+    [RATIO_FTRUNCATE] = {NO_DATA, 0, 0, 0},
 };
+_Static_assert(sizeof(struct ratio_stat) <= STAT_ROOM, "STATX's room holds a ratio_stat");
 
 _Static_assert((size_t)1 << (MIN_SHIFT + CLASSES - 1) == RATIO_MAX_DATA, "the last class fits the largest op");
 // take_msg writes a RECVMSG's ratio_dgram as it writes a ratio_msg, in its first 128 bytes.
@@ -310,6 +315,16 @@ static size_t arrived(const struct held *held) {
     return n < held->len ? n : held->len;
 }
 
+// axiom: OPENAT's path is the driver's own NUL-terminated bytes, so the OS reads no further: a
+// path of `len` bytes whose only NUL ends it, within RATIO_FILE_PATH_MAX; and known flags that
+// read or write, making or cutting the file only with a write (driver.h).
+static int opens(const struct ratio_op *op, const uint8_t *path, size_t len) {
+    uint64_t writes = RATIO_O_WRITE | RATIO_O_APPEND, makes = RATIO_O_CREATE | RATIO_O_TRUNCATE | RATIO_O_EXCL;
+    uint64_t flags = op->len;
+    return len && len <= RATIO_FILE_PATH_MAX && memchr(path, 0, len) == path + len - 1 && !(flags & ~(RATIO_O_READ | writes | makes)) &&
+           (flags & (RATIO_O_READ | writes)) && (!(flags & makes) || (flags & writes));
+}
+
 // push and push_buf: `id` 0 copies `data` in (or allocates for output); another id is a
 // lent buffer, whose first `data_len` bytes the op sends or receives into.
 static int push(struct shared *d, const struct ratio_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
@@ -327,15 +342,16 @@ static int push(struct shared *d, const struct ratio_op *op, const uint8_t *data
     enum data kind = OPCODES[op->opcode].data;
     // A lent buffer carries plain bytes only: no address, no time.
     if (id && kind != IN_LEN && kind != OUT_LEN) return -RATIO_EINVAL;
-    int input = kind == IN_LEN || kind == IN_PEER || kind == IN_MSG || kind == IN_META || kind == IN_TIME;
-    int output = kind == OUT_LEN || kind == OUT_MSG || kind == OUT_META;
+    int input = kind == IN_LEN || kind == IN_PEER || kind == IN_MSG || kind == IN_META || kind == IN_TIME || kind == IN_PATH;
+    int output = kind == OUT_LEN || kind == OUT_MSG || kind == OUT_META || kind == OUT_STAT;
     uint32_t msg = OPCODES[op->opcode].head;
     // What ends a SENDTO's or SENDMSG's data after its payload: an address, or a ratio_dgram.
     size_t tail = kind == IN_MSG ? sizeof(struct ratio_addr) : kind == IN_META ? sizeof(struct ratio_dgram) : 0;
-    size_t len = id ? data_len : !input ? (output ? op->len : 0) : data_len >= tail ? data_len - tail : data_len;
+    size_t len = id ? data_len : kind == OUT_STAT ? STAT_ROOM : !input ? (output ? op->len : 0) : data_len >= tail ? data_len - tail : data_len;
     if (len > RATIO_MAX_DATA - msg || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -RATIO_EINVAL;
     if ((kind == IN_PEER && len != sizeof(struct ratio_addr)) || data_len < tail) return -RATIO_EINVAL;
     if (!id && input && data_len && !data) return -RATIO_EINVAL;
+    if (kind == IN_PATH && !opens(op, data, data_len)) return -RATIO_EINVAL;
     if (op->user == NOTIFY_USER || TAGGED(op->user)) return -RATIO_EINVAL;
     // An address becomes the OS's sockaddr here, so a bad one refuses the push; and SENDMSG's
     // metadata the OS's control messages. A SENDMSG to family NONE names no destination.

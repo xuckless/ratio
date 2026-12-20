@@ -1,0 +1,207 @@
+//! Files over the driver (2.5): open, read and write at offsets, sync, length, truncate, and a
+//! close on drop through the ring. Like a `Stream`'s, reads and writes take an owned buffer and
+//! give it back with the result, and the driver copies the bytes in and out.
+//!
+//! There is no `read` or `write` at the file's cursor: a `File` is shared by `&self`, so tasks on
+//! many workers may use it at once, and a cursor would be state they race on. Each op names its
+//! offset instead. An offset of `u64::MAX` is the driver's -1, the cursor, for whoever wants it.
+//!
+//! On io_uring the kernel runs file ops in its own workers. On epoll and kqueue a file is always
+//! ready, so the driver makes the blocking call inline, on the worker (THROUGHPUT_NERFS.md). On
+//! Windows the driver has no file ops yet: each gives EOPNOTSUPP.
+
+use std::io;
+
+use crate::net::{transfer, write_whole};
+use crate::op::Op;
+use crate::runtime;
+use crate::sys;
+
+/// How `File::open` opens a file, as the driver's flags: each option sets or clears one.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct OpenOptions {
+    flags: u64,
+    mode: u32,
+}
+
+impl OpenOptions {
+    /// Nothing asked yet, and a new file's mode 0o666 (less the umask).
+    pub fn new() -> OpenOptions
+        panics_only_if { ⊥ }
+    {
+        OpenOptions { flags: 0, mode: 0o666 }
+    }
+
+    fn with(self, flag: u64, on: bool) -> OpenOptions
+        panics_only_if { ⊥ }
+    {
+        OpenOptions { flags: if on { self.flags | flag } else { self.flags & !flag }, mode: self.mode }
+    }
+
+    pub fn read(self, on: bool) -> OpenOptions
+        panics_only_if { ⊥ }
+    {
+        self.with(sys::O_READ, on)
+    }
+
+    pub fn write(self, on: bool) -> OpenOptions
+        panics_only_if { ⊥ }
+    {
+        self.with(sys::O_WRITE, on)
+    }
+
+    /// Every write goes at the end, whatever its offset; it writes, too.
+    pub fn append(self, on: bool) -> OpenOptions
+        panics_only_if { ⊥ }
+    {
+        self.with(sys::O_APPEND, on)
+    }
+
+    /// Cuts the file to nothing; needs a write.
+    pub fn truncate(self, on: bool) -> OpenOptions
+        panics_only_if { ⊥ }
+    {
+        self.with(sys::O_TRUNCATE, on)
+    }
+
+    /// Makes the file if it is missing; needs a write.
+    pub fn create(self, on: bool) -> OpenOptions
+        panics_only_if { ⊥ }
+    {
+        self.with(sys::O_CREATE, on)
+    }
+
+    /// Makes the file, and fails (EEXIST) if it exists; needs a write.
+    pub fn create_new(self, on: bool) -> OpenOptions
+        panics_only_if { ⊥ }
+    {
+        self.with(sys::O_EXCL, on)
+    }
+
+    /// The permission bits a new file gets, less the umask.
+    pub fn mode(self, mode: u32) -> OpenOptions
+        panics_only_if { ⊥ }
+    {
+        OpenOptions { flags: self.flags, mode }
+    }
+}
+
+/// `path` as OPENAT's data: its bytes, then a NUL. `None` for a path the driver would refuse:
+/// empty, past `sys::FILE_PATH_MAX` with its NUL, or with a NUL in it, which would cut it short.
+pub fn encode_path(path: &[u8]) -> Option<Vec<u8>>
+    ensures {
+        elim result [
+            | Some it ↦ (0 < length path.now) × (length path.now < 4096) × (specs.zero_free path.now ≡ true) × (length it ≡ length path.now + 1)
+            | None ↦ (length path.now ≡ 0) ⊎ (4096 ≤ length path.now) ⊎ (specs.zero_free path.now ≡ false)
+        ]
+    }
+    panics_only_if { ⊥ }
+{
+    if path.is_empty() || path.len() >= sys::FILE_PATH_MAX {
+        return None;
+    }
+    for &byte in path {
+        if byte == 0 {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(path.len() + 1);
+    out.extend_from_slice(path);
+    out.push(0);
+    Some(out)
+}
+
+/// The size in a STATX's `struct ratio_stat`, of which `count` bytes arrived. `None` if fewer than
+/// all of it, or past `i64::MAX`, which no file has: the claim rests on nothing the driver wrote.
+pub fn decode_len(bytes: &[u8], count: usize) -> Option<u64>
+    ensures { elim result [ Some it ↦ it ≤ 9223372036854775807 | None ↦ ⊤ ] }
+    panics_only_if { ⊥ }
+{
+    if count < sys::STAT_BYTES || bytes.len() < sys::STAT_BYTES {
+        return None;
+    }
+    let size = u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if size > i64::MAX as u64 { None } else { Some(size) }
+}
+
+/// An open file. Dropping it closes it through the ring, after the ops it still has.
+pub struct File {
+    fd: i32,
+}
+
+impl File {
+    /// Opens `path`, relative to the working directory, as `options` say. A path that is empty,
+    /// has a NUL in it, or reaches `sys::FILE_PATH_MAX` bytes is `Err` (InvalidInput) before the
+    /// driver sees it; flags the driver refuses (no read or write, or a create or truncate
+    /// without a write) are `Err` (EINVAL).
+    pub async fn open(path: &[u8], options: OpenOptions) -> io::Result<File>
+        ensures { (length path.now ≡ 0) ⊎ (4096 ≤ length path.now) ⊎ (specs.zero_free path.now ≡ false) → elim result [ Ok _ ↦ ⊥ | Err _ ↦ ⊤ ] }
+    {
+        let Some(data) = encode_path(path) else { return Err(io::ErrorKind::InvalidInput.into()) };
+        let op = sys::Op::of(sys::OPENAT, -1, options.flags, options.mode as u64);
+        let (result, _, _) = Op::new(op, data).await;
+        Ok(File { fd: sys::check(result)? })
+    }
+
+    /// Reads into all of `buffer` from `offset`; the count says how much of it is new, 0 at the
+    /// end of the file.
+    pub async fn read_at(&self, buffer: Vec<u8>, offset: u64) -> (io::Result<usize>, Vec<u8>)
+        ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+    {
+        transfer(sys::READ, self.fd, buffer, offset).await
+    }
+
+    /// Writes all of `buffer` or a prefix of it at `offset`, whose length is the count.
+    pub async fn write_at(&self, buffer: Vec<u8>, offset: u64) -> (io::Result<usize>, Vec<u8>)
+        ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+    {
+        transfer(sys::WRITE, self.fd, buffer, offset).await
+    }
+
+    /// Writes every byte of `buffer` from `offset` on, and gives it back as it was. A write of
+    /// nothing is `Err` (WriteZero).
+    pub async fn write_all_at(&self, buffer: Vec<u8>, offset: u64) -> (io::Result<()>, Vec<u8>)
+        ensures { length result.1 ≡ length buffer }
+    {
+        write_whole(sys::WRITE, self.fd, buffer, offset).await
+    }
+
+    /// Waits until the file's data and metadata are on the device.
+    pub async fn sync_all(&self) -> io::Result<()> {
+        self.sync(0).await
+    }
+
+    /// Waits until the file's data, and the metadata needed to read it, are on the device.
+    pub async fn sync_data(&self) -> io::Result<()> {
+        self.sync(sys::FSYNC_DATA).await
+    }
+
+    async fn sync(&self, flags: u64) -> io::Result<()> {
+        let (result, _, _) = Op::new(sys::Op::of(sys::FSYNC, self.fd, flags, 0), Vec::new()).await;
+        sys::check(result)?;
+        Ok(())
+    }
+
+    /// The file's length in bytes, at most `i64::MAX`.
+    pub async fn len(&self) -> io::Result<u64>
+        ensures { elim result [ Ok it ↦ it ≤ 9223372036854775807 | Err _ ↦ ⊤ ] }
+    {
+        let op = sys::Op::of(sys::STATX, self.fd, sys::STAT_BYTES as u64, 0);
+        let (result, bytes, _) = Op::new(op, vec![0u8; sys::STAT_BYTES]).await;
+        let count = sys::count(sys::check(result)?, bytes.len());
+        decode_len(&bytes, count).ok_or(io::Error::from_raw_os_error(sys::EIO))
+    }
+
+    /// Cuts the file to `len` bytes, or grows it with zeros.
+    pub async fn set_len(&self, len: u64) -> io::Result<()> {
+        let (result, _, _) = Op::new(sys::Op::of(sys::FTRUNCATE, self.fd, 0, len), Vec::new()).await;
+        sys::check(result)?;
+        Ok(())
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        runtime::close(self.fd);
+    }
+}
