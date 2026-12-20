@@ -17,7 +17,7 @@ awk -v fns="$fns" '
     { print; for (g in left) if ($0 ~ ("[ *]" g "\\(.*\\) \\{$")) { print "    //@ assert vacuity: \\false;"; delete left[g] } }
     END { for (g in left) { print "vacuity: no body for " g > "/dev/stderr"; bad = 1 } exit bad }' common.c > "$dir/common.c"
 (cd "$dir" && $cmd common.c -wp-fct "$fns" -wp-prop=vacuity -wp-no-rte) > "$dir/vacuity.log" 2>&1
-grep -E '^\[wp\] \[[A-Za-z]+\] typed_.*_assert|Proved goals' "$dir/vacuity.log" | sed 's/ (.*//'
-probes=$(grep -c '^\[wp\] \[[A-Za-z]*\] typed_.*_assert' "$dir/vacuity.log" || true)
+grep -E '^\[wp\] \[[A-Za-z]+\] [a-z]*_.*_assert|Proved goals' "$dir/vacuity.log" | sed 's/ (.*//'
+probes=$(grep -c '^\[wp\] \[[A-Za-z]*\] [a-z]*_.*_assert' "$dir/vacuity.log" || true)
 [ "$probes" -eq $# ] || { echo "vacuity: $probes probes for $# functions"; exit 1; }
 grep -Eq 'Proved goals: +0 / ' "$dir/vacuity.log" || { echo "vacuity: a probe proved \\false"; exit 1; }

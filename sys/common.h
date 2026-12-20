@@ -49,7 +49,7 @@ extern const struct opcode {
 // User 0 tagged: push refuses tagged users, and user 0 holds no data, so no op of a
 // binding's has it in the kernel and no held slot is its.
 #define CUT_USER DATA_TAG
-#define TAGGED(user) (((user) & DATA_TAG) && ((uint32_t)(user) & ~(uint32_t)DATA_TAG) < RATIO_MAX_HELD)
+#define TAGGED(user) ((uint32_t)(user) >= DATA_TAG && (uint32_t)(user) < DATA_TAG + RATIO_MAX_HELD)
 
 // The start of the held bytes of an op with a peer (SENDTO, RECVFROM), before its payload:
 // the peer as the OS's sockaddr, and room for the backend's own records of the call, which
@@ -79,23 +79,40 @@ _Static_assert(sizeof(struct mhead) == RATIO_MAX_DATA - RATIO_MAX_DATAGRAM_MSG, 
 // source), -RATIO_EINVAL (a segment above 65535, a source of another family than INET or INET6).
 // And back: a RECVMSG's control messages of `len` bytes into `dgram`'s segment, tos, local and
 // ifindex. socket.c, for every backend.
+/*@ requires \valid_read(dgram) && \valid(control + (0 .. CONTROL - 1)) && \valid(len);
+    requires \separated(control + (0 .. CONTROL - 1), len);
+    assigns control[0 .. CONTROL - 1], *len;
+    ensures \result == 0 || \result == -RATIO_EOPNOTSUPP || \result == -RATIO_EINVAL;
+    ensures \result == 0 ==> *len <= CONTROL;
+*/
 int to_control(const struct ratio_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len);
 /*@ requires \valid_read(control + (0 .. CONTROL - 1)) && \valid(dgram);
     assigns *dgram;
 */
 void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgram);
 
-// `ratio`, a struct ratio_addr of `ratio_len` bytes, as the OS's sockaddr in `addr` (128
-// bytes) with its length in *len: 0, -RATIO_EAFNOSUPPORT or -RATIO_EINVAL. And back, for a
-// sockaddr of `len` bytes, into a whole struct ratio_addr. socket.c, for every backend.
-/*@ requires \valid_read((uint8_t *)ratio + (0 .. ratio_len - 1));
+// The longest Unix socket path the OS takes, with no NUL: sockaddr_un's sun_path (socket.c
+// checks it).
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#define UNIX_PATH 104u
+#else
+#define UNIX_PATH 108u
+#endif
+
+// `ratio` as the OS's sockaddr in `addr` (128 bytes) with its length in *len: 0;
+// -RATIO_EAFNOSUPPORT for a family that is no RATIO_AF_*, or NONE; -RATIO_EINVAL for a Unix
+// path longer than UNIX_PATH. And back, for a sockaddr of `len` bytes, into a whole struct
+// ratio_addr. socket.c, for every backend.
+/*@ requires \valid_read(ratio);
     requires \valid((uint8_t *)addr + (0 .. 127)) && \valid(len);
     requires \separated((uint8_t *)addr + (0 .. 127), len);
     assigns ((uint8_t *)addr)[0 .. 127], *len;
     ensures \result == 0 || \result == -RATIO_EAFNOSUPPORT || \result == -RATIO_EINVAL;
+    ensures \result == -RATIO_EAFNOSUPPORT <==> ratio->family == RATIO_AF_NONE || ratio->family > RATIO_AF_UNIX;
+    ensures \result == -RATIO_EINVAL <==> ratio->family == RATIO_AF_UNIX && ratio->len > UNIX_PATH;
     ensures \result == 0 ==> 0 < *len <= 128;
 */
-int to_sockaddr(const void *ratio, size_t ratio_len, void *addr, int32_t *len);
+int to_sockaddr(const struct ratio_addr *ratio, void *addr, int32_t *len);
 /*@ requires \valid_read((uint8_t *)addr + (0 .. 127)) && \valid(ratio);
     assigns *ratio;
 */

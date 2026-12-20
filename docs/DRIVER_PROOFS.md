@@ -5,19 +5,29 @@ and 6). This page says what Frama-C/WP proves of `sys/common.c`, the bookkeeping
 assumes, how each proof was checked to mean something, and what is left. It states only results that were run.
 
 ```sh
-make -C sys prove           # every goal of PROVE_FCT; fails on any timeout or unknown
+make -C sys prove           # every goal of the proved functions; fails on any timeout or unknown
 make -C sys prove-vacuity   # each proved function's requires must be satisfiable
+make -C sys mutants         # each mutant of sys/proof/mutants.tsv must fail its proof
 ```
 
-Both run Frama-C 33.0 with Alt-Ergo 2.6.2, as in the `framac/frama-c:33.0` image; the `prove` job of
-`.github/workflows/driver.yml` runs both in that image on each push to `sys/`. WP checks every contract and, with
-`-wp-rte`, every memory access, signed overflow, shift and cast: 60 s a goal, six goals at once, 1.5 GB a prover, no
-cache, so every run proves every goal again. To run it locally in the same image:
+All three run Frama-C 33.0 with Alt-Ergo 2.6.2, as in the `framac/frama-c:33.0` image; the `prove` job of
+`.github/workflows/driver.yml` runs the first two in that image on each push to `sys/`. WP checks every contract and,
+with `-wp-rte`, every memory access, signed overflow, shift and cast: 60 s a goal, six goals at once, 1.5 GB a prover,
+no cache, so every run proves every goal again. Locally, `sys/proof/box.sh` runs a command in the same image, with
+`sys/` mounted and the container capped at `BOX_MEM` (10G) in a systemd scope, so a prover that runs away is killed,
+not the machine:
 
 ```sh
-podman run --rm -v "$PWD":/w:Z -w /w --user root -e HOME=/root -e OPAMROOT=/home/opam/.opam \
-    docker.io/framac/frama-c:33.0 sh -c 'why3 config detect && make -C sys prove prove-vacuity'
+cd sys && proof/box.sh make prove prove-vacuity mutants
 ```
+
+`make prove` runs WP three times over `common.c`, each on its own list of functions in `sys/Makefile`:
+`PROVE_FCT` in WP's Typed model, `PROVE_BYTES_FCT` in its Bytes model (the functions that move structs in and out of
+bytes, which the Typed model refuses), and `PROVE_SPLIT_FCT` in the Typed model with `-wp-split`, one goal per path
+and conjunct, for a function whose whole goals are too large for Alt-Ergo. `make mutants` (`sys/proof/mutants.sh`)
+copies `sys/` once per row of `sys/proof/mutants.tsv`, applies that row's change to `common.c`, and proves that one
+function, `MUTANTS_PAR` mutants at once; a row's function written `bytes:f` or `split:f` is proved in that run. It
+fails if a verdict differs from the row's expected one, or a row's pattern isn't found exactly once.
 
 **No Z3, and only sound provers count.** Z3 4.16 under Why3 1.8.2 proves false goals: an earlier "276 of 276" for
 this file leaned on it and was withdrawn. The repro is [sys/proof/z3_unsound_repro.c](../sys/proof/z3_unsound_repro.c),
@@ -59,12 +69,44 @@ Each keeps the invariant, so each is proved for any state the others leave:
 So, of the axioms Rattle assumes, stage 0 proves: a stale handle or lease id is refused, never reaching another
 driver's or another serial's buffer; a lent buffer belongs to at most one op; and a lease's bytes are its own.
 
+## Stage 1: push's checks
+
+**25 functions, 1459 goals, Alt-Ergo only**: 423 in the Typed model, 94 in the Bytes model and 942 split (below).
+All prove at a 20 s timeout, the slowest in 14.5 s; none proves `\false` at its entry.
+
+`push` is a table and small checkers now. `KINDS` in `common.c` has one row per kind of data (`enum data`, which
+`OPCODES` gives each opcode): which way the data goes (none, in, out), the tail an input carries after its payload
+(SENDTO's `ratio_addr`, SENDMSG's `ratio_dgram`), the one length an input may have (CONNECT's 120 bytes, TIMEOUT's 16),
+the room an output gets whatever `op->len` (STATX's 256), and whether a lent buffer may carry it. `ratio_driver_take_buf`
+reads the same `plain` column. Each checker gives 0 or the error that refuses the op, and `push` applies them in
+CONTRACT.md's order:
+
+| Function | Proved |
+|---|---|
+| `check_opcode` | -EBADF for an op on one of the driver's own fds; -EINVAL exactly when the fd is fine and the opcode is unknown; on 0, a CLOSE's fd is no live driver's and none a backend keeps. |
+| `check_user` | -EINVAL exactly for `NOTIFY_USER`, a tagged user, or, for an op with data, user 0 or one whose low 32 bits are at least `RATIO_MAX_HELD`. |
+| `check_len` | The op's held length exactly when it is valid (`len_ok`): a lent buffer only for plain bytes, data no shorter than its tail, a payload within `RATIO_MAX_DATA` with its head, an exact length where the row has one, no input from NULL. The length is `op_len`, the spec's own: the lent buffer's `data_len`, STATX's room, an output's `op->len`, an input's data less its tail. Otherwise -EINVAL. |
+| `check_path` | 0 exactly for OPENAT's path of 1 ..= 4096 bytes whose only NUL is its last (`path_ok`). |
+| `check_flags` | 0 exactly for OPENAT's known flags that read or write, making or cutting only with a write (`flags_ok`). |
+| `check_addr` (Bytes) | The address, read out of the data into a `struct ratio_addr`, refused with -EAFNOSUPPORT when its family is none of INET, INET6, UNIX (a SENDMSG's NONE excepted: no destination), and with -EINVAL for a Unix path over `UNIX_PATH` (108; 104 on the BSDs); on 0, the sockaddr's length is 1 ..= 128 and the control messages' at most 240. |
+| `push` | Keeps `SHARED_OK`; gives only CONTRACT.md's errors (0, -EBADF, -EINVAL, -EAFNOSUPPORT, -EOPNOTSUPP, -ENOMEM, -EEXIST, -ENOENT, -EBUSY); an unknown opcode, a reserved user, a length `check_len` refuses, and a bad OPENAT path or flags each give -EINVAL, or -EBADF from the fd check before; user 0 or an out-of-range user on an op with data gives one of those or the address's error, which comes before it in CONTRACT.md's order; on 0, none of these holds, and an op with data holds its slot, IN_OS. |
+| `enqueue` (split) | What `push` does once its checks pass: the held slot (-ENOMEM, -EEXIST), the lent buffer (-ENOENT, -EBUSY, -EINVAL past its size), the backend's room, then the bytes. Keeps `SHARED_OK`; on 0 the op with data holds its slot, IN_OS. |
+| `hold` | Records the op's held bytes in its free slot and its lent buffer as HELD: `release` undone. Keeps `SHARED_OK`, links included. |
+| `fill` (Bytes) | Writes the held bytes only: CONNECT's sockaddr, a datagram op's head and an input's payload, within `msg + len` bytes. |
+
+`enqueue`, `hold` and `fill` each have one caller and exist for the proof: as one function `push`'s goals ran out of
+memory above 8 GB, and the Typed model can't write a head into bytes. `held_slot` is apart for the same reason (its
+contract is trusted, below).
+
+The bad-address clauses are proved over the `struct ratio_addr` that `check_addr` copies out of the caller's bytes. The
+copy itself, bytes to struct, is `memcpy`'s: WP proves nothing about which struct a run of bytes is, in either model.
+
 ## How the proofs were checked
 
 A proof can pass for the wrong reason. Each claim above passed three checks:
 
-1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 15
-   must fail, and do (0 of 15 proved). A proved probe would mean that function's requires are contradictory under
+1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 25
+   must fail, and do (0 of 25 proved). A proved probe would mean that function's requires are contradictory under
    WP's memory model, and its proofs empty. One was: kept as a plain value, as WP keeps a global whose address C
    never takes, the handle table made every live driver contradictory, and `owned` without its generation check
    still "proved". `-wp-alias-vars=table` fixed it (ISSUES.md, "Proof tool issues", 2).
@@ -73,8 +115,8 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
 3. **Behaviour.** No refactor below changes what the driver does: `make -C sys test`, the fuzzer (150 s each on
    io_uring and on epoll, ASan and UBSan) and `bazel test //:driver_test //:ratio_test` pass.
 
-21 mutants, each run with `make prove PROVE_FCT=<function>`. 19 are killed; one is equivalent and one survives,
-both explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
+53 mutants, the rows of `sys/proof/mutants.tsv`, run by `make mutants` (stage 0's 21, stage 1's 32). 52 are killed;
+one is equivalent and one survives, both explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
 clause at the point it must hold, so its failing is the clause's.
 
 | Mutant | Function | Change | Fails |
@@ -98,8 +140,43 @@ clause at the point it must hold, so its failing is the clause's.
 | `arrived_output` | `arrived` | count an input op's result | ensures (11/12) |
 | `class_off_by_one` | `class_of` | one class higher | ensures (13/14) |
 | `take_len` | `ratio_driver_take` | pass `out_len + 1` | requires, assigns, ensures (8/11) |
+| `opcode_own_fd` | `check_opcode` | drop the own-fd check | ensures (17/20) |
+| `opcode_bound` | `check_opcode` | `opcode > N` for `opcode >= N` | an index bound (24/25) |
+| `opcode_close` | `check_opcode` | let a CLOSE of a driver's fd through | ensures (22/23) |
+| `user_notify` | `check_user` | accept `NOTIFY_USER` | ensures (9/10) |
+| `user_tagged` | `check_user` | accept a tagged user | ensures (9/10) |
+| `user_zero` | `check_user` | accept user 0 with data | ensures (9/10) |
+| `user_bound` | `check_user` | `> RATIO_MAX_HELD` for `>=` | ensures (10/11) |
+| `len_lent` | `check_len` | let a lent buffer carry any kind | ensures (27/28) |
+| `len_tail` | `check_len` | hold the tail as payload | ensures (27/29) |
+| `len_head` | `check_len` | leave the head out of the limit | ensures (27/29) |
+| `len_exact` | `check_len` | drop the exact length | ensures (27/28) |
+| `len_null` | `check_len` | refuse NULL input only when empty | ensures (28/29) |
+| `path_last` | `check_path` | accept a path with no NUL | ensures (15/16) |
+| `path_max` | `check_path` | allow 4097 bytes | ensures (15/16) |
+| `flags_known` | `check_flags` | accept unknown flags | ensures (8/9) |
+| `flags_width` | `check_flags` | the known-flag mask 32 bits wide | ensures (9/10): flags above bit 31 would pass |
+| `flags_makes` | `check_flags` | CREATE, TRUNCATE or EXCL without a write | ensures (7/8) |
+| `addr_msg` | `check_addr` | don't convert SENDTO's address | ensures (49/51) |
+| `addr_meta_none` | `check_addr` | treat every SENDMSG as to the connected peer | ensures (55/57) |
+| `addr_control` | `check_addr` | convert the metadata even after a bad address | ensures (55/58) |
+| `fill_payload` | `fill` | copy one byte past the payload | memmove's requires, assigns (33/36) |
+| `fill_control` | `fill` | copy 16 bytes past the control messages | memcpy's requires (34/36) |
+| `push_reserved` | `push` | drop the reserved-user check | ensures (32/33) |
+| `push_slot` | `push` | drop the slot check of a user with data | `enqueue`'s requires (31/32) |
+| `push_path` | `push` | drop OPENAT's path check | ensures (31/33) |
+| `push_flags` | `push` | drop OPENAT's flag check | ensures (31/33) |
+| `enqueue_exists` | `enqueue` | drop -EEXIST | `hold`'s requires (937/941) |
+| `enqueue_busy` | `enqueue` | drop -EBUSY for a HELD lent buffer | `hold`'s requires (940/941) |
+| `enqueue_size` | `enqueue` | drop the lent buffer's size check | an assert (940/941) |
+| `hold_phase` | `hold` | leave the lent buffer LENT | an assert (29/30) |
+| `hold_user` | `hold` | record user 0 on the lent buffer | an assert (29/30) |
 | `class_small` | `class_of` | `len < 32` for `len <= 32` | rejected (12/14), but **equivalent**: at 32 the clz path gives class 0 too. WP rejects it only because the clz contract's second special case starts at 64. |
-| `release_class` | `release` | give a buffer back as `class_of(len)`, without its head | **survives** (48/48): `unpool` is trusted and its contract doesn't tie a buffer to the class it came from. The typed pool (step 2 below) records each buffer's class, which kills it. |
+| `release_class` | `release` | give a buffer back as `class_of(len)`, without its head | **survives** (48/48): `unpool` is trusted and its contract doesn't tie a buffer to the class it came from. The typed pool (step 1 below) records each buffer's class, which kills it. |
+
+A first `len_tail`, `data_len + 1 < tail` for `data_len < tail`, still proved: the tail check is redundant, as data
+shorter than its tail wraps the payload's length past `RATIO_MAX_DATA`, which the next check refuses. The check stays,
+as the reason a length is refused, and the row mutates the length itself.
 
 `class_of` is proved to fit `len`, not to give the smallest class that does: a larger class wastes memory but is
 safe, so the contract doesn't say more.
@@ -112,8 +189,14 @@ Each assumption is written in the code next to what it covers.
 |---|---|---|
 | Threads don't race: atomics are plain reads and writes | `sys/proof/proof.h` | WP has no concurrency model. The table lock, cross-thread notify, the returned-lease stack and IOCP's epochs are checked by TSan and `driver_test`, and model-checked with GenMC ([below](#concurrency-the-lock-free-code-under-genmc)). |
 | `take_returns` keeps `table_ok`, touching only the slot's return stack and its driver's lent table | contract in `common.c` | It takes the stack other threads push returned leases onto, by an atomic exchange. |
-| `pooled` and `unpool` keep `SHARED_OK` and give a buffer of the class's size | contracts in `common.c` | Their spare list is linked through the buffers' own first bytes, a cast WP's typed model refuses (removed in step 2 below). ASan and the fuzzer check them. |
-| `ratio_driver_take_msg` meets its contract | `common.c` | Its last 10 goals, about the copy and the message write, time out; step 3 below proves it. `ratio_driver_take` is proved on it. |
+| `pooled` and `unpool` keep `SHARED_OK`; `pooled` gives a buffer of the class's size, outside the driver's struct and tables | contracts in `common.c` | Their spare list is linked through the buffers' own first bytes, a cast WP's typed model refuses (removed in step 1 below). ASan and the fuzzer check them. |
+| `held_slot` keeps `SHARED_OK` and gives the slot of the user's low 32 bits, or NULL | contract in `common.c` | It grows the held table with `realloc`, which WP doesn't follow. |
+| `backend_room` changes nothing and gives 0, -EBUSY or -ENOMEM; `backend_queue` keeps `SHARED_OK`, writing only the op's `op` field and its held bytes | `common.c`, under `__FRAMAC__` | Each backend's own queue, which common.c doesn't model. |
+| `to_sockaddr` refuses exactly a family that is none of INET, INET6, UNIX (-EAFNOSUPPORT) and a Unix path over `UNIX_PATH` (-EINVAL), and gives 1 ..= 128 bytes; `to_control` gives 0, -EOPNOTSUPP or -EINVAL and at most 240 bytes | contracts in `common.h` | `socket.c`, step 4 below, which needs the OS's sockaddr structs. |
+| `memcpy` copies bytes into a struct | Frama-C's libc | Which struct a run of bytes is lies outside both models: `push`'s address checks are proved over the copy. |
+| The Bytes model is sound | `-wp-model Bytes` | Frama-C 33 calls it experimental. It proves only `check_addr` and `fill`, the two functions that move structs in and out of bytes; each is checked by mutants like the rest. |
+| WP's memory-model hypotheses: a pointer argument points into none of `common.c`'s globals (the handle table, `OPCODES`, `KINDS`, the fd bitmap) | stated by WP for each function (`Memory model hypotheses` in the log) | Callers pass the caller's or the driver's heap memory. |
+| `ratio_driver_take_msg` meets its contract | `common.c` | Its last 10 goals, about the copy and the message write, time out; step 2 below proves it. `ratio_driver_take` is proved on it. |
 | `backend_notify` keeps the driver and gives at most 0 | `common.c` | A write to the backend's own fd or port. |
 | `__builtin_clzll(x)` counts leading zeros | `sys/proof/proof.h` | A compiler builtin. Two of its ensures are special cases of the first (`x < 2^26 ⇒ ≥ 38`, `x ≥ 64 ⇒ ≤ 57`), stated because no prover relates powers of two across a variable shift. |
 | `ids_left`: the thread-id counter is below 2^64 - 1 | `common.c` | Each new thread takes the next id; 2^64 threads don't happen. |
@@ -131,6 +214,12 @@ None changes behaviour (point 3 above).
 - **`owned` and `ratio_driver_notify` read the generation as `handle / 2^32`**, the same value as the shift.
 - **`class_of` names its leading-zero count** and asserts the bound it relies on.
 - **`DRIVERS` moved to `common.h`**, so the invariant can name it.
+- **`push` is a table and checkers** (stage 1, above). `TAGGED` is a range of the low 32 bits instead of a bit and a
+  mask, the same users; the OPENAT flag masks are 64 bits wide. `to_sockaddr` takes a typed `struct ratio_addr`, and
+  `socket.c`'s three callers share `addr_in`, which copies the caller's bytes and replaced `family_of`. `fill` copies
+  the payload with `memmove`, as nothing tells the proof the caller's data is no spare buffer. `enqueue` takes the op
+  by value, so the proof knows the bytes it writes aren't the op. `check_len` negates its error as an `int64_t`:
+  Frama-C gives an enum constant the enum's unsigned type, where C gives `int`.
 - **`SHARED_OK` is a macro of four conjuncts**, and `held_ok` and `lent_ok` are macros over each entry's value: the
   prover then has each part as a hypothesis of its own, and matches a write against the very term the invariant reads.
 
@@ -138,16 +227,13 @@ None changes behaviour (point 3 above).
 
 In the order it will be done:
 
-1. **`push` as a table.** A per-opcode row read by small checkers (user, opcode, length, address, flags), each with a
-   contract, proving CONTRACT.md's exact error for NOTIFY_USER, TAGGED, user 0, an oversized length and a bad
-   `ratio_addr`. As one function, its goal generation alone ran out of memory above 8 GB.
-2. **Typed pool and head nodes**, so `pooled`, `unpool` and `write_msg` need no cast and lose their trusted contracts.
-3. **`take_msg` copies at most `min(out_len, arrived)`**, and `arrived` is at most the held length, so a take never
+1. **Typed pool and head nodes**, so `pooled`, `unpool` and `write_msg` need no cast and lose their trusted contracts.
+2. **`take_msg` copies at most `min(out_len, arrived)`**, and `arrived` is at most the held length, so a take never
    leaks an earlier op's bytes.
-4. **The lent buffer's lifecycle**: `ratio_buf_free` gives -EBUSY while the OS has the buffer, and
+3. **The lent buffer's lifecycle**: `ratio_buf_free` gives -EBUSY while the OS has the buffer, and
    `ratio_buf_return`'s path (driver 2.4), on the links invariant proved here.
-5. **`socket.c`'s bounds**: `to_sockaddr`, `from_sockaddr` and `from_control`, whose contracts are trusted today.
-6. **An Eva pass** over `common.c` and `socket.c` for run-time errors in the functions WP doesn't reach.
+4. **`socket.c`'s bounds**: `to_sockaddr`, `from_sockaddr` and `from_control`, whose contracts are trusted today.
+5. **An Eva pass** over `common.c` and `socket.c` for run-time errors in the functions WP doesn't reach.
 
 Not planned for WP: `uring.c`, `epoll.c`, `kqueue.c` and `iocp.c` talk to the kernel through structs that would need
 modelling first, and the concurrent parts are a model checker's (GenMC, [below](#concurrency-the-lock-free-code-under-genmc)), not WP's.

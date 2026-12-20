@@ -69,7 +69,7 @@ static void *first_realloc(void *old, size_t n) {
 // socket.c's and posix.c's work, which no harness reaches: GenMC can't make their calls.
 #include "common.h"
 #define UNREACHED { assert(!"not modelled"); __builtin_unreachable(); }
-int to_sockaddr(const void *r, size_t n, void *a, int32_t *l) UNREACHED
+int to_sockaddr(const struct ratio_addr *r, void *a, int32_t *l) UNREACHED
 void from_sockaddr(const void *a, int32_t l, struct ratio_addr *r) UNREACHED
 int to_control(const struct ratio_dgram *g, size_t p, uint8_t *c, uint32_t *l) UNREACHED
 void from_control(const uint8_t *c, uint32_t l, struct ratio_dgram *g) UNREACHED

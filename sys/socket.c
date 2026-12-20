@@ -103,13 +103,13 @@ static const struct {
     [RATIO_AF_UNIX] = {AF_UNIX, offsetof(struct sockaddr_un, sun_path)},
 };
 #define NFAMILIES (sizeof FAMILIES / sizeof *FAMILIES)
+_Static_assert(NFAMILIES == RATIO_AF_UNIX + 1, "to_sockaddr's contract: every family up to UNIX, NONE apart");
+_Static_assert(sizeof(((struct sockaddr_un *)0)->sun_path) == UNIX_PATH, "UNIX_PATH is the OS's");
 _Static_assert(sizeof(struct sockaddr_un) <= sizeof(((struct head *)0)->addr), "a head holds any sockaddr");
 _Static_assert(sizeof(struct ratio_addr) == 120 && sizeof(struct ratio_msg) == 128, "the portable layouts");
 
-int to_sockaddr(const void *ratio, size_t ratio_len, void *addr, int32_t *len) {
-    struct ratio_addr a;
-    if (ratio_len != sizeof a) return -RATIO_EINVAL;
-    memcpy(&a, ratio, sizeof a);
+int to_sockaddr(const struct ratio_addr *ratio, void *addr, int32_t *len) {
+    struct ratio_addr a = *ratio;
     if (a.family == RATIO_AF_NONE || a.family >= NFAMILIES) return -RATIO_EAFNOSUPPORT;
     struct sockaddr_storage s;
     memset(&s, 0, sizeof s);
@@ -131,7 +131,7 @@ int to_sockaddr(const void *ratio, size_t ratio_len, void *addr, int32_t *len) {
     case RATIO_AF_UNIX: {
         // The path with no NUL: Linux and Windows take one of 108 bytes, the BSDs of 104.
         struct sockaddr_un *un = (struct sockaddr_un *)&s;
-        if (a.len > sizeof un->sun_path) return -RATIO_EINVAL;
+        if (a.len > UNIX_PATH) return -RATIO_EINVAL;
         memcpy(un->sun_path, a.bytes, a.len);
         size += (socklen_t)a.len;
         break;
@@ -225,12 +225,12 @@ static int open_socket(uint32_t family, int type) {
     return (int)s;
 }
 
-// The family a ratio_addr names, or RATIO_AF_NONE if it is no ratio_addr.
-static uint32_t family_of(const void *addr, size_t addr_len) {
-    struct ratio_addr a;
-    if (addr_len != sizeof a) return RATIO_AF_NONE;
-    memcpy(&a, addr, sizeof a);
-    return a.family;
+// A binding's address of `addr_len` bytes as a struct ratio_addr in *a and the OS's sockaddr in
+// s, its length in *len: 0, or -RATIO_EINVAL if it is no ratio_addr, or to_sockaddr's error.
+static int addr_in(const void *addr, size_t addr_len, struct ratio_addr *a, struct sockaddr_storage *s, int32_t *len) {
+    if (addr_len != sizeof *a) return -RATIO_EINVAL;
+    memcpy(a, addr, sizeof *a);
+    return to_sockaddr(a, s, len);
 }
 
 // `step` on a socket, closing it if the step fails: the socket, or -RATIO_E*.
@@ -242,17 +242,17 @@ static int kept(int fd, int failed) {
 }
 
 int ratio_listen(const void *addr, size_t addr_len, int32_t backlog) {
+    struct ratio_addr a;
     struct sockaddr_storage s;
     int32_t len;
-    int bad = to_sockaddr(addr, addr_len, &s, &len);
+    int bad = addr_in(addr, addr_len, &a, &s, &len);
     if (bad) return bad;
-    uint32_t family = family_of(addr, addr_len);
-    int fd = open_socket(family, SOCK_STREAM);
+    int fd = open_socket(a.family, SOCK_STREAM);
 #ifndef _WIN32
     // No SO_REUSEADDR on Windows: there it lets another socket take the port, and Windows
     // binds over TIME_WAIT without it.
     int on = 1;
-    if (fd >= 0 && family != RATIO_AF_UNIX) fd = kept(fd, setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) < 0);
+    if (fd >= 0 && a.family != RATIO_AF_UNIX) fd = kept(fd, setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) < 0);
 #endif
     if (fd >= 0) fd = kept(fd, bind((sock)fd, (struct sockaddr *)&s, (socklen_t)len) != 0);
     return fd >= 0 ? kept(fd, listen((sock)fd, backlog) != 0) : fd;
@@ -264,23 +264,22 @@ int ratio_socket(uint32_t family) {
 
 int ratio_bind_datagram(const void *addr, size_t addr_len) {
     struct ratio_addr a;
-    if (addr_len != sizeof a) return -RATIO_EINVAL;
-    memcpy(&a, addr, sizeof a);
     struct sockaddr_storage s;
     int32_t len;
+    int bad = addr_in(addr, addr_len, &a, &s, &len);
+    if (bad) return bad;
     // A Unix datagram socket that never binds can send, but not be answered.
     int unbound = a.family == RATIO_AF_UNIX && a.len == 0;
-    int bad = unbound ? 0 : to_sockaddr(addr, addr_len, &s, &len);
-    if (bad) return bad;
     int fd = open_socket(a.family, SOCK_DGRAM);
     return unbound ? fd : kept(fd, fd >= 0 && bind((sock)fd, (struct sockaddr *)&s, (socklen_t)len) != 0);
 }
 
 int ratio_connect_datagram(int32_t fd, const void *addr, size_t addr_len) {
     if (!sockets_ready()) return -RATIO_ENOSYS;
+    struct ratio_addr a;
     struct sockaddr_storage s;
     int32_t len;
-    int bad = to_sockaddr(addr, addr_len, &s, &len);
+    int bad = addr_in(addr, addr_len, &a, &s, &len);
     if (bad) return bad;
     return connect((sock)fd, (struct sockaddr *)&s, (socklen_t)len) != 0 ? LAST_ERROR() : 0;
 }

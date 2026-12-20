@@ -42,6 +42,30 @@ const struct opcode OPCODES[RATIO_OPCODES] = {
 };
 _Static_assert(sizeof(struct ratio_stat) <= STAT_ROOM, "STATX's room holds a ratio_stat");
 
+// What push checks of an op's data, by where it goes (enum data). A new kind is a row here and
+// in each backend's switch; push's checkers read nothing else.
+enum way { NOWHERE, INWARD, OUTWARD };
+static const struct kind {
+    enum way way;   // held data: none, input copied in, output the OS writes
+    uint32_t tail;  // input bytes after the payload, not held as such: SENDTO's ratio_addr, SENDMSG's ratio_dgram
+    uint32_t exact; // the one payload length an input may have, or 0: CONNECT's ratio_addr, TIMEOUT's two int64_t
+    uint32_t room;  // an output's held length whatever op->len, or 0: STATX's
+    int plain;      // plain bytes, which a lent buffer may carry (push_buf, take_buf)
+} KINDS[KEY + 1] = {
+    [NO_DATA] = {NOWHERE, 0, 0, 0, 0},
+    [IN_LEN] = {INWARD, 0, 0, 0, 1},
+    [IN_PEER] = {INWARD, 0, sizeof(struct ratio_addr), 0, 0},
+    [IN_MSG] = {INWARD, sizeof(struct ratio_addr), 0, 0, 0},
+    [OUT_MSG] = {OUTWARD, 0, 0, 0, 0},
+    [IN_META] = {INWARD, sizeof(struct ratio_dgram), 0, 0, 0},
+    [OUT_META] = {OUTWARD, 0, 0, 0, 0},
+    [IN_TIME] = {INWARD, 0, 2 * sizeof(int64_t), 0, 0},
+    [OUT_LEN] = {OUTWARD, 0, 0, 0, 1},
+    [IN_PATH] = {INWARD, 0, 0, 0, 0},
+    [OUT_STAT] = {OUTWARD, 0, 0, STAT_ROOM, 0},
+    [KEY] = {NOWHERE, 0, 0, 0, 0},
+};
+
 _Static_assert((size_t)1 << (MIN_SHIFT + CLASSES - 1) == RATIO_MAX_DATA, "the last class fits the largest op");
 // take_msg writes a RECVMSG's ratio_dgram as it writes a ratio_msg, in its first 128 bytes.
 _Static_assert(offsetof(struct ratio_dgram, flags) == offsetof(struct ratio_msg, flags) && sizeof(struct ratio_dgram) == 256,
@@ -108,8 +132,12 @@ static uint64_t driver_fds[DRIVER_FDS / 64];
 // Fds a backend keeps for the whole process, refused like a live driver's for good.
 static int kept_fds[2] = {-1, -1};
 
+/*@ // fd is a live driver's, or one a backend keeps.
+    predicate driver_owned(integer fd) =
+        fd >= 0 && ((fd < DRIVER_FDS && (driver_fds[fd / 64] >> (fd % 64) & 1) != 0) || fd == kept_fds[0] || fd == kept_fds[1]);
+*/
 /*@ assigns \nothing;
-    ensures \result != 0 <==> fd >= 0 && ((fd < DRIVER_FDS && (driver_fds[fd / 64] >> (fd % 64) & 1) != 0) || fd == kept_fds[0] || fd == kept_fds[1]);
+    ensures \result != 0 <==> driver_owned(fd);
 */
 int any_driver_fd(int fd) {
     return fd >= 0 && (((unsigned)fd < DRIVER_FDS && (driver_fds[fd / 64] >> (fd % 64) & 1)) || fd == kept_fds[0] || fd == kept_fds[1]);
@@ -304,6 +332,26 @@ int ratio_driver_close(int64_t handle) {
     ensures \result <= 0;
 */
 int backend_notify(struct shared *d);
+// The backend's queue: its own records, which common.c doesn't model, and the op's `op` field
+// and the OS's records in its head (uring's msghdr).
+/*@ requires SHARED_OK(d) && \valid_read(op);
+    assigns \nothing;
+    ensures \result == 0 || \result == -RATIO_EBUSY || \result == -RATIO_ENOMEM;
+*/
+int backend_room(struct shared *d, const struct ratio_op *op);
+/*@ requires SHARED_OK(d) && \valid_read(op);
+    requires held != \null ==> \valid(held) && \valid(held->bytes + (0 .. held_size(*held) - 1));
+    ensures SHARED_OK(d);
+    behavior none:
+        assumes held == \null;
+        assigns \nothing;
+    behavior some:
+        assumes held != \null;
+        assigns held->op, held->bytes[0 .. held_size(*held) - 1];
+    complete behaviors;
+    disjoint behaviors;
+*/
+void backend_queue(struct shared *d, const struct ratio_op *op, struct held *held);
 #endif
 
 /*@ // A handle the table calls live: in range, its slot open under its generation.
@@ -331,10 +379,15 @@ int ratio_driver_notify(int64_t handle) {
     return result;
 }
 
-// The held slot for `user`, grown to fit, or NULL if `user` is out of range or memory is out.
+// The held slot for `user`, grown to fit, or NULL when memory is out. Apart from push for the
+// proof: its contract is trusted (docs/DRIVER_PROOFS.md), as WP doesn't follow realloc.
+/*@ requires SHARED_OK(d) && (uint32_t)user < RATIO_MAX_HELD;
+    assigns d->held, d->held_cap;
+    ensures SHARED_OK(d);
+    ensures \result == \null || ((uint32_t)user < d->held_cap && \result == &d->held[(uint32_t)user]);
+*/
 static struct held *held_slot(struct shared *d, uint64_t user) {
     uint32_t index = (uint32_t)user;
-    if (index >= RATIO_MAX_HELD) return NULL;
     if (index >= d->held_cap) {
         size_t cap = d->held_cap ? d->held_cap : 64;
         while (cap <= index) cap *= 2;
@@ -343,13 +396,17 @@ static struct held *held_slot(struct shared *d, uint64_t user) {
         memset(grown + d->held_cap, 0, (cap - d->held_cap) * sizeof *grown);
         d->held = grown;
         d->held_cap = cap;
-        /*@ assert \forall integer j; 0 <= j < d->held_cap ==> held_ok(d, j); */
-        /*@ assert \forall integer j; 0 <= j < d->lent_cap ==> lent_ok(d, j); */
     }
     return &d->held[index];
 }
 
 // A buffer of class k: a spare one, or a new one. NULL when memory is out.
+// Trusted, not proved, as unpool below.
+/*@ requires SHARED_OK(d) && k < CLASSES;
+    assigns d->spare[k], d->spare_bytes;
+    ensures SHARED_OK(d);
+    ensures \result == \null || buf_ok(d, \result, 1 << (MIN_SHIFT + k));
+*/
 static uint8_t *pooled(struct shared *d, unsigned k) {
     uint8_t *bytes = d->spare[k];
     if (!bytes) return malloc((size_t)1 << (MIN_SHIFT + k));
@@ -494,104 +551,324 @@ static size_t arrived(const struct held *held) {
     return n < held->len ? n : held->len;
 }
 
-// axiom: OPENAT's path is the driver's own NUL-terminated bytes, so the OS reads no further: a
-// path of `len` bytes whose only NUL ends it, within RATIO_FILE_PATH_MAX; and known flags that
-// read or write, making or cutting the file only with a write (driver.h).
-static int opens(const struct ratio_op *op, const uint8_t *path, size_t len) {
-    uint64_t writes = RATIO_O_WRITE | RATIO_O_APPEND, makes = RATIO_O_CREATE | RATIO_O_TRUNCATE | RATIO_O_EXCL;
-    uint64_t flags = op->len;
-    return len && len <= RATIO_FILE_PATH_MAX && memchr(path, 0, len) == path + len - 1 && !(flags & ~(RATIO_O_READ | writes | makes)) &&
-           (flags & (RATIO_O_READ | writes)) && (!(flags & makes) || (flags & writes));
-}
+// push's checks, one checker a rule, each 0 or the -RATIO_E* that refuses the op (CONTRACT.md,
+// push), in the order push applies them. They read the op and the KINDS row of its opcode.
 
-// push and push_buf: `id` 0 copies `data` in (or allocates for output); another id is a
-// lent buffer, whose first `data_len` bytes the op sends or receives into.
-static int push(struct shared *d, const struct ratio_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
-    // axiom: no op touches the driver's own fds, and none closes any live driver's. An op
-    // that only reads another driver's fd steals a wake at worst, so the cheap own check
-    // does for those; closes, which are rare, take the lock for the full one.
+// axiom: no op touches the driver's own fds, and none closes any live driver's. An op that
+// only reads another driver's fd steals a wake at worst, so the cheap own check does for
+// those; closes, which are rare, take the lock for the full one. And no unknown opcode.
+/*@ requires \valid_read(d) && \valid_read(op);
+    assigns table_lock;
+    ensures \result == 0 || \result == -RATIO_EBADF || \result == -RATIO_EINVAL;
+    ensures op->fd == d->fds[0] || op->fd == d->fds[1] ==> \result == -RATIO_EBADF;
+    ensures \result == -RATIO_EINVAL <==> op->fd != d->fds[0] && op->fd != d->fds[1] && op->opcode >= RATIO_OPCODES;
+    ensures \result == 0 ==> op->opcode < RATIO_OPCODES && op->fd != d->fds[0] && op->fd != d->fds[1];
+    ensures \result == 0 && OPCODES[op->opcode].closes ==> !driver_owned(op->fd);
+*/
+static int check_opcode(const struct shared *d, const struct ratio_op *op) {
     if (driver_fd(d, op->fd)) return -RATIO_EBADF;
     if (op->opcode >= RATIO_OPCODES) return -RATIO_EINVAL;
-    if (OPCODES[op->opcode].closes) {
-        lock_table();
-        int theirs = any_driver_fd(op->fd);
-        unlock_table();
-        if (theirs) return -RATIO_EBADF;
-    }
-    enum data kind = OPCODES[op->opcode].data;
-    // A lent buffer carries plain bytes only: no address, no time.
-    if (id && kind != IN_LEN && kind != OUT_LEN) return -RATIO_EINVAL;
-    int input = kind == IN_LEN || kind == IN_PEER || kind == IN_MSG || kind == IN_META || kind == IN_TIME || kind == IN_PATH;
-    int output = kind == OUT_LEN || kind == OUT_MSG || kind == OUT_META || kind == OUT_STAT;
-    uint32_t msg = OPCODES[op->opcode].head;
-    // What ends a SENDTO's or SENDMSG's data after its payload: an address, or a ratio_dgram.
-    size_t tail = kind == IN_MSG ? sizeof(struct ratio_addr) : kind == IN_META ? sizeof(struct ratio_dgram) : 0;
-    size_t len = id ? data_len : kind == OUT_STAT ? STAT_ROOM : !input ? (output ? op->len : 0) : data_len >= tail ? data_len - tail : data_len;
-    if (len > RATIO_MAX_DATA - msg || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -RATIO_EINVAL;
-    if ((kind == IN_PEER && len != sizeof(struct ratio_addr)) || data_len < tail) return -RATIO_EINVAL;
-    if (!id && input && data_len && !data) return -RATIO_EINVAL;
-    if (kind == IN_PATH && !opens(op, data, data_len)) return -RATIO_EINVAL;
-    if (op->user == NOTIFY_USER || TAGGED(op->user)) return -RATIO_EINVAL;
-    // An address becomes the OS's sockaddr here, so a bad one refuses the push; and SENDMSG's
-    // metadata the OS's control messages. A SENDMSG to family NONE names no destination.
-    struct mhead m;
-    struct head *head = &m.head;
-    head->addr_len = sizeof head->addr;
-    m.control_len = CONTROL;
-    struct ratio_dgram dgram;
-    if (kind == IN_META) memcpy(&dgram, data + len, sizeof dgram);
-    if (kind == IN_META && dgram.peer.family == RATIO_AF_NONE) head->addr_len = 0;
-    if (kind == IN_PEER || kind == IN_MSG || (kind == IN_META && head->addr_len)) {
-        int bad = to_sockaddr(kind == IN_META ? (const uint8_t *)&dgram.peer : data + (kind == IN_MSG ? len : 0), sizeof(struct ratio_addr), head->addr, &head->addr_len);
-        if (bad) return bad;
-    }
-    if (kind == IN_META) {
-        int bad = to_control(&dgram, len, m.control, &m.control_len);
-        if (bad) return bad;
-    }
+    if (!OPCODES[op->opcode].closes) return 0;
+    lock_table();
+    int theirs = any_driver_fd(op->fd);
+    unlock_table();
+    return theirs ? -RATIO_EBADF : 0;
+}
 
-    struct held *held = NULL;
-    if (input || output) {
-        if (op->user == 0) return -RATIO_EINVAL;
-        held = held_slot(d, op->user);
-        if (!held) return (uint32_t)op->user >= RATIO_MAX_HELD ? -RATIO_EINVAL : -RATIO_ENOMEM;
-        if (held->bytes) return -RATIO_EEXIST;
+/*@ predicate reserved(uint64_t user) = user == NOTIFY_USER || TAGGED(user);
+    // An op with data keys its held slot by its user's low 32 bits.
+    predicate no_slot(uint64_t user) = user == 0 || (uint32_t)user >= RATIO_MAX_HELD;
+*/
+// axiom: the users the driver keeps for itself are no op's, and an op with data needs a user
+// that keys a held slot (CONTRACT.md §7).
+/*@ assigns \nothing;
+    ensures \result == 0 || \result == -RATIO_EINVAL;
+    ensures \result == -RATIO_EINVAL <==> reserved(user) || (way != NOWHERE && no_slot(user));
+*/
+static int check_user(uint64_t user, enum way way) {
+    if (user == NOTIFY_USER || TAGGED(user)) return -RATIO_EINVAL;
+    return way != NOWHERE && (user == 0 || (uint32_t)user >= RATIO_MAX_HELD) ? -RATIO_EINVAL : 0;
+}
+
+/*@ // The bytes op holds: a lent buffer's data_len; STATX's room; an output's op->len; an
+    // input's payload, its data less the tail.
+    logic integer op_len(struct ratio_op op, integer data_len, integer id) =
+        \let k = KINDS[OPCODES[op.opcode].data];
+        id != 0 ? data_len : k.room != 0 ? k.room : k.way == OUTWARD ? op.len : k.way == INWARD ? data_len - k.tail : 0;
+    predicate len_ok(struct ratio_op op, uint8_t *data, integer data_len, integer id) =
+        \let k = KINDS[OPCODES[op.opcode].data];
+        (id == 0 || k.plain != 0) && data_len >= k.tail &&
+        op_len(op, data_len, id) <= RATIO_MAX_DATA - OPCODES[op.opcode].head &&
+        (k.exact == 0 || op_len(op, data_len, id) == k.exact) &&
+        (id != 0 || k.way != INWARD || data_len == 0 || data != \null);
+*/
+// The op's held length, op_len, or -RATIO_EINVAL: a lent buffer for bytes it can't carry, data
+// short of its tail, a payload past RATIO_MAX_DATA with its head or not of its exact length,
+// input from NULL.
+/*@ requires \valid_read(op) && op->opcode < RATIO_OPCODES;
+    assigns \nothing;
+    ensures \result == -RATIO_EINVAL || 0 <= \result <= RATIO_MAX_DATA - OPCODES[op->opcode].head;
+    ensures \result >= 0 <==> len_ok(*op, data, data_len, id);
+    ensures \result >= 0 ==> \result == op_len(*op, data_len, id);
+*/
+// Negated as int64_t: Frama-C types an enum constant as its enum's unsigned type, not int.
+#define EINVAL64 (-(int64_t)RATIO_EINVAL)
+static int64_t check_len(const struct ratio_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
+    uint32_t head = OPCODES[op->opcode].head;
+    const struct kind k = KINDS[OPCODES[op->opcode].data];
+    if ((id && !k.plain) || data_len < k.tail) return EINVAL64;
+    size_t len = id ? data_len : k.room ? k.room : k.way == OUTWARD ? op->len : k.way == INWARD ? data_len - k.tail : 0;
+    if (len > RATIO_MAX_DATA - head || (k.exact && len != k.exact)) return EINVAL64;
+    return !id && k.way == INWARD && data_len && !data ? EINVAL64 : (int64_t)len;
+}
+
+/*@ predicate path_ok(uint8_t *path, integer len) =
+        0 < len <= RATIO_FILE_PATH_MAX && path[len - 1] == 0 && (\forall integer i; 0 <= i < len - 1 ==> path[i] != 0);
+*/
+// axiom: OPENAT's path is the driver's own NUL-terminated bytes, so the OS reads no further:
+// `len` bytes whose only NUL ends them, within RATIO_FILE_PATH_MAX.
+/*@ requires len == 0 || \valid_read(path + (0 .. len - 1));
+    assigns \nothing;
+    ensures \result == 0 || \result == -RATIO_EINVAL;
+    ensures \result == 0 <==> path_ok(path, len);
+*/
+static int check_path(const uint8_t *path, size_t len) {
+    if (!len || len > RATIO_FILE_PATH_MAX) return -RATIO_EINVAL;
+    size_t nul = 0;
+    /*@ loop invariant 0 <= nul <= len && \forall integer i; 0 <= i < nul ==> path[i] != 0;
+        loop assigns nul;
+        loop variant len - nul; */
+    while (nul < len && path[nul]) nul++;
+    return nul == len - 1 ? 0 : -RATIO_EINVAL;
+}
+
+// 64 bits wide, so ~ keeps the high bits of a flag word in the check.
+#define O_WRITES ((uint64_t)RATIO_O_WRITE | RATIO_O_APPEND)
+#define O_MAKES ((uint64_t)RATIO_O_CREATE | RATIO_O_TRUNCATE | RATIO_O_EXCL)
+/*@ predicate flags_ok(uint64_t flags) =
+        (flags & (UINT64_MAX - (RATIO_O_READ | O_WRITES | O_MAKES))) == 0 && (flags & (RATIO_O_READ | O_WRITES)) != 0 &&
+        ((flags & O_MAKES) == 0 || (flags & O_WRITES) != 0);
+*/
+// axiom: OPENAT's flags are known ones that read or write, making or cutting the file only
+// with a write (driver.h).
+/*@ assigns \nothing;
+    ensures \result == 0 || \result == -RATIO_EINVAL;
+    ensures \result == 0 <==> flags_ok(flags);
+*/
+static int check_flags(uint64_t flags) {
+    return !(flags & ~(RATIO_O_READ | O_WRITES | O_MAKES)) && (flags & (RATIO_O_READ | O_WRITES)) && (!(flags & O_MAKES) || (flags & O_WRITES))
+               ? 0
+               : -RATIO_EINVAL;
+}
+
+/*@ predicate addressed(enum data kind) = kind == IN_PEER || kind == IN_MSG || kind == IN_META;
+*/
+// An op's address as the OS's sockaddr in m's head, and SENDMSG's metadata as its control
+// messages in m: the address and metadata are read out of `data` (after the payload, CONNECT's
+// alone) into *dgram, and to_sockaddr and to_control check them. A SENDMSG to family NONE
+// names no destination: addr_len 0. Ops without either get an empty head's lengths: a RECVFROM's
+// sockaddr room, a RECVMSG's control room. WP checks it in its Bytes model: it reads structs out
+// of bytes (docs/DRIVER_PROOFS.md).
+/*@ requires kind <= KEY && \valid(m) && \valid(dgram) && \separated(m, dgram);
+    requires kind == IN_PEER ==> \valid_read(data + (0 .. sizeof(struct ratio_addr) - 1));
+    requires kind == IN_MSG ==> \valid_read(data + len + (0 .. sizeof(struct ratio_addr) - 1));
+    requires kind == IN_META ==> \valid_read(data + len + (0 .. sizeof(struct ratio_dgram) - 1));
+    requires addressed(kind) ==> \separated(data + (0 .. len + sizeof(struct ratio_dgram) - 1), m, dgram);
+    assigns *m, *dgram;
+    ensures \result == 0 || \result == -RATIO_EAFNOSUPPORT || \result == -RATIO_EINVAL || \result == -RATIO_EOPNOTSUPP;
+    ensures \result == 0 ==> 0 <= m->head.addr_len <= 128 && m->control_len <= CONTROL;
+    ensures \result == 0 && (kind == IN_PEER || kind == IN_MSG) ==> m->head.addr_len > 0;
+    ensures addressed(kind) && (kind != IN_META || dgram->peer.family != RATIO_AF_NONE) &&
+        (dgram->peer.family == RATIO_AF_NONE || dgram->peer.family > RATIO_AF_UNIX) ==> \result == -RATIO_EAFNOSUPPORT;
+    ensures addressed(kind) && dgram->peer.family == RATIO_AF_UNIX && dgram->peer.len > UNIX_PATH ==> \result == -RATIO_EINVAL;
+*/
+static int check_addr(enum data kind, const uint8_t *data, size_t len, struct ratio_dgram *dgram, struct mhead *m) {
+    m->head.addr_len = sizeof m->head.addr;
+    m->control_len = CONTROL;
+    if (kind == IN_PEER || kind == IN_MSG) memcpy(&dgram->peer, data + (kind == IN_MSG ? len : 0), sizeof dgram->peer);
+    if (kind == IN_META) memcpy(dgram, data + len, sizeof *dgram);
+    if (kind == IN_META && dgram->peer.family == RATIO_AF_NONE) m->head.addr_len = 0;
+    int bad = 0;
+    if (kind == IN_PEER || kind == IN_MSG || (kind == IN_META && m->head.addr_len)) bad = to_sockaddr(&dgram->peer, m->head.addr, &m->head.addr_len);
+    if (!bad && kind == IN_META) bad = to_control(dgram, len, m->control, &m->control_len);
+    return bad;
+}
+
+// Writes op's held bytes: CONNECT's sockaddr alone; or the first `msg` bytes of the head, m's
+// sockaddr (a RECVFROM's names no family until the OS writes one) and control messages (a
+// RECVMSG's room for the OS's), then an input's payload unless it is in a lent buffer (data
+// NULL). Apart from push for the proof: WP checks it in its Bytes model, as it writes structs
+// into bytes (docs/DRIVER_PROOFS.md). memmove, as nothing tells the proof that the caller's data
+// is no spare buffer of the driver's.
+/*@ requires kind <= KEY && (msg == 0 || msg == sizeof(struct head) || msg == sizeof(struct mhead));
+    requires 0 <= m.head.addr_len <= 128 && m.control_len <= CONTROL;
+    requires kind == IN_PEER ==> msg == 0 && 0 < len == m.head.addr_len;
+    requires (msg != 0 ==> kind == IN_MSG || kind == OUT_MSG || kind == IN_META || kind == OUT_META);
+    requires \valid(bytes + (0 .. msg + len - 1));
+    requires data != \null && kind != IN_PEER ==> \valid_read(data + (0 .. len - 1));
+    assigns bytes[0 .. msg + len - 1];
+*/
+static void fill(uint8_t *bytes, enum data kind, uint32_t msg, struct mhead m, const uint8_t *data, size_t len) {
+    int input = kind == IN_MSG || kind == IN_META;
+    int32_t addr_len = m.head.addr_len;
+    uint32_t control_len = m.control_len;
+    if (kind == IN_PEER) memcpy(bytes, m.head.addr, len);
+    if (msg) {
+        struct head *h = (struct head *)bytes;
+        if (input) memcpy(h->addr, m.head.addr, (size_t)addr_len);
+        else memset(h->addr, 0, 2);
+        h->addr_len = addr_len;
     }
+    if (msg == sizeof m) {
+        struct mhead *mh = (struct mhead *)bytes;
+        mh->control_len = control_len;
+        if (input) memcpy(mh->control, m.control, control_len);
+    }
+    if (data && kind != IN_PEER && len) memmove(bytes + msg, data, len);
+}
+
+// Records op h.user's held bytes, h, in its free slot `held`, and its lent buffer, if any, as
+// HELD: release undone, by the same steps. Apart from push for the proof, so push's own goals
+// stay small.
+/*@ requires SHARED_OK(d);
+    requires (uint32_t)h.user < d->held_cap && held == &d->held[(uint32_t)h.user] && held->bytes == \null;
+    requires h.bytes != \null && h.phase == IN_OS && h.opcode < RATIO_OPCODES && h.msg == OPCODES[h.opcode].head &&
+        h.len <= RATIO_MAX_DATA && h.len + h.msg <= RATIO_MAX_DATA && h.lent <= d->lent_cap;
+    requires h.lent == 0 ==> buf_ok(d, h.bytes, h.len + h.msg);
+    requires h.lent != 0 ==> h.msg == 0 && d->lent[h.lent - 1].phase == LENT && d->lent[h.lent - 1].bytes == h.bytes &&
+        h.len <= d->lent[h.lent - 1].size;
+    assigns *held, { d->lent[k].phase | integer k; h.lent != 0 && k == h.lent - 1 }, { d->lent[k].user | integer k; h.lent != 0 && k == h.lent - 1 };
+    ensures SHARED_OK(d);
+    ensures *held == h && holds(d, h.user);
+*/
+static void hold(struct shared *d, struct held *held, struct held h) {
+    //@ assert h.lent != 0 ==> lent_ok(d, h.lent - 1);
+    /*@ assert \forall integer k; 0 <= k < d->lent_cap && d->lent[k].phase == HELD ==>
+            (uint32_t)d->lent[k].user != (uint32_t)h.user && k != h.lent - 1; */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->held[j].lent != h.lent && j != (uint32_t)h.user && d->held[j].lent <= d->lent_cap; */
+    *held = h;
+    if (h.lent) {
+        d->lent[h.lent - 1].phase = HELD;
+        d->lent[h.lent - 1].user = h.user;
+    }
+    //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)h.user ==> d->held[j] == \at(d->held[j], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != h.lent - 1 ==> d->lent[j] == \at(d->lent[j], Pre); */
+    //@ assert held_ok(d, (uint32_t)h.user);
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)h.user ==>
+            held_val(\at(d->held[j], Pre), j, d, d->held, d->held_cap, d->lent, d->lent_cap); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> held_ok(d, j); */
+    /*@ assert h.lent != 0 ==> d->lent[h.lent - 1].serial == \at(d->lent[h.lent - 1].serial, Pre) &&
+            d->lent[h.lent - 1].size == \at(d->lent[h.lent - 1].size, Pre) && d->lent[h.lent - 1].bytes == \at(d->lent[h.lent - 1].bytes, Pre); */
+    //@ assert h.lent != 0 ==> lent_ok(d, h.lent - 1);
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != h.lent - 1 ==>
+            lent_val(\at(d->lent[j], Pre), d, d->held, d->held_cap, d->lent, d->lent_cap); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap ==> lent_ok(d, j); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)h.user && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            \at(d->held[j].bytes != \null && d->held[j].lent != 0, Pre) && d->held[j].lent == \at(d->held[j].lent, Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)h.user && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->held[j].lent != h.lent && d->held[j].lent <= d->lent_cap; */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)h.user && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->lent[d->held[j].lent - 1] == \at(d->lent[d->held[j].lent - 1], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> lent_linked(d, j); */
+    /*@ assert \forall integer k; 0 <= k < d->lent_cap ==> held_linked(d, k); */
+}
+
+/*@ predicate opens_ok(struct ratio_op op, uint8_t *data, integer data_len) =
+        OPCODES[op.opcode].data != IN_PATH || (path_ok(data, data_len) && flags_ok(op.len));
+*/
+// The op push checked, of held length `len` and head m, queued: its held slot, its lent buffer,
+// the backend's room, then its held bytes. Apart from push for the proof, so that its goals and
+// push's stay small. It takes the op by value, so the proof knows the bytes it writes aren't it.
+// Its assigns is left out: it writes a pool buffer the invariant doesn't name yet.
+/*@ requires SHARED_OK(d) && \valid_read(m) && \separated(m, d);
+    requires op.opcode < RATIO_OPCODES && len <= RATIO_MAX_DATA - OPCODES[op.opcode].head;
+    requires KINDS[OPCODES[op.opcode].data].way != NOWHERE ==> !no_slot(op.user);
+    requires id != 0 ==> KINDS[OPCODES[op.opcode].data].plain != 0 && data == \null;
+    requires 0 <= m->head.addr_len <= 128 && m->control_len <= CONTROL;
+    requires OPCODES[op.opcode].data == IN_PEER ==> m->head.addr_len > 0;
+    requires data != \null && KINDS[OPCODES[op.opcode].data].way == INWARD && OPCODES[op.opcode].data != IN_PEER ==>
+        \valid_read(data + (0 .. len - 1));
+    ensures SHARED_OK(d);
+    ensures \result == 0 || \result == -RATIO_EINVAL || \result == -RATIO_ENOMEM || \result == -RATIO_EEXIST ||
+        \result == -RATIO_ENOENT || \result == -RATIO_EBUSY;
+    ensures \result == 0 && \old(KINDS[OPCODES[op.opcode].data].way != NOWHERE) ==>
+        holds(d, op.user) && d->held[(uint32_t)op.user].phase == IN_OS;
+*/
+static int enqueue(struct shared *d, struct ratio_op op, const uint8_t *data, size_t len, uint64_t id, const struct mhead *m) {
+    enum data kind = OPCODES[op.opcode].data;
+    struct held *held = KINDS[kind].way != NOWHERE ? held_slot(d, op.user) : NULL;
+    //@ assert SHARED_OK(d);
+    if (KINDS[kind].way != NOWHERE && !held) return -RATIO_ENOMEM;
+    if (held && held->bytes) return -RATIO_EEXIST;
     struct lent *lent = id ? lent_of(d, id) : NULL;
     if (id && !lent) return -RATIO_ENOENT;
     if (lent && lent->phase == HELD) return -RATIO_EBUSY;
     if (lent && len > lent->size) return -RATIO_EINVAL;
-    int room = backend_room(d, op);
-    if (room < 0) return room;
+    int room = backend_room(d, &op);
+    if (room) return room;
     if (held) {
         // CONNECT holds its sockaddr alone; a datagram op its head, then its payload.
-        size_t size = kind == IN_PEER ? (size_t)head->addr_len : len + msg;
-        uint8_t *bytes = lent ? lent->bytes : pooled(d, class_of(size));
+        uint32_t msg = OPCODES[op.opcode].head;
+        size_t size = kind == IN_PEER ? (size_t)m->head.addr_len : len;
+        //@ assert KINDS[kind].plain != 0 ==> msg == 0 && KINDS[kind].room == 0 && kind != IN_PEER;
+        unsigned k = class_of(size + msg);
+        //@ assert lent != \null ==> lent_ok(d, id % RATIO_MAX_HELD) && msg == 0 && size <= lent->size;
+        uint8_t *bytes = lent ? lent->bytes : pooled(d, k);
+        //@ assert SHARED_OK(d);
         if (!bytes) return -RATIO_ENOMEM;
-        if (kind == IN_PEER) memcpy(bytes, head->addr, size);
-        if (msg) {
-            struct head *h = (struct head *)bytes;
-            // A RECVFROM's sockaddr names no family until the OS writes one.
-            if (input) memcpy(h->addr, head->addr, (size_t)head->addr_len);
-            else memset(h->addr, 0, 2);
-            h->addr_len = head->addr_len;
-        }
-        // SENDMSG's control messages; a RECVMSG's room for the OS's.
-        if (msg == sizeof m) {
-            struct mhead *mh = (struct mhead *)bytes;
-            mh->control_len = m.control_len;
-            if (input) memcpy(mh->control, m.control, m.control_len);
-        }
-        if (!lent && input && kind != IN_PEER && len) memcpy(bytes + msg, data, len);
-        *held = (struct held){.user = op->user, .bytes = bytes, .len = kind == IN_PEER ? size : len, .output = output, .msg = msg,
-                              .lent = lent ? (uint32_t)(lent - d->lent) + 1 : 0, .opcode = op->opcode};
-        if (lent) {
-            lent->phase = HELD;
-            lent->user = op->user;
-        }
+        //@ assert lent == \null ==> buf_ok(d, bytes, 1 << (MIN_SHIFT + k)) && size + msg <= 1 << (MIN_SHIFT + k);
+        //@ assert buf_ok(d, bytes, size + msg);
+        fill(bytes, kind, msg, *m, lent || KINDS[kind].way != INWARD ? NULL : data, size);
+        hold(d, held, (struct held){.user = op.user, .bytes = bytes, .len = size, .output = KINDS[kind].way == OUTWARD, .msg = msg,
+                                    .lent = lent ? (uint32_t)ID_INDEX(id) + 1 : 0, .opcode = op.opcode});
+        //@ assert holds(d, op.user) && held->phase == IN_OS && \separated(held, held->bytes + (0 .. held_size(*held) - 1));
     }
-    backend_queue(d, op, held);
+    backend_queue(d, &op, held);
     return 0;
+}
+
+
+// push and push_buf: `id` 0 copies `data` in (or allocates for output); another id is a lent
+// buffer, whose first `data_len` bytes the op sends or receives into. Each check is a checker
+// above, then enqueue acts.
+/*@ requires SHARED_OK(d) && \valid_read(op);
+    requires data != \null ==> \valid_read(data + (0 .. data_len - 1));
+    requires id != 0 ==> data == \null;
+    ensures SHARED_OK(d);
+    ensures \result == 0 || \result == -RATIO_EBADF || \result == -RATIO_EINVAL || \result == -RATIO_EAFNOSUPPORT ||
+        \result == -RATIO_EOPNOTSUPP || \result == -RATIO_ENOMEM || \result == -RATIO_EEXIST || \result == -RATIO_ENOENT ||
+        \result == -RATIO_EBUSY;
+    ensures \old(op->opcode) >= RATIO_OPCODES ==> \result == -RATIO_EBADF || \result == -RATIO_EINVAL;
+    ensures reserved(\old(op->user)) ==> \result == -RATIO_EBADF || \result == -RATIO_EINVAL;
+    ensures \old(op->opcode < RATIO_OPCODES && KINDS[OPCODES[op->opcode].data].way != NOWHERE && no_slot(op->user)) ==>
+        \result == -RATIO_EBADF || \result == -RATIO_EINVAL || \result == -RATIO_EAFNOSUPPORT || \result == -RATIO_EOPNOTSUPP;
+    ensures \old(op->opcode < RATIO_OPCODES && !len_ok(*op, data, data_len, id)) ==> \result == -RATIO_EBADF || \result == -RATIO_EINVAL;
+    ensures \old(op->opcode < RATIO_OPCODES && !opens_ok(*op, data, data_len)) ==> \result == -RATIO_EBADF || \result == -RATIO_EINVAL;
+    ensures \result == 0 ==> \old(op->opcode < RATIO_OPCODES && !reserved(op->user) && len_ok(*op, data, data_len, id) &&
+        opens_ok(*op, data, data_len) && !(KINDS[OPCODES[op->opcode].data].way != NOWHERE && no_slot(op->user)));
+    ensures \result == 0 && \old(KINDS[OPCODES[op->opcode].data].way != NOWHERE) ==>
+        holds(d, \old(op->user)) && d->held[(uint32_t)\old(op->user)].phase == IN_OS;
+*/
+static int push(struct shared *d, const struct ratio_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
+    int bad = check_opcode(d, op);
+    if (bad) return bad;
+    enum data kind = OPCODES[op->opcode].data;
+    int64_t len = check_len(op, data, data_len, id);
+    if (len < 0) return (int)len;
+    if (kind == IN_PATH && (check_path(data, data_len) || check_flags(op->len))) return -RATIO_EINVAL;
+    // CONTRACT.md's order: the users the driver keeps before the address, an op with data's
+    // user that keys no slot after it.
+    bad = check_user(op->user, NOWHERE);
+    if (bad) return bad;
+    struct ratio_dgram dgram;
+    struct mhead m;
+    bad = check_addr(kind, data, (size_t)len, &dgram, &m);
+    if (!bad) bad = check_user(op->user, KINDS[kind].way);
+    if (bad) return bad;
+    //@ assert KINDS[kind].way == INWARD && kind != IN_PEER && id == 0 ==> KINDS[kind].room == 0 && len <= data_len;
+    return enqueue(d, *op, data, (size_t)len, id, &m);
 }
 
 int ratio_driver_push(int64_t handle, const struct ratio_op *op, const uint8_t *data, size_t data_len) {
@@ -716,8 +993,7 @@ int ratio_driver_take_buf_msg(int64_t handle, uint64_t user, uint64_t *id, uint8
     if (!held) return -RATIO_ENOENT;
     if (held->phase != FREED) return -RATIO_EBUSY;
     // Only plain bytes become a lent buffer: no head, no sockaddr, no time.
-    enum data kind = OPCODES[held->opcode].data;
-    if (kind != IN_LEN && kind != OUT_LEN) return -RATIO_EINVAL;
+    if (!KINDS[OPCODES[held->opcode].data].plain) return -RATIO_EINVAL;
     struct lent *lent = held->lent ? &d->lent[held->lent - 1] : lend(d, held->bytes, held->len, id);
     if (!lent) return -RATIO_ENOMEM;
     if (held->lent) *id = LENT_ID(d, lent->serial, held->lent - 1);

@@ -1,0 +1,53 @@
+# name	function	expected	old	new (docs/DRIVER_PROOFS.md, "Mutants"; \n is a newline)
+lent_serial	lent_of	killed	l->phase != UNLENT && l->serial == ID_SERIAL(id)	l->phase != UNLENT
+lent_slot	lent_of	killed	index >= d->lent_cap || ID_SLOT(id) != d->slot	index >= d->lent_cap
+lent_phase	lent_of	killed	l->phase != UNLENT && l->serial	l->serial
+lent_bound	lent_of	killed	index >= d->lent_cap ||	index > d->lent_cap ||
+owned_generation	owned	killed	    if (table[slot].generation != generation) return NULL;\n	
+owned_owner	owned	killed	!= self()) return NULL;	== 0) return NULL;
+owned_slot	owned	killed	    if (slot >= DRIVERS) return NULL;\n	
+notify_generation	ratio_driver_notify	killed	d && table[slot].generation == generation ?	d ?
+notify_slot	ratio_driver_notify	killed	    if (slot >= DRIVERS) return -RATIO_EBADF;\n    lock_table();	    lock_table();
+held_user	held_of	killed	 && d->held[index].user == user ?	 ?
+held_bound	held_of	killed	index < d->held_cap &&	index <= d->held_cap &&
+held_free	held_of	killed	 && d->held[index].bytes &&	 &&
+release_phase	release	killed	.phase = LENT;	.phase = UNLENT;
+release_class	release	survived	class_of(held->len + held->msg)	class_of(held->len)
+reaped_phase	reaped	killed	held->phase = FREED;	held->phase = IN_OS;
+reaped_result	reaped	killed	held->result = result;	held->result = result + 1;
+arrived_cap	arrived	killed	return n < held->len ? n : held->len;	return n;
+arrived_output	arrived	killed	held->output && held->result > 0	held->result > 0
+class_off_by_one	class_of	killed	return 64 - zeros - MIN_SHIFT;	return 65 - zeros - MIN_SHIFT;
+class_small	class_of	killed	if (len <= (1u << MIN_SHIFT)) return 0;	if (len < (1u << MIN_SHIFT)) return 0;
+take_len	ratio_driver_take	killed	out, out_len, NULL, 0)	out, out_len + 1, NULL, 0)
+opcode_own_fd	check_opcode	killed	    if (driver_fd(d, op->fd)) return -RATIO_EBADF;\n	
+opcode_bound	check_opcode	killed	if (op->opcode >= RATIO_OPCODES) return -RATIO_EINVAL;	if (op->opcode > RATIO_OPCODES) return -RATIO_EINVAL;
+opcode_close	check_opcode	killed	return theirs ? -RATIO_EBADF : 0;	return 0;
+user_notify	check_user	killed	if (user == NOTIFY_USER || TAGGED(user)) return	if (TAGGED(user)) return
+user_tagged	check_user	killed	if (user == NOTIFY_USER || TAGGED(user)) return	if (user == NOTIFY_USER) return
+user_zero	check_user	killed	(user == 0 || (uint32_t)user >= RATIO_MAX_HELD)	((uint32_t)user >= RATIO_MAX_HELD)
+user_bound	check_user	killed	(uint32_t)user >= RATIO_MAX_HELD)	(uint32_t)user > RATIO_MAX_HELD)
+len_lent	check_len	killed	if ((id && !k.plain) || data_len < k.tail)	if (data_len < k.tail)
+len_tail	check_len	killed	op->len : k.way == INWARD ? data_len - k.tail : 0;	op->len : k.way == INWARD ? data_len : 0;
+len_head	check_len	killed	if (len > RATIO_MAX_DATA - head ||	if (len > RATIO_MAX_DATA ||
+len_exact	check_len	killed	 || (k.exact && len != k.exact)) return	) return
+len_null	check_len	killed	return !id && k.way == INWARD && data_len && !data ? EINVAL64	return !id && k.way == INWARD && !data_len && !data ? EINVAL64
+path_last	check_path	killed	return nul == len - 1 ? 0	return nul >= len - 1 ? 0
+path_max	check_path	killed	if (!len || len > RATIO_FILE_PATH_MAX)	if (!len || len > RATIO_FILE_PATH_MAX + 1)
+flags_known	check_flags	killed	return !(flags & ~(RATIO_O_READ | O_WRITES | O_MAKES)) &&	return
+flags_width	check_flags	killed	return !(flags & ~(RATIO_O_READ | O_WRITES | O_MAKES))	return !(flags & ~(uint32_t)(RATIO_O_READ | O_WRITES | O_MAKES))
+flags_makes	check_flags	killed	 && (!(flags & O_MAKES) || (flags & O_WRITES))	
+addr_msg	bytes:check_addr	killed	    if (kind == IN_PEER || kind == IN_MSG || (kind == IN_META && m->head.addr_len)) bad	    if (kind == IN_PEER || (kind == IN_META && m->head.addr_len)) bad
+addr_meta_none	bytes:check_addr	killed	if (kind == IN_META && dgram->peer.family == RATIO_AF_NONE) m->head.addr_len = 0;	if (kind == IN_META) m->head.addr_len = 0;
+addr_control	bytes:check_addr	killed	if (!bad && kind == IN_META) bad = to_control	if (kind == IN_META) bad = to_control
+fill_payload	bytes:fill	killed	memmove(bytes + msg, data, len);	memmove(bytes + msg, data, len + 1);
+fill_control	bytes:fill	killed	if (input) memcpy(mh->control, m.control, control_len);	if (input) memcpy(mh->control, m.control, control_len + 16);
+push_reserved	push	killed	    bad = check_user(op->user, NOWHERE);\n    if (bad) return bad;\n	
+push_slot	push	killed	    if (!bad) bad = check_user(op->user, KINDS[kind].way);\n	
+push_path	push	killed	if (kind == IN_PATH && (check_path(data, data_len) || check_flags(op->len)))	if (kind == IN_PATH && check_flags(op->len))
+push_flags	push	killed	if (kind == IN_PATH && (check_path(data, data_len) || check_flags(op->len)))	if (kind == IN_PATH && check_path(data, data_len))
+enqueue_exists	split:enqueue	killed	    if (held && held->bytes) return -RATIO_EEXIST;\n	
+enqueue_busy	split:enqueue	killed	    if (lent && lent->phase == HELD) return -RATIO_EBUSY;\n	
+enqueue_size	split:enqueue	killed	    if (lent && len > lent->size) return -RATIO_EINVAL;\n	
+hold_phase	hold	killed	        d->lent[h.lent - 1].phase = HELD;	        d->lent[h.lent - 1].phase = LENT;
+hold_user	hold	killed	        d->lent[h.lent - 1].user = h.user;	        d->lent[h.lent - 1].user = 0;

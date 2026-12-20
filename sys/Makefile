@@ -5,6 +5,8 @@
 #   make fuzz             build driver_fuzz (clang) and run it for FUZZ_TIME seconds
 #   make prove            check common.c's contracts with Frama-C/WP (docs/DRIVER_PROOFS.md)
 #   make prove-vacuity    check that no proved function's requires is contradictory
+#   make mutants          check that each mutant of proof/mutants.tsv fails its proof
+#   (the three in the framac/frama-c:33.0 image: proof/box.sh make prove prove-vacuity mutants)
 #   make genmc            model-check the lock-free code with GenMC, and its mutants
 #   make clean
 #
@@ -79,8 +81,15 @@ fuzz: $(OUT)/driver_fuzz
 # remembered. PROVE_FCT is each function whose contract WP checks; the rest of common.c is
 # trusted (docs/DRIVER_PROOFS.md names each part and why).
 PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned driver_fd held_of lent_of arrived \
-	release reaped ratio_driver_notify ratio_buf_bytes ratio_driver_take
+	release reaped ratio_driver_notify ratio_buf_bytes ratio_driver_take \
+	check_opcode check_user check_len check_path check_flags push hold
+# These move structs in and out of bytes, which WP's Typed model refuses: they are proved in its
+# Bytes model, on the same contracts.
+PROVE_BYTES_FCT := check_addr fill
+# These have goals Alt-Ergo proves only split, one per path and conjunct (-wp-split).
+PROVE_SPLIT_FCT := enqueue
 comma := ,
+list = $(subst $(eval) ,$(comma),$(strip $(1)))
 # -wp-alias-vars=table keeps the handle table in WP's heap. Kept as a plain logic value, as WP
 # does for a global whose address C never takes, the drivers it points to were given a region
 # that made any live driver contradictory, and every contract over one held vacuously
@@ -89,16 +98,38 @@ PROVE_TIMEOUT ?= 60
 PROVE_PAR ?= 6
 FRAMA_C := frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -wp -wp-rte -wp-init-const -wp-alias-vars=table \
 	-wp-prover alt-ergo -wp-timeout $(PROVE_TIMEOUT) -wp-par $(PROVE_PAR) -wp-memlimit 1500 -wp-cache none
+# Each run with functions: name:functions. Its WP options by name, in PROVE_Name.
+PROVE_RUNS = $(foreach r,Typed Bytes Split,$(if $(strip $(PROVE_$(r)_FCT)),$(r):$(call list,$(PROVE_$(r)_FCT))))
+PROVE_Typed_FCT = $(PROVE_FCT)
+PROVE_Bytes_FCT = $(PROVE_BYTES_FCT)
+PROVE_Split_FCT = $(PROVE_SPLIT_FCT)
+PROVE_Typed := -wp-model Typed
+PROVE_Bytes := -wp-model Bytes
+PROVE_Split := -wp-model Typed -wp-split
 
 prove: | $(OUT)
-	$(FRAMA_C) common.c -wp-fct $(subst $(eval) ,$(comma),$(strip $(PROVE_FCT))) > $(OUT)/prove.log 2>&1; status=$$?; \
-	grep -E '^\[wp\] \[(Timeout|Unknown|Failure|Unsuccess)|Proved goals|^\[kernel\].*[Ee]rror' $(OUT)/prove.log; \
-	test $$status = 0 && grep -Eq 'Proved goals: +([0-9]+) / \1$$' $(OUT)/prove.log
+	test -n "$(PROVE_RUNS)" || exit 1; rm -f $(OUT)/prove-*.log; status=0; \
+	for run in $(PROVE_RUNS); do \
+		log=$(OUT)/prove-$${run%%:*}.log; \
+		case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; esac; \
+		$(FRAMA_C) $$o common.c -wp-fct $${run#*:} > $$log 2>&1 || status=1; \
+		grep -E '^\[wp\] \[(Timeout|Unknown|Failure|Unsuccess)|Proved goals|^\[kernel\].*[Ee]rror' $$log; \
+		grep -Eq 'Proved goals: +([0-9]+) / \1$$' $$log || status=1; \
+	done; test $$status = 0
 
 # Each proved function's requires must be satisfiable: WP must fail to prove `assert \false`
 # first in its body (proof/vacuity.sh).
 prove-vacuity: | $(OUT)
-	proof/vacuity.sh $(OUT) $(FRAMA_C) -- $(PROVE_FCT)
+	for run in $(PROVE_RUNS); do \
+		case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; esac; \
+		proof/vacuity.sh $(OUT)/$${run%%:*} $(FRAMA_C) $$o -- $$(echo $${run#*:} | tr , ' ') || exit 1; \
+	done
+
+# Each row of proof/mutants.tsv is a change to common.c that `make prove` of its function must
+# reject (or, a known hole, still prove), docs/DRIVER_PROOFS.md "Mutants". MUTANTS_PAR at once.
+MUTANTS_PAR ?= 3
+mutants: | $(OUT)
+	proof/mutants.sh $(OUT)/mutants proof/mutants.tsv $(MUTANTS_PAR) PROVE_TIMEOUT=$(PROVE_TIMEOUT) PROVE_PAR=$(PROVE_PAR)
 
 # GenMC v0.20.0 (docs/DRIVER_PROOFS.md, "Concurrency"): every RC11 execution of small harnesses
 # over the real common.c and uring.c, and a model of iocp.c's router; then each harness's
@@ -113,4 +144,4 @@ $(OUT):
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all test fuzz prove prove-vacuity genmc clean
+.PHONY: all test fuzz prove prove-vacuity mutants genmc clean
