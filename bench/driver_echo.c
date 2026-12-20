@@ -19,6 +19,12 @@
 //      two completions per message, so e8 is the io_uring twin of epoll_echo's READS 4,
 //      and e4 of ratio's cap of 4 task runs. e alone: no bound, and a few connections starve the rest
 //      (bench/PROFILE.md, "At 4e71b99")
+//   m  multishot: one RECV_MULTI per connection into the driver's buffer ring (RING buffers
+//      of SZ, 4096 by default), each completion's buffer lent out (take_buf), sent straight
+//      from it with push_buf, then freed back to the ring. A connection keeps receiving while
+//      it sends, one send at a time, in order; the ring is the only bound on what it holds.
+//      A ring run dry ends a connection's RECV_MULTI with -ENOBUFS: re-armed once buffers come
+//      back. Implies l. Needs the multishot2 branch's driver (below)
 // Otherwise one wait per batch submits everything pushed and blocks for one completion,
 // and the batch is handled oldest first (FIFO).
 #include "driver.h"
@@ -29,6 +35,16 @@
 
 #ifndef SZ
 #define SZ 16384
+#endif
+// m needs the driver of the local `multishot2` branch (ABI 2.3, not landed: bench/PROFILE.md,
+// "Multishot recv"). Against main's driver, m is refused at start.
+#ifndef RATIO_DONE_MORE
+#define RATIO_DONE_MORE 0
+#define RATIO_RECV_MULTI RATIO_OPCODES
+static int ratio_buf_ring(int64_t d, uint32_t count, uint32_t size) {
+    (void)d, (void)count, (void)size;
+    return -RATIO_EOPNOTSUPP;
+}
 #endif
 #define CONNS 4096
 
@@ -50,7 +66,14 @@ struct conn {
 
 static struct conn conns[CONNS];
 static int64_t d;
-static int lent, zc, depth, cap;
+static int lent, zc, depth, cap, multi;
+// m: buffers received and not yet sent, a list per connection through `pend`, and the ring's
+// buffers the kernel has; connections whose RECV_MULTI ran dry, to arm again.
+#define RING_MAX 32768
+static struct pend { uint64_t id; uint8_t *ptr; size_t len; int next; } pend[RING_MAX];
+static int pend_free = -1, ring_count = 4096, ring_free;
+static struct { int first, last, armed, sending, starved; } mconn[CONNS];
+static int starved[CONNS], nstarved;
 // Reaped completions waiting to be handled, a ring handled from its head.
 #define QUEUE (1 << 16)
 static struct ratio_done queue[QUEUE];
@@ -136,6 +159,35 @@ static void reap_into(int step) {
     }
 }
 
+// m: arms connection c's RECV_MULTI.
+static void arm(int c) {
+    struct ratio_op op = {.user = USER(RECV_OP, slot(c, 0)), .fd = conns[c].fd, .opcode = RATIO_RECV_MULTI};
+    mconn[c].armed = 1;
+    push_op(&op, NULL, 0);
+}
+
+// m: sends connection c's oldest received buffer, from where its last send stopped.
+static void send_next(int c) {
+    struct pend *p = &pend[mconn[c].first];
+    struct ratio_op op = {.user = USER(SEND_OP, slot(c, 1)), .fd = conns[c].fd, .opcode = RATIO_SEND};
+    mconn[c].sending = 1;
+    push_lent(&op, p->id, p->len);
+}
+
+// m: frees connection c's received buffers not yet sent, and the entry once its close,
+// receive and send are all done.
+static void drop(int c) {
+    while (mconn[c].first >= 0 && !mconn[c].sending) {
+        int i = mconn[c].first;
+        mconn[c].first = pend[i].next;
+        ratio_buf_free(d, pend[i].id), ring_free++;
+        pend[i].next = pend_free, pend_free = i;
+    }
+    if (mconn[c].first < 0) mconn[c].last = -1;
+    mconn[c].starved = 0;
+    if (conns[c].closing == 2 && !mconn[c].armed && !mconn[c].sending) conns[c].fd = 0, conns[c].closing = 0;
+}
+
 static void listen_again(int listener) {
     struct ratio_op op = {.user = USER(LISTEN_OP, 0), .fd = listener, .opcode = RATIO_READABLE};
     push_op(&op, NULL, 0);
@@ -145,12 +197,18 @@ int main(int argc, char **argv) {
     if (argc < 3) return fprintf(stderr, "usage: driver_echo PORT MODE\n"), 2;
     lent = strchr(argv[2], 'l') != NULL;
     zc = strchr(argv[2], 'z') != NULL;
+    multi = strchr(argv[2], 'm') != NULL;
+    lent |= multi;
+    if (getenv("RING")) ring_count = atoi(getenv("RING"));
     char *e = strchr(argv[2], 'e');
     depth = e != NULL;
     cap = e ? atoi(e + 1) : 0;
     d = ratio_driver_open(4096);
     int listener = ratio_tcp_listen(0x7f000001, (uint16_t)atoi(argv[1]), 1024);
     if (d < 0 || listener < 0) return fprintf(stderr, "open %lld, listen %d\n", (long long)d, listener), 1;
+    if (multi && ratio_buf_ring(d, (uint32_t)ring_count, SZ)) return fprintf(stderr, "no buffer ring\n"), 1;
+    for (int i = 0; multi && i < ring_count; i++) pend[i].next = pend_free, pend_free = i;
+    ring_free = ring_count;
     listen_again(listener);
     for (;;) {
         ratio_driver_wait(d, 1);
@@ -173,6 +231,11 @@ int main(int argc, char **argv) {
                 while (f < CONNS && conns[f].fd > 0) f++;
                 if (f == CONNS) return fprintf(stderr, "too many connections\n"), 1;
                 conns[f] = (struct conn){.fd = r};
+                if (multi) {
+                    mconn[f].first = mconn[f].last = -1;
+                    arm(f);
+                    break;
+                }
                 for (int b = 0; b < 2; b++) {
                     if (lent && ratio_buf_alloc(d, SZ, &conns[f].buf[b].id, &conns[f].buf[b].ptr)) return 1;
                     if (!lent) conns[f].buf[b].ptr = copies[f][b];
@@ -181,6 +244,29 @@ int main(int argc, char **argv) {
                 break;
             }
             case RECV_OP:
+                if (multi) {
+                    // Whatever landed, in order: completions may be handled out of order.
+                    struct pend got;
+                    int n;
+                    while ((n = ratio_driver_take_buf(d, user, &got.id, &got.ptr, &got.len)) >= 0) {
+                        ring_free--;
+                        int i = pend_free;
+                        pend_free = pend[i].next;
+                        pend[i] = (struct pend){got.id, got.ptr, (size_t)n, -1};
+                        if (mconn[c].last >= 0) pend[mconn[c].last].next = i;
+                        else mconn[c].first = i;
+                        mconn[c].last = i;
+                    }
+                    int more = (queue[(head - 1) % QUEUE].flags & RATIO_DONE_MORE) != 0;
+                    // Only its last completion ends it: the others may be handled after it.
+                    mconn[c].armed &= more;
+                    if (conns[c].closing) drop(c);
+                    else if (!more && r == -RATIO_ENOBUFS) starved[nstarved++] = c, mconn[c].starved = 1;
+                    else if (!more && r > 0) arm(c);
+                    else if (!more) close_conn(c);
+                    if (!conns[c].closing && !mconn[c].sending && mconn[c].first >= 0) send_next(c);
+                    break;
+                }
                 take(user, c, k);
                 if (r <= 0) {
                     close_conn(c);
@@ -191,6 +277,28 @@ int main(int argc, char **argv) {
                 send_from(c, k);
                 break;
             case SEND_OP: {
+                if (multi) {
+                    struct pend *p = &pend[mconn[c].first];
+                    struct pend back;
+                    ratio_driver_take_buf(d, user, &back.id, &back.ptr, &back.len);
+                    mconn[c].sending = 0;
+                    // A short send's rest moves down and goes again.
+                    if (r > 0 && (size_t)r < p->len && !conns[c].closing) {
+                        memmove(p->ptr, p->ptr + r, p->len - (size_t)r);
+                        p->len -= (size_t)r;
+                        send_next(c);
+                        break;
+                    }
+                    int i = mconn[c].first;
+                    mconn[c].first = pend[i].next;
+                    if (mconn[c].first < 0) mconn[c].last = -1;
+                    ratio_buf_free(d, p->id), ring_free++;
+                    pend[i].next = pend_free, pend_free = i;
+                    if (r <= 0 && !conns[c].closing) close_conn(c);
+                    if (conns[c].closing) drop(c);
+                    else if (mconn[c].first >= 0) send_next(c);
+                    break;
+                }
                 struct conn *m = &conns[c];
                 if (r <= 0) {
                     // Wait for the data to come back before closing, so slots stay owned.
@@ -213,6 +321,11 @@ int main(int argc, char **argv) {
                 break;
             }
             case CLOSE_OP:
+                if (multi) {
+                    conns[c].closing = 2;
+                    drop(c);
+                    break;
+                }
                 // Its buffers go, but those still waiting for a notification: they go after it.
                 for (int b = 0; b < 2 && lent; b++) {
                     if (conns[c].buf[b].phase != NOTIFYING) ratio_buf_free(d, conns[c].buf[b].id);
@@ -221,6 +334,13 @@ int main(int argc, char **argv) {
                 break;
             }
             if (depth && ratio_driver_wait(d, 0) >= 0) reap_into(1);
+        }
+        // m: connections whose ring ran dry receive again once buffers came back.
+        while (nstarved && ring_free > 0) {
+            int c = starved[--nstarved];
+            // One that closed meanwhile is no longer starved.
+            if (mconn[c].starved && !conns[c].closing) arm(c);
+            mconn[c].starved = 0;
         }
         // Buffers whose notification came: the connection may receive into them again.
         for (int i = 0; i < nnotifying;) {

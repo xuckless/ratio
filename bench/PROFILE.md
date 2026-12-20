@@ -1,5 +1,26 @@
 # Where ratio's echo spends its CPU (1 worker, 64 conns × 16 KB)
 
+## Multishot recv with a provided buffer ring: tried, not landed (2026-12-20)
+
+**The question.** Does io_uring's multishot RECV (`IORING_RECV_MULTISHOT` from a buffer ring registered with `IORING_REGISTER_PBUF_RING`) close the driver's gap to `epoll-r4` at equal fairness? It saves the RECV SQE after every send.
+
+**What was built** (local branch `multishot2`, not on main): ABI 2.3, `RATIO_RECV_MULTI` and `ratio_buf_ring(d, count, size)`. Each completion's buffer lands on its op's list in the held slot and is taken in order: `take` copies it out and gives it back to the ring, `take_buf` lends it out under a new generation-checked id, and `ratio_buf_free` returns it to the ring. `RATIO_DONE_MORE` (`IORING_CQE_F_MORE`) marks every completion but the last; a ring run dry ends the op with -ENOBUFS; CLOSE's fd cancel ends it with -ECANCELED. kqueue and IOCP give -EOPNOTSUPP. `driver_echo` mode `m`: one RECV_MULTI per connection, each buffer sent straight from the ring with `push_buf`, one send at a time per connection, then freed back; re-armed after -ENOBUFS once buffers return. `lm` serves completions FIFO, `le8m` depth-first with `le8`'s cap.
+
+**Numbers.** `bench/decompose.py`, 38 s warm-up, 5 interleaved rounds, server on CPU 2 (a P-core), 1 worker. `task-clock` ms/MB, median [min–max], and spread. Ring: 4096 × 16 KB at 64 connections, 16384 × 16 KB at 512. Load average 8–13.
+
+| server | 64 × 16 KB ms/MB | sys | spread | SQEs/MB | 512 × 200 KB ms/MB | sys | spread |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| epoll-r4 | 0.234 [0.223–0.240] | 0.160 | 1.06 | - | 0.348 [0.337–0.361] | 0.244 | 1.05 |
+| `le4` | 0.251 [0.242–0.260] | 0.168 | 1.05 | 123 | 0.403 [0.391–0.432] | 0.289 | 1.10 |
+| `le8` | 0.254 [0.244–0.261] | 0.177 | 1.04 | 123 | 0.360 [0.350–0.369] | 0.255 | 1.11 |
+| `lm` (multishot, FIFO) | 0.379 [0.367–0.386] | 0.254 | 1.00 | 61 | 0.406 [0.404–0.412] | 0.291 | inf |
+| `le8m` (multishot, cap 8) | 0.303 [0.294–0.304] | 0.240 | 1.27 [1.22–1.37] | 61 | 0.294 [0.281–0.322] | 0.231 | inf |
+
+- **Where it is fair, it costs more.** At 64 × 16 KB `lm` (spread 1.00) costs 49% more per MB than `le8` and `le8m` 19% more, at a worse spread. It halves the SQEs, but kernel time goes up (0.24–0.25 against 0.17–0.18 ms/MB). The likely cause: a pipelined client keeps the socket full, so a single-shot RECV pushed after a send finds data and completes inline in that enter, while a multishot receive runs from the socket's poll wake-up as task work, up to 32 receives per socket per pass.
+- **At 512 × 200 KB its only gain is starvation.** `le8m` is 18% below `le8`, but some connections got no byte echoed in every round. One ring serves every connection and nothing bounds what one holds: the connections that arm first fill it with their 16-message windows (about 95 buffers each) while the rest get -ENOBUFS on every re-arm. A ring of 32768 buffers starves too. A per-connection bound would take a ring per connection, and a -ENOBUFS and re-arm every few buffers, on top of the 64-connection cost above.
+
+**Decision.** Not landed. The driver keeps single-shot RECV with lent buffers, and the branch stays local; `driver_echo.c` keeps mode `m`, which needs that branch's driver.
+
 ## At fe0e4f1: ratio's fair gap, split (2026-12-19)
 
 The fair floor is `epoll_echo PORT 1 4` (`epoll-r4`: at most 4 reads per readiness event, then round-robin; `README.md`, "Fairness"). Its io_uring twin is `driver_echo le4` / `le8`: depth-first, but once a connection has had 4 (8) completions in a row handled at the head, its next goes to the tail. An echo is two completions per message, so `le8` matches `epoll-r4`'s 4 reads, and `le4` matches ratio's cap of 4 task runs (each run of the echo task handles one completion, and its follow-up op goes in the same enter: 125 enters per MB, as `le4`'s 123). `bench/decompose.py`, 5 interleaved rounds, 1 worker, ms/MB of the core (`task-clock`), medians [min–max]:
