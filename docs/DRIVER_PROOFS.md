@@ -160,7 +160,7 @@ WP proves sequential code; the driver also has code that other threads, or the k
 
 ### Setup
 
-- GenMC **v0.20.0** (commit fab5bba), the latest release, built from source with LLVM 20.1.8 (`cmake -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR=/usr/lib64/llvm20/lib64/cmake/llvm`).
+- GenMC **v0.20.0** (commit fab5bba), the latest release, built from source with LLVM 20.1.8 (`cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/lib64/llvm20/lib64/cmake`).
 - Memory model **RC11** (`--rc11`, GenMC's default), which is C11's with no out-of-thin-air values.
 - Flags pinned in `sys/proof/genmc/check.sh`: `--disable-estimation --disable-function-inliner -- -std=c11 -DRATIO_TEST_HOOKS -include cas.h`. GenMC's inliner never finishes on `uring.c` with `common.c`, so it is off for every harness.
 - `cas.h` makes the driver's weak CASes strong. GenMC explores a weak CAS's spurious failures, so a loop around one has endless executions. Making them strong is sound for these loops: each one retries with the value its CAS read, so a spurious failure only means a slower thread, an interleaving GenMC already explores.
@@ -222,4 +222,4 @@ No bug was found: all four harnesses pass under RC11. Run once by hand under IMM
 
 ### CI
 
-The `genmc` job in `.github/workflows/driver.yml` builds GenMC v0.20.0 against LLVM 20 from apt.llvm.org, caches the build keyed by tag and LLVM, and runs `make -C sys genmc`. Ubuntu's own LLVM 19 won't do: v0.20.0 fails to compile against it (`EliminateCastsPass.cpp`, `CastInst::Create`), though its README lists 19 as supported.
+The `genmc` job in `.github/workflows/driver.yml` builds GenMC v0.20.0 against LLVM 20 from apt.llvm.org, caches the build keyed by tag and LLVM, and runs `make -C sys genmc`. GenMC's `CMakeLists.txt` unsets `LLVM_DIR`, so `CMAKE_PREFIX_PATH` is what picks the LLVM; without it the build finds the runner's LLVM 18, which GenMC doesn't support.
