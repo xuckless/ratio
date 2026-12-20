@@ -737,7 +737,8 @@ static void datagram_meta(int64_t d) {
         enum { N = 4 }; // 2N fill the driver's queue of 8
         struct call calls[2 * N];
         uint8_t ins[N][4 + sizeof(struct ratio_dgram)], outs[N][8];
-        struct ratio_dgram metas[N], meta = {.peer = at[1]};
+        // a is connected to b by now: named none, as the BSDs refuse a named peer (-EISCONN).
+        struct ratio_dgram metas[N], meta = {.peer = {.family = RATIO_AF_NONE}};
         int32_t results[2 * N], taken[2 * N];
         for (int k = 0; k < N; k++) {
             memcpy(ins[k], "dg", 2);
