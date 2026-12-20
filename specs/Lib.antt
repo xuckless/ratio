@@ -9,6 +9,8 @@ from Rattle.ratio.types use lifecycle-TimerPhase, Armed, Fired, Cancelled
 from Rattle.ratio.types use lifecycle-TimerEvent, Due, Early, Disarm
 from Rattle.ratio.types use lifecycle-RingPhase, Serving, Draining, Closed, Leaked
 from Rattle.ratio.types use lifecycle-RingEvent, Stop, Emptied, Expired
+from Rattle.ratio.types use lifecycle-JoinPhase, Empty, Filled, Taken, Dropped
+from Rattle.ratio.types use lifecycle-JoinEvent, Fill, Claim, Detach
 from Prim.Native.Nat use suc, zero
 -- A task's transitions, as `lifecycle::next` makes them.
 abbrev pub task_next : lifecycle-State → lifecycle-Event → Option lifecycle-State
@@ -84,3 +86,27 @@ ring_table Serving Stop = Some Draining
 ring_table Draining Emptied = Some Closed
 ring_table Draining Expired = Some Leaked
 ring_table _ _ = None
+
+-- A task's output, as `lifecycle::join_next` moves it.
+abbrev pub join_table : lifecycle-JoinPhase → lifecycle-JoinEvent → Option lifecycle-JoinPhase
+join_table Empty Fill = Some Filled
+join_table Empty Claim = Some Empty
+join_table Empty Detach = Some Dropped
+join_table Filled Claim = Some Taken
+join_table Filled Detach = Some Dropped
+join_table Dropped Fill = Some Dropped
+join_table _ _ = None
+
+-- Whether the handle still waits for the output: it is neither taken nor dropped.
+abbrev pub join_awaits : lifecycle-JoinPhase → Bool
+join_awaits Empty = true
+join_awaits Filled = true
+join_awaits Taken = false
+join_awaits Dropped = false
+
+-- Whether the task may still fill the slot: nothing was put in it.
+abbrev pub join_fillable : lifecycle-JoinPhase → Bool
+join_fillable Empty = true
+join_fillable Filled = false
+join_fillable Taken = false
+join_fillable Dropped = true

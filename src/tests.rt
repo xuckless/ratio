@@ -31,17 +31,142 @@ fn run_returns_the_root_output() {
 }
 
 #[test]
-fn every_spawned_task_finishes_and_hands_back_its_output() {
-    for workers in WORKER_COUNTS {
-        let sum = run(workers, async {
-            let handles: Vec<_> = (0..1000u64).map(|i| spawn(async move { i })).collect();
-            let mut sum = 0;
-            for handle in handles {
-                sum += handle.await;
+fn every_handle_gives_its_own_tasks_output() {
+    // (name, tasks, stride, awaiters): task i gives `given(i)` after a sleep of 0-2 ms, so some
+    // finish before their handle is polled and some after. The handles are awaited in the order
+    // i * stride mod tasks (stride coprime to tasks), dealt out to `awaiters` tasks that run on
+    // any worker. Each gives its own task's output, and each task's is given once.
+    let given = |i: u64| i * 1_000_003 + 7;
+    let rows: [(&str, u64, u64, u64); 5] = [
+        ("one task", 1, 1, 1),
+        ("in spawn order", 1000, 1, 1),
+        ("in reverse order", 1000, 999, 1),
+        ("shuffled", 1009, 37, 1),
+        ("shuffled across awaiters", 1009, 101, 8),
+    ];
+    for (name, tasks, stride, awaiters) in rows {
+        for workers in WORKER_COUNTS {
+            let got = run(workers, async move {
+                let mut handles: Vec<_> = (0..tasks)
+                    .map(|i| {
+                        Some(spawn(async move {
+                            sleep(ms(i % 3)).await;
+                            given(i)
+                        }))
+                    })
+                    .collect();
+                let mut dealt: Vec<Vec<(u64, crate::JoinHandle<u64>)>> = (0..awaiters).map(|_| Vec::new()).collect();
+                for k in 0..tasks {
+                    let i = k * stride % tasks;
+                    dealt[(k % awaiters) as usize].push((i, handles[i as usize].take().expect("each handle once")));
+                }
+                let awaiting: Vec<_> = dealt
+                    .into_iter()
+                    .map(|share| {
+                        spawn(async move {
+                            let mut got = Vec::new();
+                            for (i, handle) in share {
+                                got.push((i, handle.await));
+                            }
+                            got
+                        })
+                    })
+                    .collect();
+                let mut got = Vec::new();
+                for awaiter in awaiting {
+                    got.extend(awaiter.await);
+                }
+                got
+            });
+            let mut seen = vec![false; tasks as usize];
+            for (i, output) in got {
+                assert_eq!(output, given(i), "{} workers {} task {}", name, workers, i);
+                assert!(!seen[i as usize], "{} workers {} task {} twice", name, workers, i);
+                seen[i as usize] = true;
             }
-            sum
+            assert!(seen.iter().all(|it| *it), "{} workers {}: an output is missing", name, workers);
+        }
+    }
+}
+
+/// What a test does with a `JoinHandle`, for `a_handle_gives_or_drops_its_output_once`.
+#[derive(Clone, Copy, Debug, Drop)]
+enum End {
+    /// Awaits it.
+    Awaited,
+    /// Drops it while its task sleeps.
+    DroppedBefore,
+    /// Drops it once its task has finished.
+    DroppedAfter,
+}
+
+#[test]
+fn a_handle_gives_or_drops_its_output_once() {
+    // The output is a clone of an `Arc`, so once the task and the handle are both done the
+    // `Arc` has one owner again, whichever finished first: nothing kept it. The task runs
+    // whether or not its handle was dropped.
+    for end in [End::Awaited, End::DroppedBefore, End::DroppedAfter] {
+        for workers in WORKER_COUNTS {
+            let output = Arc::new(0u8);
+            let ran = Arc::new(AtomicUsize::new(0));
+            let (sent, seen, left) = (output.clone(), ran.clone(), output.clone());
+            let owners = run(workers, async move {
+                let handle = spawn(async move {
+                    if let End::DroppedBefore = end {
+                        sleep(ms(10)).await;
+                    }
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    sent
+                });
+                match end {
+                    End::Awaited => assert!(Arc::ptr_eq(&handle.await, &left), "the task's own output"),
+                    End::DroppedBefore => drop(handle),
+                    End::DroppedAfter => {
+                        while ran.load(Ordering::SeqCst) == 0 {
+                            sleep(ms(1)).await;
+                        }
+                        // The fill follows in the same poll.
+                        sleep(ms(5)).await;
+                        drop(handle);
+                    }
+                }
+                drop(left);
+                let start = Instant::now();
+                while (Arc::strong_count(&output) > 1 || ran.load(Ordering::SeqCst) == 0) && start.elapsed() < ms(5000) {
+                    sleep(ms(1)).await;
+                }
+                (Arc::strong_count(&output), ran.load(Ordering::SeqCst))
+            });
+            assert_eq!(owners, (1, 1), "{:?} workers {}", end, workers);
+        }
+    }
+}
+
+#[test]
+fn a_stolen_task_gives_its_output_to_its_handle() {
+    // (workers, children): the root spawns children that each give their index and the worker
+    // they ran on, then spins without yielding, so other workers take them. It tries again
+    // until one was stolen. Every handle gives its own child's index, stolen or not.
+    for (workers, children) in [(2usize, 1usize), (2, 4), (8, 16)] {
+        let tries = run(workers, async move {
+            for tries in 1..=1000 {
+                let home = worker_now();
+                let handles: Vec<_> = (0..children).map(|i| spawn(async move { (i, worker_now()) })).collect();
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_micros(500) {}
+                let mut stolen = false;
+                for (i, handle) in handles.into_iter().enumerate() {
+                    let (got, at) = handle.await;
+                    assert_eq!(got, i, "workers {} children {}", workers, children);
+                    stolen |= at != home;
+                }
+                if stolen {
+                    return tries;
+                }
+            }
+            0
         });
-        assert_eq!(sum, 499_500, "workers {}", workers);
+        assert!(tries > 0, "workers {} children {}: never stolen", workers, children);
     }
 }
 
@@ -795,6 +920,31 @@ fn every_op_transition_matches_its_row() {
         [(Unsubmitted, false), (InFlight, true), (Completed, false), (Abandoned, true), (Finished, false)];
     for (phase, holds) in held {
         assert_eq!(kernel_holds(phase), holds, "phase {}", id(phase));
+    }
+}
+
+#[test]
+fn every_join_transition_matches_its_row() {
+    use crate::lifecycle::{JoinEvent, JoinPhase, join_next};
+    use JoinEvent::{Claim, Detach, Fill};
+    use JoinPhase::{Dropped, Empty, Filled, Taken};
+    // (from, event, to): None is an event that can't happen there.
+    let rows: [(JoinPhase, JoinEvent, Option<JoinPhase>); 12] = [
+        (Empty, Fill, Some(Filled)),
+        (Empty, Claim, Some(Empty)),
+        (Empty, Detach, Some(Dropped)),
+        (Filled, Fill, None),
+        (Filled, Claim, Some(Taken)),
+        (Filled, Detach, Some(Dropped)),
+        (Taken, Fill, None),
+        (Taken, Claim, None),
+        (Taken, Detach, None),
+        (Dropped, Fill, Some(Dropped)),
+        (Dropped, Claim, None),
+        (Dropped, Detach, None),
+    ];
+    for (i, (from, event, to)) in rows.into_iter().enumerate() {
+        assert_eq!(join_next(from, event), to, "row {}", i);
     }
 }
 

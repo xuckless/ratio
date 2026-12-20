@@ -150,6 +150,17 @@ tracked. `ring_next` and `settled` are proved: Closed only after a drain that em
 every ring Closed on both backends: reads pending on idle sockets (each ECANCELED), a timer armed, ops dropped in
 flight, and leases held by tasks.
 
+## 14. A ghost id for each task's output (20th)
+
+A `JoinHandle` promised nothing: ghost state holds only numbers, so its clause couldn't name its task's future
+(ISSUES.md, 14). But a task id is a number. Each spawned task now leaves its output in a `Slot` keyed by a ghost id,
+two `Half` pairs whose turns the task's `Filler` and the handle hold, and the slot moves through a fifth table in
+`src/lifecycle.rt`: Empty → Filled → Taken, or Dropped if the handle goes first, with Taken and Dropped final.
+Proved: a handle takes only from its own task's slot, at most once, never before the fill, and its three transitions
+never panic. Not yet: that what it takes is the value its task finished with, which needs a ghost that holds a `T`.
+Tests: 1009 handles awaited in shuffled order from tasks on other workers, stolen tasks, handles dropped before and
+after their task ends (the output is dropped either way), on io_uring and epoll.
+
 ## In progress
 
 - **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too: see
