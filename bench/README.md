@@ -68,7 +68,7 @@ At 1 worker every server keeps its pinned CPU busy the whole run (task-clock is 
 - **Leases pay at 1 worker:** +4–6% MB/s over copying at every point and −27% (64 × 16 KB) and −41% (512 × 200 KB) user cycles per MB, outside noise.
 - **1 worker, latency: monoio and the driver echo** (272–276 / 314–319 µs). lease is 6% under ratio on both p50 and p99 but still 28% above monoio's p50; epoll has the second-best p50 (297) and the worst p99 (614).
 - **28 workers, throughput: epoll and tokio, tied**, then monoio 6–7% behind. ratio is at 82–85% of epoll, lease 85–86%, using 36–62% more CPU per MB than epoll; lease's CPU per MB is 5–9% below ratio's, its MB/s within noise.
-- **28 workers, latency: tokio** (138 / 369). ratio's p99 (428) is within 6% of epoll and monoio; **lease's p99 is worse: 668 [589–777] against ratio's 428 [421–448]**, at 15% more CPU per MB, probably because a task that was stolen sends a copy of its lease and frees it back home, and in ping-pong tasks move often.
+- **28 workers, latency: tokio** (138 / 369). ratio's p99 (428) is within 6% of epoll and monoio; **lease's p99 is worse: 668 [589–777] against ratio's 428 [421–448]**, at 15% more CPU per MB, because a task that was stolen sends a copy of its lease and freed it back home through an errand (a queue and a notify), and in ping-pong tasks move often. **Fixed in driver 2.4:** a lease now frees itself where it is dropped (`ratio_buf_return`), and its p99 is ratio's ([Leases freed where they drop](#leases-freed-where-they-drop-driver-24)).
 
 **Since 3f694ba.** ratio: 1 w +14% (64 × 16 KB, 3050 → 3486) and +23% (512 × 200 KB, 1888 → 2328), from cap-4; 28 w +5–6%; 1 w latency 354 / 424 → 371 / 429, the cap's cost in ping-pong. epoll and tokio came out 12–15% lower at 1 w × 64 × 16 KB than in that quieter session (about the same at 512 × 200 KB), so part of the move from 51% to 67% of tokio there is the machine; 39% → 48% of epoll at 512 × 200 KB is ratio's own.
 
@@ -188,7 +188,28 @@ The same ratio echo, copying (`read`, `write_all`) or through one `ratio::Lease`
 | 28 | 64 × 16 KB | 8118 [7576–8291] | 8338 [8249–8501] | 0.618 [0.600–0.693] | 0.578 [0.564–0.601] | −5.5% [−16.6–−1.4] |
 | 28 | 512 × 200 KB | 10689 [10406–10898] | 10703 [10494–10849] | 0.445 [0.432–0.452] | 0.465 [0.435–0.487] | +4.6% [−0.7–9.0] |
 
-Leases remove 27–39% of one worker's user cycles per MB, which is 6–7% of its CPU, since the kernel's loopback TCP is most of it. At 28 workers a task that was stolen sends a copy of its lease once and frees it back home, and the kernel's share is larger still, so the gain is 5% at 16 KB and none at 200 KB.
+Leases remove 27–39% of one worker's user cycles per MB, which is 6–7% of its CPU, since the kernel's loopback TCP is most of it. At 28 workers a task that was stolen sends a copy of its lease once and, before driver 2.4, freed it back home as an errand. The kernel's share is larger still, so the gain is 5% at 16 KB and none at 200 KB. Since 2.4 the free happens where the lease drops ([below](#leases-freed-where-they-drop-driver-24)).
+
+## Leases freed where they drop (driver 2.4)
+
+Until driver 2.4 a `Lease` dropped on another worker than the one that lent it sent its free home as an errand: a queue under a lock, and a notify (an eventfd write) to wake the owner. Off every worker it leaked. Since 2.4 the drop calls `ratio_buf_return`, which any thread may call: it pushes the id onto a lock-free stack of the driver's slot, and the owner frees it at its next call into the driver (`sys/CONTRACT.md` §6, "Giving back from any thread"). There is no errand, no wake and no leak. A stolen task still sends a copy of its lease's bytes once, from the worker it moved to.
+
+`compare.py`'s method (40 s of every CPU spinning per point, 5 rounds rotated, 1 worker on CPU 2 with `echo_load` on 16–27, 28 workers unpinned), one session on 2026-12-20, load average 5–21. `lease` is this change, and `lease-main` the same echo built at 7e176bd, before it. Medians [min–max]; every run is in `results-lease-free.csv`.
+
+| workers | point | ratio | lease | lease-main |
+|---:|---|---:|---:|---:|
+| 28 | latency p50 / p99 µs | 186 / 449 [431–547] | 185 / **443** [412–503] | 173 / 1017 [646–1313] |
+| 28 | latency CPU ms/MB, user kcycles/MB | 2.030, 4897 | **1.989**, 4572 | 2.412, 6437 |
+| 28 | 64 × 16 KB MB/s, CPU ms/MB | 7072, 1.166 | 7160, 1.169 | 6915, 1.177 |
+| 28 | 512 × 200 KB MB/s, CPU ms/MB | 5908, 1.438 | 5808, 1.371 | 5730, 1.462 |
+| 1 | latency p50 / p99 µs | 450 / 501 | 390 / 478 | 437 / 483 |
+| 1 | 64 × 16 KB MB/s, CPU ms/MB, user kcycles/MB | 2481, 0.403, 363 | 2649, 0.378, 251 | 2568, 0.390, 255 |
+| 1 | 512 × 200 KB MB/s, CPU ms/MB, user kcycles/MB | 2014, 0.498, 460 | 2039, 0.493, 283 | 2104, 0.477, 281 |
+
+- **28 workers, ping-pong: lease's p99 falls from 1017 [646–1313] to 443 [412–503] µs**, level with ratio's 449. Its CPU per MB falls 18% (2.412 → 1.989 ms) and its user cycles per MB 29%: the errands' locks and eventfd wakes are gone. Its p50 is 12 µs above lease-main's, with ranges that just touch ([169–176] against [176–196]).
+- **28 workers, throughput: within noise** of lease-main and of ratio at both points.
+- **1 worker: no regression.** CPU per MB and user cycles per MB are within noise of lease-main at every point (at one worker no lease ever leaves its worker, so the owner frees at once, as before).
+- The session was noisier and slower than 2026-12-19's (28-worker MB/s 20–45% lower for every server), so compare within this table only.
 
 ## Older runs: ratio against epoll at 4 KB reads (superseded)
 
