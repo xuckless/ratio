@@ -74,6 +74,25 @@ At 1 worker every server keeps its pinned CPU busy the whole run (task-clock is 
 
 **What is left.** At 1 worker ratio and lease are where a bare io_uring echo is (driver, monoio), so the gap to epoll and tokio is mostly on the kernel side: io_uring's per-op path and serving ~60 sockets per batch instead of one socket until it would block; the cap of 4 (#23) is the price of fairness: epoll and tokio are faster at 1 worker partly by being unfair (Fairness, above), and an epoll capped like ratio (`epoll-r4`) is the fair floor, 20–23% below ratio's CPU per MB. `uring_proto e` (depth-first, no cap) only looked like it reached epoll: it serves a few connections and starves the rest (`PROFILE.md`, "At 4e71b99"). On the user side lease still spends 241k cycles per MB to the driver echo's 20: the locks per op (#2, #24), wakers (#25), parking (#4) and the op cells (#5). At 28 workers, stealing a busy worker's last task (#1, −16–18%) and the lock per op under contention add to that. Each is accounted, with its cost, in `THROUGHPUT_NERFS.md` ("The account").
 
+## The driver's epoll backend against io_uring (1 worker, one session)
+
+The driver's epoll backend (`sys/epoll.c`: completions emulated on readiness, the kqueue model; CONTRACT.md §14, "epoll") under the same proved runtime and the same driver echo, against io_uring and against the fair epoll baseline. `bench/compare.py` with `COMPARE_SERVERS=ratio,ratio-epoll,epoll-r4,driver,driver-epoll COMPARE_WORKERS=1 COMPARE_MODES=throughput`, on 2026-12-20: 40 s of every CPU spinning before each point, then 5 rounds in an order rotated each round; server pinned to CPU 2 (a P-core), `echo_load` with 8 threads on the E-cores 16–27; `perf stat -p` on the server. `ratio` and `driver` run with `RATIO_BACKEND=uring`, `ratio-epoll` and `driver-epoll` with `RATIO_BACKEND=epoll`. The machine had other load. Median [min–max] of 5; every run is in `results-epoll-backend.csv`.
+
+| point | | ratio (io_uring) | ratio (epoll) | driver (io_uring) | driver (epoll) | epoll-r4 |
+|---|---|---:|---:|---:|---:|---:|
+| 64 × 16 KB | MB/s | 3416 [2735–3494] | 3371 [3077–3452] | 3625 [3615–3711] | 3570 [3140–3611] | **4279** [3805–4343] |
+| | CPU ms/MB | 0.293 [0.286–0.366] | 0.297 [0.290–0.325] | 0.276 [0.270–0.277] | 0.280 [0.277–0.319] | **0.234** [0.230–0.263] |
+| | user kcycles/MB | 342 | 360 | 22 | 46 | 22 |
+| | spread | 1.06 [1.04–1.07] | 1.06 [1.06–1.07] | 1.07 [1.07–1.07] | 1.07 [1.07–1.07] | 1.05 [1.05–1.06] |
+| 512 × 200 KB | MB/s | 2293 [2232–2305] | 2303 [2208–2313] | 2093 [1943–2128] | 2072 [1999–2096] | **2984** [2831–3011] |
+| | CPU ms/MB | 0.438 [0.435–0.450] | 0.435 [0.434–0.455] | 0.479 [0.473–0.517] | 0.484 [0.480–0.502] | **0.336** [0.334–0.354] |
+| | user kcycles/MB | 453 | 475 | 28 | 56 | 31 |
+| | spread | 1.09 [1.08–1.12] | 1.10 [1.09–1.11] | 1.03 [1.01–1.04] | 1.01 [1.00–1.11] | 1.06 [1.06–1.07] |
+
+- **The backends tie.** ratio on epoll is within noise of ratio on io_uring at both points (CPU per MB +1% and −1%, ranges overlapping), and so is the driver echo (+1% both). Fairness is the same: the runtime's cap, not the backend, sets the order.
+- **The emulation costs user time and saves the kernel about as much.** The driver echo's user cycles per MB double on epoll (22 → 46k, 28 → 56k): the driver's own lists, a try that would block, then an `epoll_ctl` to arm the fd (THROUGHPUT_NERFS.md, 28). io_uring's per-op kernel path costs about the same, so the totals meet.
+- **Both stay 20–30% above `epoll-r4`**, an epoll loop with the same fairness that reads a ready socket at once and never arms anything: the price of a completion API here is the driver's bookkeeping and the runtime's per-op work, on either backend.
+
 ## Superseded: comparison at 3f694ba
 
 Superseded by the table above (before cap-4 run-again, the `poll_io` fix and leases); data in `results-compare-3f694ba.csv`.
@@ -420,7 +439,7 @@ cc -O2 -pthread -o /tmp/echo_load bench/echo_load.c
 python3 bench/run.py /tmp/ratio_echo /tmp/epoll_echo /tmp/echo_load 5 > results.md
 ```
 
-For the current comparison, put `ratio_echo`, `epoll_echo`, `echo_load`, the two Rust binaries (from `target/release/`) and `driver_echo` (`make -C sys && cc -O2 -Isys -o DIR/driver_echo bench/driver_echo.c sys/build/libratio_driver.a`) in one folder and run `python3 bench/compare.py DIR 5 > bench/results-compare.csv` (about 15 minutes; medians go to stderr).
+For the current comparison, put `ratio_echo`, `epoll_echo`, `echo_load`, the two Rust binaries (from `target/release/`) and `driver_echo` (`make -C sys && cc -O2 -Isys -o DIR/driver_echo bench/driver_echo.c sys/build/libratio_driver.a`) in one folder and run `python3 bench/compare.py DIR 5 > bench/results-compare.csv` (about 15 minutes; medians go to stderr). `ratio-epoll` and `driver-epoll` run the same binaries on the driver's epoll backend; `COMPARE_SERVERS`, `COMPARE_WORKERS` and `COMPARE_MODES` pick a subset (the script's header).
 
 `run.py` starts both servers (ports 7150–7153), runs the sweep (about 25 minutes), kills the servers by PID, and prints every run as CSV followed by the tables above. Its CPU placement assumes CPUs 16–27 exist; edit `PLACEMENT` for another machine. One point by hand:
 

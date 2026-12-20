@@ -5,7 +5,7 @@ This is what every backend of `driver.h` must do and what every binding may rely
 Marks used below:
 
 - **[uring]** how the io_uring backend meets a rule, or a detail only it has. A binding must not rely on it.
-- **[kqueue]**, **[iocp]** how the readiness backend (`kqueue.c`) or the IOCP backend (`iocp.c`) meets the rule.
+- **[kqueue]**, **[epoll]**, **[iocp]** how the readiness backends (`kqueue.c`, and `epoll.c` on Linux where io_uring is refused) or the IOCP backend (`iocp.c`) meet the rule.
 
 `driver_test.c` checks this contract and `driver_fuzz.c` checks it at random; both must pass unchanged on every backend (the io_uring and IOCP sections of `driver_test.c` excepted). See [Conformance](#13-conformance).
 
@@ -225,7 +225,9 @@ Opens a driver owned by the calling thread with room for at least `entries` queu
 | -EINVAL | `entries` out of range ([uring]: 0, or above the kernel's 32768; [kqueue]: 0, or above 32768, the same) |
 | -EMFILE | 1024 drivers open, or the driver's fds would land at or above 2^20 ([§12](#12-the-drivers-fds)), or out of fds |
 | -ENOMEM | out of memory |
-| -ENOSYS, -EPERM | the OS has no usable backend ([uring]: no `IORING_FEAT_SINGLE_MMAP`, io_uring compiled out, or disabled by `kernel.io_uring_disabled`; [kqueue]: never) |
+| -ENOSYS, -EPERM | the OS has no usable backend ([uring]: no `IORING_FEAT_SINGLE_MMAP`, io_uring compiled out, or disabled by `kernel.io_uring_disabled`, and only when `RATIO_BACKEND=uring` forces it: otherwise Linux falls back to epoll, below; [kqueue], [epoll]: never) |
+
+**Linux backend.** One library holds both Linux backends; the process's first open that settles it picks one, and every later driver of the process uses the same. `RATIO_BACKEND=uring` or `RATIO_BACKEND=epoll` in the environment forces one; unset (or any other value), io_uring is tried, and if the OS refuses it with -ENOSYS (compiled out, too old) or -EPERM (a seccomp filter, as Docker's default profile; `kernel.io_uring_disabled`), epoll is used instead. Another error (-EMFILE, -ENOMEM, -EINVAL) settles nothing and is returned. A kernel with io_uring but older than 6.10 opens on io_uring and gives -EINVAL for ACCEPT ([§8](#8-opcodes-and-their-data)): force epoll there. A binding sees the same contract either way ([epoll](#epoll)).
 
 ### `int ratio_driver_close(int64_t driver)`
 
@@ -395,13 +397,13 @@ A driver opens fds for itself ([uring]: the ring and a notify eventfd). Ops on t
 
 Bindings close every fd ratio may have seen through `ratio_close` or a pushed CLOSE, never `close(2)` directly.
 
-[kqueue]: the kqueue is the driver's only fd (notify is `EVFILT_USER`), and goes in the bitmap. [iocp]: fds are handle values ([IOCP](#iocp)), so the bitmap holds them too. A driver's fds are its own port and the shared port; the shared port and the AFD device, which belong to no one driver, are marked for good (`keep_driver_fd`), so CLOSE and `ratio_close` refuse them while the process lives. Ports are not inherited.
+[kqueue]: the kqueue is the driver's only fd (notify is `EVFILT_USER`), and goes in the bitmap. [iocp]: fds are handle values ([IOCP](#iocp)), so the bitmap holds them too. A driver's fds are its own port and the shared port; the shared port and the AFD device, which belong to no one driver, are marked for good (`keep_driver_fd`), so CLOSE and `ratio_close` refuse them while the process lives. Ports are not inherited. [epoll]: the epoll fd and a notify eventfd, both in the bitmap and close-on-exec, as io_uring's ring and eventfd.
 
 ## 13. Conformance
 
 - `driver_test.c` is the contract as tests. Everything above its `io_uring only` section must pass on every backend; that section runs only on Linux and checks the io_uring backend's own choices (queue rounding, wait's count), and the `IOCP only` section runs only on Windows, through the test hooks (the router's life, failed reposts). `make test` builds it from the sources with `-DRATIO_TEST_HOOKS`.
 - `driver_fuzz.c` drives random call sequences with a model of this contract: completions name only ops in flight; take frees only reaped data and never refuses data whose every op completed; every op completes once the rest are cancelled; the driver's fds are refused; notify always wakes. Run it under ASan and UBSan with leak checks off (close leaks by design).
-- Both build with `sys/Makefile` (`make test`, `make fuzz`) and with Bazel (`//sys:driver_test`). CI (`.github/workflows/driver.yml`) runs both on Linux (io_uring), macOS and FreeBSD (kqueue), and Windows (IOCP).
+- Both build with `sys/Makefile` (`make test`, `make fuzz`) and with Bazel (`//sys:driver_test`). CI (`.github/workflows/driver.yml`) runs both on Linux (io_uring, and epoll forced with `RATIO_BACKEND=epoll`), macOS and FreeBSD (kqueue), and Windows (IOCP). On epoll the `io_uring only` section skips itself.
 - Both are C with pthreads; `test_os.h` gives their fixtures per OS. On POSIX: `pipe`, `socketpair`, `/dev/null`, `fcntl`. On Windows: an overlapped named pipe, a loopback TCP pair, `NUL`, and reads and writes that never block (overlapped, cancelled if they would wait); fds a driver opened are found among handle values, which step by 4. driver_fuzz opens and closes one driver before it starts, so the process-wide fds a backend makes at its first open (IOCP's shared port) aren't counted as a driver's own.
 
 ## 14. Writing a backend
@@ -429,6 +431,23 @@ Bindings close every fd ratio may have seen through `ratio_close` or a pushed CL
 - ACCEPT gives a blocking, close-on-exec fd: `accept` then `fcntl(FD_CLOEXEC)` (macOS has no `accept4`), and clears `O_NONBLOCK`, which a BSD `accept` inherits from the listener.
 - FreeBSD's `<errno.h>` has no `ETIME`: a fired TIMEOUT gives -`RATIO_ETIME` all the same. Native errors map to `RATIO_E*` by `posix.c`'s table.
 - A wake that a `wait` with `min_complete` 0 sees is kept, and ends the next wait that would block.
+
+### epoll
+
+`epoll.c`, on Linux when io_uring is refused or `RATIO_BACKEND=epoll` ([Linux backend](#int64_t-ratio_driver_openuint32_t-entries)), is the kqueue model on epoll; where nothing below says otherwise it does what [kqueue](#kqueue) does (push order, blocking fds, regular files, offsets, CANCEL, fds at or above 2^20, a kept wake).
+
+- **One ABI, chosen at run time.** `uring.c` and `epoll.c` are both in the Linux library; `uring.c` names its hooks `uring_*` and `epoll.c` ends with the table that dispatches `backend_*`, `ratio_driver_wait_min` and `ratio_driver_reap` to the chosen one. One binary then runs in a container that blocks io_uring, and the same proved runtime runs on either for comparison. A compile-time choice would need two builds of every program and could not fall back.
+- **Arming.** Each fd has a list of readers and one of writers, oldest first. The fd is armed `EPOLLONESHOT` for `EPOLLIN`, `EPOLLOUT` or both, as its lists need, and armed again (`EPOLL_CTL_MOD`) after it fires while a list is not empty. One-shot rather than edge-triggered: an fd nobody waits on stays quiet, so the wait isn't woken by sockets whose ops are all done, and every arm is a `epoll_ctl` on the file the number names now. `EPOLLERR` and `EPOLLHUP` wake both lists. The cost is one `epoll_ctl` per op that would block ([THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md), 28).
+- **Reused numbers.** An fd whose lists both went empty is armed again from scratch on its next op (`MOD`, and `ADD` if the registration went with a closed file: `ENOENT`), so a new file on the number is never left unarmed (driver_test's `reused_fd`).
+- **CLOSE** completes the fd's waiting ops with -ECANCELED, and forgets its registration.
+- **fds epoll refuses** (`EPERM`: regular files, directories) are always ready: their ops are tried as if the fd fired, so a READABLE on a file gives POLLIN, as io_uring's poll does. An op that would still block there fails with the error.
+- **TIMEOUT** is a deadline on `ratio_clock_ns` in an unordered list, scanned each round of `wait` (ratio keeps its own timers and uses wait_min's `max_ns` instead); the earliest bounds `epoll_pwait2`, in nanoseconds. A kernel before 5.11 or a filter without it gets `epoll_wait`, in milliseconds rounded up.
+- **notify** writes the eventfd, which is in the epoll set level-triggered; the wait that sees it reads it back to zero.
+- **ACCEPT** sets `O_NONBLOCK` on the listener and calls `accept4(SOCK_CLOEXEC)`: the new fd is blocking, as Linux's accept never inherits the flag.
+- **CONNECT**: `EINPROGRESS` waits for writable, then `SO_ERROR`. A Unix listener's full backlog gives `EAGAIN` and leaves the socket unconnected and writable at once, so the CONNECT tries again every millisecond on the deadline list until it connects or fails (io_uring blocks a kernel worker instead); a CLOSE cuts it off too.
+- **SEND, SENDTO** take `MSG_DONTWAIT | MSG_NOSIGNAL`; **SEND_ZC** is a SEND, and `take_msg` flags every one `RATIO_MSG_COPIED` (`MSG_ZEROCOPY`'s notifications come on the error queue, which nothing here waits on).
+- **RECVFROM, RECV_DGRAM** are `recvmsg` as on kqueue; `MSG_TRUNC` in the reply flags the op.
+- `open` takes `entries` 1 to 32768, as io_uring; the queue is exactly `entries` long and `wait` returns the number of ops it started (the io_uring section's rounding and counts don't apply).
 
 ### IOCP
 

@@ -2,7 +2,7 @@
 
 Every place where ratio gives up speed on purpose, to be memory safe, correct or provable. These are choices, not bugs. Each is listed with what it buys, what it costs and the one change that takes it back, so a port to C, Zig or another language can reverse any of them knowingly.
 
-**The short version.** At one worker, 64 connections × 16 KB, about three quarters of ratio's CPU is kernel work that any io_uring server pays ([The account](#the-account)). The largest chosen costs are the fairness cap's 11% (#23), the driver's copies' 7% (#3, reversible today with a `Lease`) and the locks' 3.6% (#2, #24). Against an epoll server held to the same fairness, io_uring itself costs 4–5% more CPU per MB; the rest of ratio's gap is the runtime's per-op work in this list. epoll and tokio go faster at one worker partly by starving connections (`bench/README.md`, "Fairness").
+**The short version.** At one worker, 64 connections × 16 KB, about three quarters of ratio's CPU is kernel work that any io_uring server pays ([The account](#the-account)). The largest chosen costs are the fairness cap's 11% (#23), the driver's copies' 7% (#3, reversible today with a `Lease`) and the locks' 3.6% (#2, #24). Against an epoll server held to the same fairness, io_uring itself costs 4–5% more CPU per MB; the driver's own epoll backend costs what its io_uring one does, within 1% (#28); the rest of ratio's gap is the runtime's per-op work in this list. epoll and tokio go faster at one worker partly by starving connections (`bench/README.md`, "Fairness").
 
 ## At a glance
 
@@ -37,6 +37,7 @@ Groups: **M** memory safety, **C** correctness or liveness, **P** provability on
 | [25](#25-a-new-waker-per-run) | P | A new `Waker` per task run | Nothing at run time: Rattle's `Waker::new` takes an owned task | 2% user, plus part of the 4% `Arc` drops (measured) | A waker borrowed for the poll, as tokio's `waker_ref` |
 | [26](#26-no-zero-copy-send) | N | No zero-copy send (`SEND_ZC`) | A buffer is never reused while the kernel holds it | on the bare ring −35–53% CPU per MB with 64 KB sends, but −13% MB/s at 64 connections, unusable at 16 KB (measured) | **Reversible (driver 2.1, `RATIO_SEND_ZC`)**; through the driver on loopback it cost +2–11% CPU per MB |
 | [27](#27-timer-slack) | L | Timer slack: wake 50 µs past the earliest deadline | Buys CPU: timers due close together share one wake-up | `sleep` p50 lateness 21–61 µs against 8–16 µs with none; with none, 1.2–3.3× the CPU per timer op (measured) | `SLACK = 0` |
+| [28](#28-epoll-backend-completions-emulated-on-readiness) | C | epoll backend: completions emulated on readiness, an fd armed one-shot per op that would block | Same contract where io_uring is refused (Docker's seccomp, `io_uring_disabled`); a reused fd number never left unarmed | user cycles per MB ×2 on the driver echo, total CPU per MB within ±1% of io_uring (measured) | Edge-triggered, registered once per fd, if every close is seen |
 
 ## How to read the costs
 
@@ -356,6 +357,15 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `src/wheel.rt` `SLACK`, `Wheel::bound`.
 - **To reverse:** `SLACK = 0`. On IOCP the wait is in milliseconds anyway, so there a timer is up to 1 ms late whatever the slack. Must hold: a timer fires only at or after its deadline, by the clock (`lifecycle::expiry`).
 - **In other languages:** Linux's timer slack is 50 µs by default for the same reason; tokio rounds to 1 ms.
+
+### 28. epoll backend: completions emulated on readiness
+
+- **What:** where io_uring is refused, or with `RATIO_BACKEND=epoll`, the driver runs on `sys/epoll.c`: each op is tried at once; one that would block (`EAGAIN`) joins its fd's list and the fd is armed `EPOLLONESHOT` (`epoll_ctl`), then tried again when it fires. So an op that would block costs a failed syscall and an `epoll_ctl` beyond the one that succeeds, and the driver keeps its own lists and completion queue.
+- **Protects against:** an fd that fires for nobody (one-shot: a socket with no op waiting stays quiet), and a reused fd number: every arm is an `epoll_ctl` on the file the number names now, so a closed file's registration is never mistaken for the new one's (CONTRACT.md §14, "epoll").
+- **Cost:** measured (`bench/README.md`, "The driver's epoll backend against io_uring"), 1 worker: the driver echo's user cycles per MB 22 → 46k (64 × 16 KB) and 28 → 56k (512 × 200 KB), its CPU per MB +1%; ratio's CPU per MB +1% and −1%, within noise. io_uring's kernel path costs as much as the emulation's extra syscalls. A fair plain epoll loop (`epoll-r4`) is 20–30% cheaper than either backend.
+- **Where:** `sys/epoll.c` `watch`, `arm`, `ready`.
+- **To reverse:** register each fd once, edge-triggered for both directions, and drop the arm per op; it needs every close of a watched fd to be seen (ratio's own CLOSE is; `ratio_close` and `close(2)` aren't), or a reused number can hang. Must hold: an op that would block is never left without a wake.
+- **In other languages:** mio and tokio register once, edge-triggered, and own every close of a registered fd through their types.
 
 ## The account
 

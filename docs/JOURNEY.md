@@ -118,13 +118,15 @@ then slept to the exact earliest deadline rather than the next millisecond, whic
 - **Multishot receive, built and not landed.** In the driver over a provided-buffer ring, it cost 19–49% more CPU per
   MB where it was fair, and at 512 connections its only gain came from starving connections (c5e89de;
   [bench/PROFILE.md](../bench/PROFILE.md)).
+- **An epoll backend for the driver.** The same library picks epoll where io_uring is refused, so one binary runs in a
+  default Docker container; the proved runtime is unchanged. At 1 worker it costs what io_uring does, within 1% CPU per
+  MB: the emulation's extra syscalls weigh what io_uring's kernel path does ([bench/README.md](../bench/README.md);
+  [THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md), 28).
 
 ## In progress
 
 - **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too: see
   [VERIFICATION.md](VERIFICATION.md).
-- **An epoll backend** for the driver: see [bench/README.md](../bench/README.md) and
-  [THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md) as its numbers land.
 
 ## Corrected along the way
 

@@ -43,6 +43,25 @@ jobs:
         if: steps.kernel.outputs.ok == 'true'
         run: make -C sys fuzz FUZZ_TIME=60
 
+  # The epoll backend (sys/epoll.c), forced: the one a container without io_uring gets. Needs
+  # no particular kernel, so nothing is skipped.
+  linux-epoll:
+    runs-on: ubuntu-latest
+    env:
+      RATIO_BACKEND: epoll
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the libraries
+        run: make -C sys
+      - name: driver_test (gcc)
+        run: make -C sys test
+      - name: driver_test (clang, ASan + UBSan)
+        run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+      - name: driver_test (clang, TSan)
+        run: make -C sys test OUT=build/tsan CC=clang CFLAGS='-O1 -g -fsanitize=thread'
+      - name: Fuzz for 60 s (ASan + UBSan)
+        run: make -C sys fuzz FUZZ_TIME=60
+
   # The kqueue backend (sys/kqueue.c).
   macos:
     runs-on: macos-latest

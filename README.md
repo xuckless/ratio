@@ -48,7 +48,8 @@ The whole server, with a zero-copy variant over a `Lease`, is [examples/echo](ex
 - **A driver for any language.** `sys/` is `libratio_driver`, a completion API (`push`, `wait`, `reap`, `take`,
   `notify`) where the driver owns every byte the kernel touches, so a binding never keeps a buffer alive under the
   kernel. io_uring on Linux, kqueue on macOS and FreeBSD, IOCP on Windows, all held to one
-  [contract](sys/CONTRACT.md). An epoll backend is in progress.
+  [contract](sys/CONTRACT.md). On Linux, where io_uring is refused (Docker's default seccomp profile,
+  `kernel.io_uring_disabled`), the same library falls back to epoll; `RATIO_BACKEND=epoll` forces it.
 - **Zero copy when you want it.** A `Lease` is a buffer the driver lent: reads land in it and writes go from it, on
   two narrow axioms ([stage 6](docs/VERIFICATION.md)).
 - **TCP, UDP and Unix sockets** over IPv4, IPv6 or a path, and `sleep` and `timeout` on a timing wheel per worker.
@@ -112,8 +113,9 @@ ratio's gap to it splits in two:
 
 At 28 workers ratio moves 82–85% of epoll's bytes. Leases save 27–39% of one worker's user cycles per MB. Multishot
 receive over a provided-buffer ring was built in the driver and measured, and not landed: where it was fair it cost
-19–49% more CPU per MB, and where it was cheaper it starved connections ([bench/PROFILE.md](bench/PROFILE.md)). The
-epoll backend's numbers will go in [bench/README.md](bench/README.md).
+19–49% more CPU per MB, and where it was cheaper it starved connections ([bench/PROFILE.md](bench/PROFILE.md)). On the
+driver's epoll backend ratio costs what it does on io_uring, within 1% CPU per MB at 1 worker, and both stay 20–30%
+above a fair plain epoll loop ([bench/README.md](bench/README.md), "The driver's epoll backend").
 
 ## Build and run
 
