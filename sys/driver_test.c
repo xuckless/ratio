@@ -1311,7 +1311,7 @@ static void *feeder(void *arg) {
 static void gathers(int64_t d, const struct gather *rows, size_t n) {
     for (size_t i = 0; i < n; i++) {
         const struct gather *row = &rows[i];
-        struct feed f = {row, d, {{-1, -1}, {-1, -1}}};
+        struct feed f = {row, d, {{-1, -1}, {-1, -1}}, 0};
         int32_t results[3] = {0, row->arrivals[0] ? NOT_YET : 0, row->arrivals[1] ? NOT_YET : 0};
         for (int k = 0; k < 2; k++) {
             if (!row->arrivals[k]) continue;
