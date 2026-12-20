@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.ratio.crate.given use task-Slot-is_parametric-goal
+from Rattle.ratio.crate.given use sync-oneshot-Slot-is_parametric-goal
 
 -- Whether a slot holds an output doesn't depend on how the output is read.
-pub task-Slot-is_parametric {𝓁} : task-Slot-is_parametric-goal {𝓁}
-task-Slot-is_parametric = grind
+pub sync-oneshot-Slot-is_parametric {𝓁} : sync-oneshot-Slot-is_parametric-goal {𝓁}
+sync-oneshot-Slot-is_parametric = grind

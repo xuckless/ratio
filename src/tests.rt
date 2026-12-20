@@ -204,6 +204,283 @@ fn a_detached_task_keeps_running() {
     }
 }
 
+/// What a test does with a oneshot, for `a_oneshot_gives_its_value_once_or_an_error`.
+#[derive(Clone, Copy, Debug, Drop)]
+enum Shot {
+    /// Sends, then receives.
+    SentFirst,
+    /// Receives in another task, which waits before the send.
+    AwaitedFirst,
+    /// Drops the sender unsent while another task waits to receive.
+    SenderDropped,
+    /// Drops the receiver, then sends.
+    ReceiverDropped,
+    /// Sends, then drops the receiver unpolled.
+    SentThenReceiverDropped,
+}
+
+#[test]
+fn a_oneshot_gives_its_value_once_or_an_error() {
+    use crate::sync::oneshot::{self, RecvError};
+    // (what it does, the send took the value, what the receiver gave): the value is an `Arc`,
+    // so once both ends are done it has one owner again, whichever end dropped it.
+    let rows: [(Shot, bool, Option<Result<bool, RecvError>>); 5] = [
+        (Shot::SentFirst, true, Some(Ok(true))),
+        (Shot::AwaitedFirst, true, Some(Ok(true))),
+        (Shot::SenderDropped, false, Some(Err(RecvError))),
+        (Shot::ReceiverDropped, false, None),
+        (Shot::SentThenReceiverDropped, true, None),
+    ];
+    for (shot, sent, received) in rows {
+        for workers in WORKER_COUNTS {
+            let value = Arc::new(0u8);
+            let mine = value.clone();
+            let got = run(workers, async move {
+                let (sender, receiver) = oneshot::channel::<Arc<u8>>();
+                let theirs = mine.clone();
+                let waiting = spawn(async move { receiver.await.map(|it| Arc::ptr_eq(&it, &theirs)) });
+                let result = match shot {
+                    Shot::SentFirst => {
+                        let sent = sender.send(mine.clone()).is_ok();
+                        (sent, Some(waiting.await))
+                    }
+                    Shot::AwaitedFirst | Shot::SenderDropped => {
+                        sleep(ms(5)).await;
+                        let sent = match shot {
+                            Shot::AwaitedFirst => sender.send(mine.clone()).is_ok(),
+                            _ => {
+                                drop(sender);
+                                false
+                            }
+                        };
+                        (sent, Some(waiting.await))
+                    }
+                    Shot::ReceiverDropped | Shot::SentThenReceiverDropped => {
+                        // A receiver of its own, never polled; the waiting task gets an error.
+                        drop(waiting);
+                        let (sender, receiver) = oneshot::channel::<Arc<u8>>();
+                        if let Shot::ReceiverDropped = shot {
+                            drop(receiver);
+                            (sender.send(mine.clone()).is_ok(), None)
+                        } else {
+                            let sent = sender.send(mine.clone()).is_ok();
+                            drop(receiver);
+                            (sent, None)
+                        }
+                    }
+                };
+                drop(mine);
+                result
+            });
+            // A dropped waiting task may still be finishing on another worker.
+            let start = Instant::now();
+            while Arc::strong_count(&value) > 1 && start.elapsed() < ms(5000) {
+                std::thread::sleep(ms(1));
+            }
+            assert_eq!(got, (sent, received), "{:?} workers {}", shot, workers);
+            assert_eq!(Arc::strong_count(&value), 1, "{:?} workers {}: the value was kept", shot, workers);
+        }
+    }
+}
+
+/// A message of `sender`, its `index`th, holding a clone of a token whose count shows how
+/// many messages are alive.
+type Message = (usize, usize, Arc<()>);
+
+/// Every message the receiver gives until `None`.
+async fn drain(mut receiver: crate::sync::mpsc::Receiver<Message>) -> Vec<(usize, usize)> {
+    let mut got = Vec::new();
+    while let Some((sender, index, _)) = receiver.recv().await {
+        got.push((sender, index));
+    }
+    got
+}
+
+#[test]
+fn every_message_arrives_once_in_send_order_per_sender() {
+    use crate::sync::mpsc;
+    // (name, senders, messages each, capacity): each sender is its own task, on any worker,
+    // with its own clone; the receiver is a task too. It gets every message once, each
+    // sender's in the order sent, then `None` once every sender is dropped.
+    let rows: [(&str, usize, usize, usize); 6] = [
+        ("one sender", 1, 1000, 4),
+        ("a capacity of 1", 4, 500, 1),
+        ("a capacity of 0 holds 1", 2, 200, 0),
+        ("room for everything", 4, 100, 400),
+        ("many senders", 32, 200, 8),
+        ("stress", 8, 20000, 16),
+    ];
+    for (name, senders, messages, capacity) in rows {
+        for workers in WORKER_COUNTS {
+            let token = Arc::new(());
+            let mine = token.clone();
+            let got = run(workers, async move {
+                let (sender, receiver) = mpsc::channel::<Message>(capacity);
+                let receiving = spawn(drain(receiver));
+                for s in 0..senders {
+                    let (sender, token) = (sender.clone(), mine.clone());
+                    drop(spawn(async move {
+                        for index in 0..messages {
+                            assert!(sender.send((s, index, token.clone())).await.is_ok(), "a live channel takes it");
+                        }
+                    }));
+                }
+                drop((sender, mine));
+                receiving.await
+            });
+            assert_eq!(got.len(), senders * messages, "{} workers {}", name, workers);
+            let mut next = vec![0usize; senders];
+            for (s, index) in got {
+                assert_eq!(index, next[s], "{} workers {} sender {}: out of order", name, workers, s);
+                next[s] += 1;
+            }
+            assert_eq!(Arc::strong_count(&token), 1, "{} workers {}: a message was kept", name, workers);
+        }
+    }
+}
+
+#[test]
+fn a_send_waits_for_room() {
+    use crate::sync::mpsc::{self, TrySendError};
+    // A sender of 3 × capacity messages stops at `capacity` queued; `try_send` finds it full;
+    // each receive lets one more in; all arrive in order.
+    for capacity in [1usize, 2, 5] {
+        for workers in WORKER_COUNTS {
+            let (in_queue, full, after_one, got) = run(workers, async move {
+                let (sender, mut receiver) = mpsc::channel::<usize>(capacity);
+                let sent = Arc::new(AtomicUsize::new(0));
+                let (counted, theirs) = (sent.clone(), sender.clone());
+                let sending = spawn(async move {
+                    for index in 0..3 * capacity {
+                        assert!(theirs.send(index).await.is_ok(), "a live channel takes it");
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                sleep(ms(20)).await;
+                let in_queue = sent.load(Ordering::SeqCst);
+                let full = matches!(sender.try_send(99), Err(TrySendError::Full(99)));
+                let mut got = vec![receiver.recv().await];
+                sleep(ms(20)).await;
+                let after_one = sent.load(Ordering::SeqCst);
+                drop(sender);
+                while let Some(index) = receiver.recv().await {
+                    got.push(Some(index));
+                }
+                sending.await;
+                (in_queue, full, after_one, got)
+            });
+            assert_eq!((in_queue, full, after_one), (capacity, true, capacity + 1), "capacity {} workers {}", capacity, workers);
+            assert_eq!(got, (0..3 * capacity).map(Some).collect::<Vec<_>>(), "capacity {} workers {}", capacity, workers);
+        }
+    }
+}
+
+/// How a channel ends, for `a_channel_ends_as_its_rows_say`.
+#[derive(Clone, Copy, Debug, Drop)]
+enum Ending {
+    /// The receiver closes it with three messages queued, then a send comes.
+    Closed,
+    /// The receiver closes it while a send waits for room.
+    ClosedWhileASendWaits,
+    /// Every sender is dropped with three messages queued.
+    SendersDropped,
+    /// Every sender is dropped while the receiver waits.
+    SendersDroppedWhileReceiving,
+    /// The receiver is dropped with three messages queued, then a send comes.
+    ReceiverDropped,
+    /// The receiver is dropped while a send waits for room.
+    ReceiverDroppedWhileASendWaits,
+}
+
+#[test]
+fn a_channel_ends_as_its_rows_say() {
+    use crate::sync::mpsc::{self, SendError, TrySendError};
+    use Ending::*;
+    // (ending, capacity, messages queued first, what the receiver gets before `None`, whether
+    // the late or waiting send was taken). No message outlives the channel: the token is back
+    // to one owner.
+    let rows: [(Ending, usize, usize, &[usize], Option<bool>); 6] = [
+        (Closed, 4, 3, &[0, 1, 2], Some(false)),
+        (ClosedWhileASendWaits, 1, 1, &[0], Some(false)),
+        (SendersDropped, 4, 3, &[0, 1, 2], None),
+        (SendersDroppedWhileReceiving, 4, 0, &[], None),
+        (ReceiverDropped, 4, 3, &[], Some(false)),
+        (ReceiverDroppedWhileASendWaits, 1, 1, &[], Some(false)),
+    ];
+    for (ending, capacity, queued, received, late) in rows {
+        for workers in WORKER_COUNTS {
+            let token = Arc::new(());
+            let mine = token.clone();
+            let got = run(workers, async move {
+                let (sender, mut receiver) = mpsc::channel::<Message>(capacity);
+                for index in 0..queued {
+                    assert!(sender.try_send((0, index, mine.clone())).is_ok(), "room for it");
+                }
+                // A send that waits for room, in another task.
+                let waiting = |sender: &mpsc::Sender<Message>, token: &Arc<()>| {
+                    let (theirs, token) = (sender.clone(), token.clone());
+                    spawn(async move {
+                        match theirs.send((1, 0, token)).await {
+                            Ok(()) => true,
+                            Err(SendError(_)) => false,
+                        }
+                    })
+                };
+                let (got, late) = match ending {
+                    Closed => {
+                        receiver.close();
+                        let refused = matches!(sender.try_send((2, 0, mine.clone())), Err(TrySendError::Disconnected(_)));
+                        let late = sender.send((2, 1, mine.clone())).await.is_ok();
+                        assert!(refused, "a closed channel refuses a try_send");
+                        drop(sender);
+                        (drain(receiver).await, Some(late))
+                    }
+                    ClosedWhileASendWaits => {
+                        let waiting = waiting(&sender, &mine);
+                        sleep(ms(10)).await;
+                        receiver.close();
+                        let late = waiting.await;
+                        drop(sender);
+                        (drain(receiver).await, Some(late))
+                    }
+                    SendersDropped => {
+                        drop(sender.clone());
+                        drop(sender);
+                        (drain(receiver).await, None)
+                    }
+                    SendersDroppedWhileReceiving => {
+                        let receiving = spawn(drain(receiver));
+                        sleep(ms(10)).await;
+                        drop(sender);
+                        (receiving.await, None)
+                    }
+                    ReceiverDropped => {
+                        drop(receiver);
+                        let late = sender.send((2, 0, mine.clone())).await.is_ok();
+                        assert!(matches!(sender.try_send((2, 1, mine.clone())), Err(TrySendError::Disconnected(_))), "refused");
+                        (Vec::new(), Some(late))
+                    }
+                    ReceiverDroppedWhileASendWaits => {
+                        let waiting = waiting(&sender, &mine);
+                        sleep(ms(10)).await;
+                        drop(receiver);
+                        (Vec::new(), Some(waiting.await))
+                    }
+                };
+                drop(mine);
+                (got, late)
+            });
+            let start = Instant::now();
+            while Arc::strong_count(&token) > 1 && start.elapsed() < ms(5000) {
+                std::thread::sleep(ms(1));
+            }
+            let expected: Vec<(usize, usize)> = received.iter().map(|index| (0, *index)).collect();
+            assert_eq!(got, (expected, late), "{:?} workers {}", ending, workers);
+            assert_eq!(Arc::strong_count(&token), 1, "{:?} workers {}: a message outlived the channel", ending, workers);
+        }
+    }
+}
+
 #[test]
 fn sleep_lasts_at_least_its_duration() {
     for workers in WORKER_COUNTS {
@@ -926,25 +1203,58 @@ fn every_op_transition_matches_its_row() {
 #[test]
 fn every_join_transition_matches_its_row() {
     use crate::lifecycle::{JoinEvent, JoinPhase, join_next};
-    use JoinEvent::{Claim, Detach, Fill};
-    use JoinPhase::{Dropped, Empty, Filled, Taken};
+    use JoinEvent::{Abandon, Claim, Detach, Fill};
+    use JoinPhase::{Dropped, Empty, Filled, Taken, Unsent};
     // (from, event, to): None is an event that can't happen there.
-    let rows: [(JoinPhase, JoinEvent, Option<JoinPhase>); 12] = [
+    let rows: [(JoinPhase, JoinEvent, Option<JoinPhase>); 20] = [
         (Empty, Fill, Some(Filled)),
         (Empty, Claim, Some(Empty)),
         (Empty, Detach, Some(Dropped)),
+        (Empty, Abandon, Some(Unsent)),
         (Filled, Fill, None),
         (Filled, Claim, Some(Taken)),
         (Filled, Detach, Some(Dropped)),
+        (Filled, Abandon, None),
         (Taken, Fill, None),
         (Taken, Claim, None),
         (Taken, Detach, None),
+        (Taken, Abandon, None),
         (Dropped, Fill, Some(Dropped)),
         (Dropped, Claim, None),
         (Dropped, Detach, None),
+        (Dropped, Abandon, Some(Dropped)),
+        (Unsent, Fill, None),
+        (Unsent, Claim, Some(Unsent)),
+        (Unsent, Detach, Some(Dropped)),
+        (Unsent, Abandon, None),
     ];
     for (i, (from, event, to)) in rows.into_iter().enumerate() {
         assert_eq!(join_next(from, event), to, "row {}", i);
+    }
+}
+
+#[test]
+fn every_chan_transition_matches_its_row() {
+    use crate::lifecycle::{ChanEvent, ChanPhase, chan_next};
+    use ChanEvent::{Close, Hangup, Leave, Push};
+    use ChanPhase::{Deserted, Open, Shut};
+    // (from, event, to): None is a push refused, or an event that can't happen there.
+    let rows: [(ChanPhase, ChanEvent, Option<ChanPhase>); 12] = [
+        (Open, Push, Some(Open)),
+        (Open, Close, Some(Shut)),
+        (Open, Hangup, Some(Shut)),
+        (Open, Leave, Some(Deserted)),
+        (Shut, Push, None),
+        (Shut, Close, Some(Shut)),
+        (Shut, Hangup, Some(Shut)),
+        (Shut, Leave, Some(Deserted)),
+        (Deserted, Push, None),
+        (Deserted, Close, None),
+        (Deserted, Hangup, Some(Deserted)),
+        (Deserted, Leave, None),
+    ];
+    for (i, (from, event, to)) in rows.into_iter().enumerate() {
+        assert_eq!(chan_next(from, event), to, "row {}", i);
     }
 }
 

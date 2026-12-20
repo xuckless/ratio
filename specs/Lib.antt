@@ -9,8 +9,10 @@ from Rattle.ratio.types use lifecycle-TimerPhase, Armed, Fired, Cancelled
 from Rattle.ratio.types use lifecycle-TimerEvent, Due, Early, Disarm
 from Rattle.ratio.types use lifecycle-RingPhase, Serving, Draining, Closed, Leaked
 from Rattle.ratio.types use lifecycle-RingEvent, Stop, Emptied, Expired
-from Rattle.ratio.types use lifecycle-JoinPhase, Empty, Filled, Taken, Dropped
-from Rattle.ratio.types use lifecycle-JoinEvent, Fill, Claim, Detach
+from Rattle.ratio.types use lifecycle-JoinPhase, Empty, Filled, Taken, Dropped, Unsent
+from Rattle.ratio.types use lifecycle-JoinEvent, Fill, Claim, Detach, Abandon
+from Rattle.ratio.types use lifecycle-ChanPhase, Open, Shut, Deserted
+from Rattle.ratio.types use lifecycle-ChanEvent, Push, Close, Hangup, Leave
 from Prim.Native.Nat use suc, zero
 -- A task's transitions, as `lifecycle::next` makes them.
 abbrev pub task_next : lifecycle-State → lifecycle-Event → Option lifecycle-State
@@ -87,7 +89,7 @@ ring_table Draining Emptied = Some Closed
 ring_table Draining Expired = Some Leaked
 ring_table _ _ = None
 
--- A task's output, as `lifecycle::join_next` moves it.
+-- A oneshot's value (a task's output too), as `lifecycle::join_next` moves it.
 abbrev pub join_table : lifecycle-JoinPhase → lifecycle-JoinEvent → Option lifecycle-JoinPhase
 join_table Empty Fill = Some Filled
 join_table Empty Claim = Some Empty
@@ -95,18 +97,36 @@ join_table Empty Detach = Some Dropped
 join_table Filled Claim = Some Taken
 join_table Filled Detach = Some Dropped
 join_table Dropped Fill = Some Dropped
+join_table Empty Abandon = Some Unsent
+join_table Dropped Abandon = Some Dropped
+join_table Unsent Claim = Some Unsent
+join_table Unsent Detach = Some Dropped
 join_table _ _ = None
 
--- Whether the handle still waits for the output: it is neither taken nor dropped.
+-- Whether the receiver still waits for the value: it is neither taken nor dropped.
 abbrev pub join_awaits : lifecycle-JoinPhase → Bool
 join_awaits Empty = true
 join_awaits Filled = true
 join_awaits Taken = false
 join_awaits Dropped = false
+join_awaits Unsent = true
 
--- Whether the task may still fill the slot: nothing was put in it.
+-- Whether the sender may still fill the slot: nothing was put in it, nor did it go.
 abbrev pub join_fillable : lifecycle-JoinPhase → Bool
 join_fillable Empty = true
 join_fillable Filled = false
 join_fillable Taken = false
 join_fillable Dropped = true
+join_fillable Unsent = false
+
+-- A bounded channel's phase, as `lifecycle::chan_next` moves it.
+abbrev pub chan_table : lifecycle-ChanPhase → lifecycle-ChanEvent → Option lifecycle-ChanPhase
+chan_table Open Push = Some Open
+chan_table Open Close = Some Shut
+chan_table Open Hangup = Some Shut
+chan_table Open Leave = Some Deserted
+chan_table Shut Close = Some Shut
+chan_table Shut Hangup = Some Shut
+chan_table Shut Leave = Some Deserted
+chan_table Deserted Hangup = Some Deserted
+chan_table _ _ = None

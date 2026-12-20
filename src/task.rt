@@ -8,8 +8,9 @@ use std::pin::Pin;
 use std::sync::{Arc, KeyedMutex};
 use std::task::{Context, Poll, Waker};
 
-use crate::lifecycle::{self, Event, JoinEvent, JoinPhase, State};
+use crate::lifecycle::{self, Event, State};
 use crate::runtime::Shared;
+use crate::sync::oneshot;
 
 pub type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send + Drop>>;
 
@@ -217,122 +218,12 @@ impl std::task::Task for TaskRef {
     }
 }
 
-/// Where a task leaves its output for its handle. `phase` moves only through
-/// `lifecycle::join_next`; `output` and `waker` are that phase's data. Two ghost counts are
-/// the task's id, the slot's key: `handle`'s other half is with the `JoinHandle`, `task`'s with
-/// the task's `Filler`, so each acts only on the slot of its own id, and the only output a
-/// handle can take is the one its own task put there. Each count is odd only at its end: the
-/// task's when it fills; the handle's is even until it takes the output or is dropped.
+/// Awaits a spawned task's output, which comes through a oneshot. Dropping it detaches the
+/// task, which keeps running. Its receiver's turn names its task's channel; the poll that gives
+/// the output spends it, so a later one panics.
 #[derive(Drop)]
-struct Slot<T> {
-    phase: JoinPhase,
-    output: Option<T>,
-    /// The handle's waker, while it waits on an Empty slot.
-    waker: Option<Waker>,
-    handle: Half,
-    task: Half,
-    ghost stored: { elim output [ Some _ ↦ phase ≡ types.Filled | None ↦ phase ≢ types.Filled ] },
-    ghost awaited: { (specs.count handle % 2 ≡ 0) ↔ (specs.join_awaits phase ≡ true) },
-    ghost unfilled: { specs.count task ≡ 0 → specs.join_fillable phase ≡ true },
-}
-
-impl<T> HasKey for Slot<T> {
-    ghost Key = { ℕ × ℕ };
-    ghost key = { λ it. (it.handle.name, it.task.name) };
-}
-
-/// Each transition is one `lifecycle::join_next`, made by whoever holds the turn it needs.
-impl<T: Drop> Slot<T> {
-    /// The task's end, with its turn: keeps `output` for the handle, or gives it back to drop
-    /// if the handle is gone. Gives the waker to wake once unlocked.
-    fn fill(&mut self, mut turn: Half, output: T) -> (Option<Waker>, Option<T>)
-        requires { (turn.name ≡ self.old.task.name) × (specs.count turn ≡ 0) }
-        ensures key { (self.new.handle.name ≡ self.old.handle.name) × (self.new.task.name ≡ self.old.task.name) }
-        // What the handle will take is exactly what the task gave.
-        ensures kept { self.old.phase ≡ types.Empty → self.new.output ≡ Some output }
-        panics_only_if { ⊥ }
-    {
-        turn.advance(&mut self.task);
-        self.phase = lifecycle::join_next(self.phase, JoinEvent::Fill).expect("ratio: a task fills its slot once");
-        match self.phase {
-            JoinPhase::Filled => {
-                self.output = Some(output);
-                (self.waker.take(), None)
-            }
-            _ => (None, Some(output)),
-        }
-    }
-
-    /// A poll, by the handle with its turn: gives the output once there is one, or keeps
-    /// `waker` and gives the turn back. Gives the waker it no longer needs, to drop unlocked.
-    fn claim(&mut self, mut turn: Half, waker: Waker) -> (Result<T, Half>, Option<Waker>)
-        requires { (turn.name ≡ self.old.handle.name) × (specs.count turn % 2 ≡ 0) }
-        ensures key { (self.new.handle.name ≡ self.old.handle.name) × (self.new.task.name ≡ self.old.task.name) }
-        // The output given is the one the slot held, and the slot holds none after.
-        ensures given {
-            elim result.0 [
-                | Ok it ↦ (self.old.output ≡ Some it) × (self.new.phase ≡ types.Taken)
-                | Err back ↦ (back.name ≡ self.old.handle.name) × (specs.count back % 2 ≡ 0)
-            ]
-        }
-        panics_only_if { ⊥ }
-    {
-        // Once to see the slot awaited, so the claim is allowed; once more unless it is taken.
-        turn.advance(&mut self.handle);
-        self.phase = lifecycle::join_next(self.phase, JoinEvent::Claim).expect("ratio: a handle is polled only until it is ready");
-        match self.output.take() {
-            Some(output) => (Ok(output), Some(waker)),
-            None => {
-                turn.advance(&mut self.handle);
-                (Err(turn), self.waker.replace(waker))
-            }
-        }
-    }
-
-    /// The handle's drop, with its turn. Gives the waker and any output, to drop unlocked.
-    fn detach(&mut self, mut turn: Half) -> (Option<Waker>, Option<T>)
-        requires { (turn.name ≡ self.old.handle.name) × (specs.count turn % 2 ≡ 0) }
-        ensures key { (self.new.handle.name ≡ self.old.handle.name) × (self.new.task.name ≡ self.old.task.name) }
-        panics_only_if { ⊥ }
-    {
-        turn.advance(&mut self.handle);
-        self.phase = lifecycle::join_next(self.phase, JoinEvent::Detach).expect("ratio: a handle is dropped once");
-        (self.waker.take(), self.output.take())
-    }
-}
-
-/// The task's side of its slot: the turn its end fills the slot with, once.
-#[derive(Drop)]
-struct Filler<T> {
-    slot: Arc<KeyedMutex<Slot<T>>>,
-    turn: Half,
-    ghost owns: { (turn.name ≡ slot.first.task.name) × (specs.count turn ≡ 0) },
-}
-
-impl<T: Drop> Filler<T> {
-    /// A method, not inline in `joined`: an async block captures the fields apart, and loses `owns`.
-    fn fill(self, output: T) {
-        let Filler { slot, turn } = self;
-        let (waker, dropped) = slot.with(move |it|
-            requires { (turn.name ≡ it.old.task.name) × (specs.count turn ≡ 0) }
-            ensures key { (it.new.handle.name ≡ it.old.handle.name) × (it.new.task.name ≡ it.old.task.name) }
-        { it.fill(turn, output) });
-        // Dropped and woken unlocked, since the handle's poll takes the lock.
-        drop(dropped);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-/// Awaits a spawned task's output. Dropping it detaches the task, which keeps running. Its
-/// turn names its task's slot; the poll that gives the output uses it up, so a later one panics.
 pub struct JoinHandle<T> {
-    slot: Arc<KeyedMutex<Slot<T>>>,
-    turn: Option<Half>,
-    ghost owns: {
-        elim turn [ Some it ↦ (it.name ≡ slot.first.handle.name) × (specs.count it % 2 ≡ 0) | None ↦ ⊤ ]
-    },
+    output: oneshot::Receiver<T>,
 }
 
 /// Wraps `future` so that its output reaches the returned handle, and no other.
@@ -341,15 +232,12 @@ where
     F: Future<Output = T> + Send + Drop + 'static,
     T: Send + Drop + 'static,
 {
-    let (handle, held) = Half::pair();
-    let (task, filling) = Half::pair();
-    let slot = Arc::new(KeyedMutex::new(Slot { phase: JoinPhase::Empty, output: None, waker: None, handle, task }));
-    let filler = Filler { slot: slot.clone(), turn: filling };
+    let (sender, output) = oneshot::channel();
     let task: BoxFuture = Box::pin(async move {
-        let output = future.await;
-        filler.fill(output);
+        // Given back only if the handle was dropped: dropped here, as a detached task's.
+        drop(sender.send(future.await));
     });
-    (task, JoinHandle { slot, turn: Some(held) })
+    (task, JoinHandle { output })
 }
 
 impl<level l, T: Drop<l>> Future<l> for JoinHandle<T> logic l {
@@ -358,42 +246,21 @@ impl<level l, T: Drop<l>> Future<l> for JoinHandle<T> logic l {
     /// It stays its own task's handle. While it waits it keeps its turn; the poll that is
     /// ready gives it up, so the output comes at most once.
     ghost reaches = {
-        λ start now result. Lift {0, l} ((now.slot.first ≡ start.slot.first) × elim result [
-            | Poll.Pending ↦ elim now.turn [ Some it ↦ specs.count it % 2 ≡ 0 | None ↦ ⊥ ]
-            | Poll.Ready output ↦ now.turn ≡ None
+        λ start now result. Lift {0, l} ((now.output.slot.first ≡ start.output.slot.first) × elim result [
+            | Poll.Pending ↦ elim now.output.turn [ Some it ↦ specs.count it % 2 ≡ 0 | None ↦ ⊥ ]
+            | Poll.Ready output ↦ now.output.turn ≡ None
         ])
     };
 
+    /// A task dropped unfinished, as at shutdown, never gives an output: its handle stays pending.
     fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<T> {
-        let turn = self.turn.take().expect("ratio: JoinHandle polled after it was ready");
+        let turn = self.output.turn().expect("ratio: JoinHandle polled after it was ready");
         let waker = context.waker().clone();
-        let (claimed, unneeded) = self.slot.with(move |it|
-            requires { (turn.name ≡ it.old.handle.name) × (specs.count turn % 2 ≡ 0) }
-            ensures key { (it.new.handle.name ≡ it.old.handle.name) × (it.new.task.name ≡ it.old.task.name) }
-            ensures given {
-                elim result.0 [ Ok _ ↦ ⊤ | Err back ↦ (back.name ≡ it.old.handle.name) × (specs.count back % 2 ≡ 0) ]
-            }
-        { it.claim(turn, waker) });
-        drop(unneeded);
-        match claimed {
-            Ok(output) => Poll::Ready(output),
-            Err(turn) => {
-                self.turn = Some(turn);
-                Poll::Pending
-            }
+        match self.output.claim(turn, waker) {
+            Poll::Ready(Ok(output)) => Poll::Ready(output),
+            _ => Poll::Pending,
         }
     }
 
     fn finish(pin self) {}
-}
-
-impl<T: Drop> Drop for JoinHandle<T> {
-    fn drop(&mut self) {
-        let Some(turn) = self.turn.take() else { return };
-        let left = self.slot.with(move |it|
-            requires { (turn.name ≡ it.old.handle.name) × (specs.count turn % 2 ≡ 0) }
-            ensures key { (it.new.handle.name ≡ it.old.handle.name) × (it.new.task.name ≡ it.old.task.name) }
-        { it.detach(turn) });
-        drop(left);
-    }
 }

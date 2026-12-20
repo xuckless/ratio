@@ -1,8 +1,9 @@
-//! Task, op, timer and output lifecycles as pure functions, proved. `task` keeps a task's state
-//! under a lock and moves it only through `next`, and its output's only through `join_next`; `op`
-//! moves an op's state only through `op_next`; `time` and `wheel` move a timer's only through
-//! `timer_next`; `runtime::work` ends a worker's ring only through `ring_next`. So these
-//! contracts hold for every task, output, op, timer and ring.
+//! Task, op, timer, output and channel lifecycles as pure functions, proved. `task` keeps a
+//! task's state under a lock and moves it only through `next`; `sync::oneshot` moves a oneshot's
+//! (and so a task's output's) only through `join_next`, and `sync::mpsc` a channel's only through
+//! `chan_next`; `op` moves an op's state only through `op_next`; `time` and `wheel` move a
+//! timer's only through `timer_next`; `runtime::work` ends a worker's ring only through
+//! `ring_next`. So these contracts hold for every task, output, channel, op, timer and ring.
 
 /// Where a task is.
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
@@ -273,54 +274,125 @@ pub fn ring_next(phase: RingPhase, event: RingEvent) -> Option<RingPhase>
     }
 }
 
-/// Where a spawned task's output is, between the task and its `JoinHandle` (`task::Slot`).
+/// Where a oneshot's value is, between its `Sender` and `Receiver` (`sync::oneshot::Slot`); a
+/// spawned task's output goes through one to its `JoinHandle`.
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum JoinPhase {
-    /// The task hasn't finished, and its handle waits.
+    /// Nothing sent yet, and the receiver waits.
     Empty,
-    /// The task finished: its output waits for the handle.
+    /// Sent: the value waits for the receiver.
     Filled,
-    /// The handle took the output.
+    /// The receiver took the value.
     Taken,
-    /// The handle was dropped first: the output is dropped with it, or as it comes.
+    /// The receiver was dropped first: a send gives its value back.
     Dropped,
+    /// The sender was dropped unsent: the receiver gets an error, and stays until it is dropped.
+    Unsent,
 }
 
-/// What happens to a task's output.
+/// What happens to a oneshot's value.
 #[derive(Clone, Copy, Drop)]
 pub enum JoinEvent {
-    /// The task finished with its output.
+    /// The sender sends (a task finished with its output).
     Fill,
-    /// The handle is polled.
+    /// The receiver is polled.
     Claim,
-    /// The handle is dropped.
+    /// The receiver is dropped.
     Detach,
+    /// The sender is dropped without sending.
+    Abandon,
 }
 
 /// phase × event → next phase, or None where the event can't happen (a runtime bug).
-/// Every change to a task's output is an arm here: add a phase or an arm, never a branch in `task`.
+/// Every change to a oneshot is an arm here: add a phase or an arm, never a branch in `sync`.
 #[total]
 pub fn join_next(phase: JoinPhase, event: JoinEvent) -> Option<JoinPhase>
     ensures table { result ≡ specs.join_table phase event }
-    // A task fills its slot once: only while nothing has been put in it.
+    // A value is sent once: only while nothing has been put in the slot.
     ensures fills_once { event ≡ types.Fill → result ≢ None → (phase ≡ types.Empty ⊎ phase ≡ types.Dropped) }
-    // The handle gets the output only from a filled slot, so never before the task finished.
+    // The receiver gets the value only from a filled slot, so never before it was sent.
     ensures takes_filled { result ≡ Some types.Taken → (phase ≡ types.Filled × event ≡ types.Claim) }
-    // Taken and Dropped are final: the output is given at most once, and never after a drop.
+    // Taken and Dropped are final: the value is given at most once, and never after a drop.
     ensures taken_is_final { phase ≡ types.Taken → result ≡ None }
     ensures dropped_is_final { phase ≡ types.Dropped → result ≡ Some types.Dropped ⊎ result ≡ None }
-    // A dropped handle leaves nothing waiting for it.
+    // A dropped receiver leaves nothing waiting for it.
     ensures detach_drops { event ≡ types.Detach → result ≢ None → result ≡ Some types.Dropped }
+    // A sender gone unsent never sends: the slot is never filled after.
+    ensures unsent_stays_empty {
+        phase ≡ types.Unsent → result ≢ None → (result ≡ Some types.Unsent ⊎ result ≡ Some types.Dropped)
+    }
+    // Only a sender that never sent can be abandoned.
+    ensures abandons_unsent { event ≡ types.Abandon → result ≢ None → (phase ≡ types.Empty ⊎ phase ≡ types.Dropped) }
 {
     match (phase, event) {
         (JoinPhase::Empty, JoinEvent::Fill) => Some(JoinPhase::Filled),
-        // Polled before the task finished: the handle waits.
+        // Polled before the send: the receiver waits.
         (JoinPhase::Empty, JoinEvent::Claim) => Some(JoinPhase::Empty),
         (JoinPhase::Empty, JoinEvent::Detach) => Some(JoinPhase::Dropped),
+        (JoinPhase::Empty, JoinEvent::Abandon) => Some(JoinPhase::Unsent),
         (JoinPhase::Filled, JoinEvent::Claim) => Some(JoinPhase::Taken),
         (JoinPhase::Filled, JoinEvent::Detach) => Some(JoinPhase::Dropped),
-        // The task finished after its handle was dropped: its output is dropped.
+        // Sent after the receiver was dropped: the value goes back to the sender.
         (JoinPhase::Dropped, JoinEvent::Fill) => Some(JoinPhase::Dropped),
+        (JoinPhase::Dropped, JoinEvent::Abandon) => Some(JoinPhase::Dropped),
+        // Polled after the sender was dropped: an error, as often as it is polled.
+        (JoinPhase::Unsent, JoinEvent::Claim) => Some(JoinPhase::Unsent),
+        (JoinPhase::Unsent, JoinEvent::Detach) => Some(JoinPhase::Dropped),
+        _ => None,
+    }
+}
+
+/// Where a bounded channel is (`sync::mpsc::Chan`).
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum ChanPhase {
+    /// Sends are taken while there is room.
+    Open,
+    /// The receiver closed it, or every sender was dropped: no send is taken, and what is
+    /// queued is still received.
+    Shut,
+    /// The receiver was dropped: what was queued is dropped, and no send is taken.
+    Deserted,
+}
+
+/// What happens to a channel.
+#[derive(Clone, Copy, Drop)]
+pub enum ChanEvent {
+    /// A sender offers a message.
+    Push,
+    /// The receiver closes it.
+    Close,
+    /// The last sender was dropped.
+    Hangup,
+    /// The receiver was dropped.
+    Leave,
+}
+
+/// phase × event → next phase, or None where the event is refused (a push to a channel that
+/// isn't open, whose message goes back to its sender) or can't happen (the receiver acting
+/// after it was dropped). Every change to a channel is an arm here: add a phase or an arm,
+/// never a branch in `sync`.
+#[total]
+pub fn chan_next(phase: ChanPhase, event: ChanEvent) -> Option<ChanPhase>
+    ensures table { result ≡ specs.chan_table phase event }
+    // A push is taken only while the channel is open, and leaves it open.
+    ensures pushes_only_open { event ≡ types.Push → result ≢ None → (phase ≡ types.Open × result ≡ Some types.Open) }
+    // Nothing reopens a channel: no send after a close, a hangup or a leave is taken.
+    ensures never_reopens { phase ≢ types.Open → result ≢ Some types.Open }
+    // Deserted is final.
+    ensures deserted_is_final { phase ≡ types.Deserted → result ≡ Some types.Deserted ⊎ result ≡ None }
+    // Deserted comes only from the receiver's drop.
+    ensures deserted_only_left { result ≡ Some types.Deserted → (event ≡ types.Leave ⊎ phase ≡ types.Deserted) }
+{
+    match (phase, event) {
+        (ChanPhase::Open, ChanEvent::Push) => Some(ChanPhase::Open),
+        (ChanPhase::Open, ChanEvent::Close) => Some(ChanPhase::Shut),
+        (ChanPhase::Open, ChanEvent::Hangup) => Some(ChanPhase::Shut),
+        (ChanPhase::Open, ChanEvent::Leave) => Some(ChanPhase::Deserted),
+        (ChanPhase::Shut, ChanEvent::Close) => Some(ChanPhase::Shut),
+        (ChanPhase::Shut, ChanEvent::Hangup) => Some(ChanPhase::Shut),
+        (ChanPhase::Shut, ChanEvent::Leave) => Some(ChanPhase::Deserted),
+        // Senders may outlive the receiver.
+        (ChanPhase::Deserted, ChanEvent::Hangup) => Some(ChanPhase::Deserted),
         _ => None,
     }
 }

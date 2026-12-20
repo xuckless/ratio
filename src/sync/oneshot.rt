@@ -1,0 +1,277 @@
+//! A channel for one value: `channel` gives a `Sender` that sends it at most once and a
+//! `Receiver` that awaits it. A spawned task's output reaches its `JoinHandle` through one.
+
+use core::future::Future;
+use std::algebra::Half;
+use std::cell::HasKey;
+use std::sync::{Arc, KeyedMutex};
+use std::task::{Context, Poll, Waker};
+
+use crate::lifecycle::{self, JoinEvent, JoinPhase};
+
+/// What a `Receiver` gives once its `Sender` was dropped without sending.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct RecvError;
+
+/// Where the value waits between the two ends. `phase` moves only through
+/// `lifecycle::join_next`; `output` and `waker` are that phase's data. Two ghost counts are the
+/// channel's id, the slot's key: `handle`'s other half is with the `Receiver`, `task`'s with the
+/// `Sender`, so each acts only on the slot of its own id, and the only value a receiver can take
+/// is the one its own sender put there. Each count is odd only at its end: the sender's once it
+/// sent or went; the receiver's is even until it takes the value or is dropped.
+#[derive(Drop)]
+struct Slot<T> {
+    phase: JoinPhase,
+    output: Option<T>,
+    /// The receiver's waker, while it waits on an Empty slot.
+    waker: Option<Waker>,
+    handle: Half,
+    task: Half,
+    ghost stored: { elim output [ Some _ ↦ phase ≡ types.Filled | None ↦ phase ≢ types.Filled ] },
+    ghost awaited: { (specs.count handle % 2 ≡ 0) ↔ (specs.join_awaits phase ≡ true) },
+    ghost unfilled: { specs.count task ≡ 0 → specs.join_fillable phase ≡ true },
+}
+
+impl<T> HasKey for Slot<T> {
+    ghost Key = { ℕ × ℕ };
+    ghost key = { λ it. (it.handle.name, it.task.name) };
+}
+
+/// What a receiver's poll found.
+#[derive(Drop)]
+enum Claimed<T> {
+    /// The value: the receiver's turn is spent.
+    Given(T),
+    /// Nothing yet: the turn back, and the waker kept.
+    Waits(Half),
+    /// The sender went unsent: the turn back, and no waker kept.
+    Ended(Half),
+}
+
+/// Each transition is one `lifecycle::join_next`, made by whoever holds the turn it needs.
+impl<T: Drop> Slot<T> {
+    /// The send, with the sender's turn: keeps `output` for the receiver, or gives it back if
+    /// the receiver is gone. Gives the waker to wake once unlocked.
+    fn fill(&mut self, mut turn: Half, output: T) -> (Option<Waker>, Option<T>)
+        requires { (turn.name ≡ self.old.task.name) × (specs.count turn ≡ 0) }
+        ensures key { (self.new.handle.name ≡ self.old.handle.name) × (self.new.task.name ≡ self.old.task.name) }
+        // What the receiver will take is exactly what was sent.
+        ensures kept { self.old.phase ≡ types.Empty → self.new.output ≡ Some output }
+        // A receiver gone, the value goes back to the sender.
+        ensures returned { self.old.phase ≡ types.Dropped → result.1 ≡ Some output }
+        panics_only_if { ⊥ }
+    {
+        turn.advance(&mut self.task);
+        self.phase = lifecycle::join_next(self.phase, JoinEvent::Fill).expect("ratio: a oneshot is sent once");
+        match self.phase {
+            JoinPhase::Filled => {
+                self.output = Some(output);
+                (self.waker.take(), None)
+            }
+            _ => (None, Some(output)),
+        }
+    }
+
+    /// The sender's drop, unsent, with its turn. Gives the waker to wake once unlocked.
+    fn abandon(&mut self, mut turn: Half) -> Option<Waker>
+        requires { (turn.name ≡ self.old.task.name) × (specs.count turn ≡ 0) }
+        ensures key { (self.new.handle.name ≡ self.old.handle.name) × (self.new.task.name ≡ self.old.task.name) }
+        panics_only_if { ⊥ }
+    {
+        turn.advance(&mut self.task);
+        self.phase = lifecycle::join_next(self.phase, JoinEvent::Abandon).expect("ratio: a oneshot's sender goes once");
+        self.waker.take()
+    }
+
+    /// A poll, by the receiver with its turn: gives the value once there is one, or keeps
+    /// `waker` and gives the turn back. Gives the waker it no longer needs, to drop unlocked.
+    fn claim(&mut self, mut turn: Half, waker: Waker) -> (Claimed<T>, Option<Waker>)
+        requires { (turn.name ≡ self.old.handle.name) × (specs.count turn % 2 ≡ 0) }
+        ensures key { (self.new.handle.name ≡ self.old.handle.name) × (self.new.task.name ≡ self.old.task.name) }
+        // The value given is the one the slot held, and the slot holds none after. It waits
+        // only while nothing was sent, and ends only once the sender went unsent.
+        ensures given {
+            elim result.0 [
+                | types.Given it ↦ (self.old.output ≡ Some it) × (self.new.phase ≡ types.Taken)
+                | types.Waits back ↦ (back.name ≡ self.old.handle.name) × (specs.count back % 2 ≡ 0) × (self.old.phase ≡ types.Empty)
+                | types.Ended back ↦ (back.name ≡ self.old.handle.name) × (specs.count back % 2 ≡ 0) × (self.old.phase ≡ types.Unsent)
+            ]
+        }
+        panics_only_if { ⊥ }
+    {
+        // Once to see the slot awaited, so the claim is allowed; once more unless it is taken.
+        turn.advance(&mut self.handle);
+        self.phase = lifecycle::join_next(self.phase, JoinEvent::Claim).expect("ratio: a receiver is polled only until it is ready");
+        if let Some(output) = self.output.take() {
+            return (Claimed::Given(output), Some(waker));
+        }
+        turn.advance(&mut self.handle);
+        match self.phase {
+            JoinPhase::Unsent => (Claimed::Ended(turn), Some(waker)),
+            _ => (Claimed::Waits(turn), self.waker.replace(waker)),
+        }
+    }
+
+    /// The receiver's drop, with its turn. Gives the waker and any value, to drop unlocked.
+    fn detach(&mut self, mut turn: Half) -> (Option<Waker>, Option<T>)
+        requires { (turn.name ≡ self.old.handle.name) × (specs.count turn % 2 ≡ 0) }
+        ensures key { (self.new.handle.name ≡ self.old.handle.name) × (self.new.task.name ≡ self.old.task.name) }
+        panics_only_if { ⊥ }
+    {
+        turn.advance(&mut self.handle);
+        self.phase = lifecycle::join_next(self.phase, JoinEvent::Detach).expect("ratio: a receiver is dropped once");
+        (self.waker.take(), self.output.take())
+    }
+}
+
+/// Sends the one value. Dropping it unsent ends its receiver with `RecvError`.
+pub struct Sender<T> {
+    slot: Arc<KeyedMutex<Slot<T>>>,
+    /// Taken by the send or the drop, whichever comes first.
+    turn: Option<Half>,
+    ghost owns: {
+        elim turn [ Some it ↦ (it.name ≡ slot.first.task.name) × (specs.count it ≡ 0) | None ↦ ⊤ ]
+    },
+}
+
+/// Awaits the one value: `Ok` of what its own sender sent, or `RecvError` if that sender was
+/// dropped unsent. Its turn names its channel's slot; the poll that gives the value spends it,
+/// and a later poll gives `RecvError`.
+pub struct Receiver<T> {
+    slot: Arc<KeyedMutex<Slot<T>>>,
+    turn: Option<Half>,
+    ghost owns: {
+        elim turn [ Some it ↦ (it.name ≡ slot.first.handle.name) × (specs.count it % 2 ≡ 0) | None ↦ ⊤ ]
+    },
+}
+
+/// A new channel: what its `Sender` sends reaches this `Receiver`, and no other.
+pub fn channel<T: Drop>() -> (Sender<T>, Receiver<T>)
+    panics_only_if { ⊥ }
+{
+    let (handle, held) = Half::pair();
+    let (task, filling) = Half::pair();
+    let slot = Arc::new(KeyedMutex::new(Slot { phase: JoinPhase::Empty, output: None, waker: None, handle, task }));
+    (Sender { slot: slot.clone(), turn: Some(filling) }, Receiver { slot, turn: Some(held) })
+}
+
+impl<T: Drop> Sender<T> {
+    /// Sends `value`, or gives it back if the receiver was dropped.
+    pub fn send(mut self, value: T) -> Result<(), T> {
+        // Only this and the drop take the turn, and each takes `self`.
+        let Some(turn) = self.turn.take() else { return Err(value) };
+        let (waker, back) = self.slot.with(move |it|
+            requires { (turn.name ≡ it.old.task.name) × (specs.count turn ≡ 0) }
+            ensures key { (it.new.handle.name ≡ it.old.handle.name) × (it.new.task.name ≡ it.old.task.name) }
+        { it.fill(turn, value) });
+        // Woken unlocked, since the receiver's poll takes the lock.
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        match back {
+            Some(value) => Err(value),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<T: Drop> Drop for Sender<T> {
+    fn drop(&mut self) {
+        let Some(turn) = self.turn.take() else { return };
+        let waker = self.slot.with(move |it|
+            requires { (turn.name ≡ it.old.task.name) × (specs.count turn ≡ 0) }
+            ensures key { (it.new.handle.name ≡ it.old.handle.name) × (it.new.task.name ≡ it.old.task.name) }
+        { it.abandon(turn) });
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl<T: Drop> Receiver<T> {
+    /// One poll with the receiver's turn, taken out by `turn`, which it puts back unless the
+    /// value came.
+    pub(crate) fn claim(&mut self, turn: Half, waker: Waker) -> Poll<Result<T, RecvError>>
+        requires { (turn.name ≡ self.old.slot.first.handle.name) × (specs.count turn % 2 ≡ 0) × (self.old.turn ≡ None) }
+        ensures same { self.new.slot.first ≡ self.old.slot.first }
+        ensures turn {
+            elim result [
+                | Poll.Ready it ↦ elim it [
+                    | Ok _ ↦ self.new.turn ≡ None
+                    | Err _ ↦ elim self.new.turn [ Some kept ↦ specs.count kept % 2 ≡ 0 | None ↦ ⊥ ]
+                  ]
+                | Poll.Pending ↦ elim self.new.turn [ Some kept ↦ specs.count kept % 2 ≡ 0 | None ↦ ⊥ ]
+            ]
+        }
+    {
+        let (claimed, unneeded) = self.slot.with(move |it|
+            requires { (turn.name ≡ it.old.handle.name) × (specs.count turn % 2 ≡ 0) }
+            ensures key { (it.new.handle.name ≡ it.old.handle.name) × (it.new.task.name ≡ it.old.task.name) }
+            ensures given {
+                elim result.0 [
+                    | types.Given _ ↦ ⊤
+                    | types.Waits back ↦ (back.name ≡ it.old.handle.name) × (specs.count back % 2 ≡ 0)
+                    | types.Ended back ↦ (back.name ≡ it.old.handle.name) × (specs.count back % 2 ≡ 0)
+                ]
+            }
+        { it.claim(turn, waker) });
+        drop(unneeded);
+        match claimed {
+            Claimed::Given(output) => Poll::Ready(Ok(output)),
+            Claimed::Waits(turn) => {
+                self.turn = Some(turn);
+                Poll::Pending
+            }
+            Claimed::Ended(turn) => {
+                self.turn = Some(turn);
+                Poll::Ready(Err(RecvError))
+            }
+        }
+    }
+
+    /// The turn, for a poll; None once the value was given.
+    pub(crate) fn turn(&mut self) -> Option<Half>
+        ensures same { self.new.slot.first ≡ self.old.slot.first }
+        ensures taken {
+            (self.new.turn ≡ None) × elim result [
+                | Some it ↦ (it.name ≡ self.old.slot.first.handle.name) × (specs.count it % 2 ≡ 0)
+                | None ↦ ⊤
+            ]
+        }
+        panics_only_if { ⊥ }
+    {
+        self.turn.take()
+    }
+}
+
+impl<level l, T: Drop<l>> Future<l> for Receiver<T> logic l {
+    type Output = Result<T, RecvError>;
+
+    /// It stays its own channel's receiver. While it waits it keeps its turn; the poll that
+    /// gives the value spends it, so a value comes at most once.
+    ghost reaches = {
+        λ start now result. Lift {0, l} ((now.slot.first ≡ start.slot.first) × elim result [
+            | Poll.Pending ↦ elim now.turn [ Some it ↦ specs.count it % 2 ≡ 0 | None ↦ ⊥ ]
+            | Poll.Ready it ↦ elim it [ Ok _ ↦ now.turn ≡ None | Err _ ↦ ⊤ ]
+        ])
+    };
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
+        let Some(turn) = self.turn() else { return Poll::Ready(Err(RecvError)) };
+        let waker = context.waker().clone();
+        self.claim(turn, waker)
+    }
+
+    fn finish(pin self) {}
+}
+
+impl<T: Drop> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        let Some(turn) = self.turn.take() else { return };
+        let left = self.slot.with(move |it|
+            requires { (turn.name ≡ it.old.handle.name) × (specs.count turn % 2 ≡ 0) }
+            ensures key { (it.new.handle.name ≡ it.old.handle.name) × (it.new.task.name ≡ it.old.task.name) }
+        { it.detach(turn) });
+        drop(left);
+    }
+}

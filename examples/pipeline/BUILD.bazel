@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "pipeline",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//:ratio",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "pipeline_test",
+    size = "small",
+    srcs = ["pipeline_test.sh"],
+    args = ["$(rootpath :pipeline)"],
+    data = [":pipeline"],
+)

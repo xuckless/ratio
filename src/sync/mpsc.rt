@@ -1,0 +1,318 @@
+//! A bounded channel from many senders to one receiver: `channel(capacity)` gives a `Sender`,
+//! which clones, and a `Receiver`. A send waits for room; the receiver gets each message once,
+//! in the order they were taken, and `None` once the channel is shut and empty.
+
+use core::future::Future;
+use std::collections::VecDeque;
+use std::mem;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use crate::lifecycle::{self, ChanEvent, ChanPhase};
+
+/// A send the channel refused, since it was closed or its receiver dropped: the message back.
+#[derive(Debug, PartialEq, Drop)]
+pub struct SendError<T>(pub T);
+
+/// A `try_send` the channel didn't take: the message back.
+#[derive(Debug, PartialEq, Drop)]
+pub enum TrySendError<T> {
+    /// The queue is at its capacity.
+    Full(T),
+    /// The channel was closed or its receiver dropped.
+    Disconnected(T),
+}
+
+/// The channel, behind its lock. `phase` moves only through `lifecycle::chan_next`. The queue
+/// changes only in `offer` (at its back), `take` (at its front) and `leave` (all of it, handed
+/// out to drop), and each says so; so a message taken is received once or dropped with the
+/// receiver, in the order it was taken, and none is lost.
+#[derive(Drop)]
+struct Chan<T> {
+    phase: ChanPhase,
+    queue: VecDeque<T>,
+    capacity: usize,
+    /// Live `Sender`s: the last one's drop shuts the channel.
+    senders: usize,
+    /// The receiver's waker, while it waits on an empty queue.
+    receiver: Option<Waker>,
+    /// Senders waiting for room, each task once.
+    waiting: Vec<Waker>,
+    ghost bounded: { length queue ≤ capacity },
+    ghost deserted_is_empty: { phase ≡ types.Deserted → length queue ≡ 0 },
+}
+
+/// What an offer came to.
+#[derive(Drop)]
+enum Offer<T> {
+    /// Queued at the back: the receiver's waker, to wake once unlocked.
+    Accepted(Option<Waker>),
+    /// No room: the message back, to try again once woken.
+    NoRoom(T),
+    /// The channel isn't open: the message back for good.
+    Refused(T),
+}
+
+/// What a receive came to.
+#[derive(Drop)]
+enum Took<T> {
+    /// The oldest message, and the senders waiting for room, to wake once unlocked.
+    Message(T, Vec<Waker>),
+    /// Nothing yet: the channel is open.
+    Nothing,
+    /// Nothing ever again: the channel is shut and empty.
+    Over,
+}
+
+/// Each change is a `lifecycle::chan_next`, or none; each says what it does to the queue.
+impl<T: Drop> Chan<T> {
+    /// A sender's message: queued at the back if the channel is open and has room.
+    fn offer(&mut self, message: T) -> Offer<T>
+        ensures pushed {
+            elim result [
+                | types.Accepted _ ↦ (self.new.queue ≡ self.old.queue ++ [ message ]) × (self.old.phase ≡ types.Open)
+                | types.NoRoom back ↦ (back ≡ message) × (self.new.queue ≡ self.old.queue) × (length self.old.queue ≡ self.old.capacity)
+                | types.Refused back ↦ (back ≡ message) × (self.new.queue ≡ self.old.queue) × (self.old.phase ≢ types.Open)
+            ]
+        }
+        ensures kept { self.new.phase ≡ self.old.phase }
+        panics_only_if { ⊥ }
+    {
+        let Some(phase) = lifecycle::chan_next(self.phase, ChanEvent::Push) else { return Offer::Refused(message) };
+        if self.queue.len() >= self.capacity {
+            return Offer::NoRoom(message);
+        }
+        self.phase = phase;
+        self.queue.push_back(message);
+        Offer::Accepted(self.receiver.take())
+    }
+
+    /// The receiver's poll: the oldest message, or why there is none.
+    fn take(&mut self) -> Took<T>
+        ensures popped {
+            elim result [
+                | types.Message it _ ↦ (self.old.queue ≡ it ∷ self.new.queue)
+                | types.Nothing ↦ (self.old.phase ≡ types.Open) × (length self.old.queue ≡ 0) × (self.new.queue ≡ self.old.queue)
+                | types.Over ↦ (self.old.phase ≢ types.Open) × (length self.old.queue ≡ 0) × (self.new.queue ≡ self.old.queue)
+            ]
+        }
+        ensures kept { self.new.phase ≡ self.old.phase }
+        panics_only_if { ⊥ }
+    {
+        if let Some(message) = self.queue.pop_front() {
+            return Took::Message(message, mem::take(&mut self.waiting));
+        }
+        match self.phase {
+            ChanPhase::Open => Took::Nothing,
+            _ => Took::Over,
+        }
+    }
+
+    /// The receiver's `close`: no send is taken after it; what is queued stays. Gives the
+    /// waiting senders, to wake once unlocked: their sends now fail.
+    fn close(&mut self) -> Vec<Waker>
+        ensures kept { self.new.queue ≡ self.old.queue }
+        ensures shut { self.new.phase ≢ types.Open }
+        panics_only_if { ⊥ }
+    {
+        self.phase = lifecycle::chan_next(self.phase, ChanEvent::Close).unwrap_or(ChanPhase::Deserted);
+        mem::take(&mut self.waiting)
+    }
+
+    /// A sender's drop. The last one shuts the channel: gives the receiver's waker, to wake once
+    /// unlocked, since it must see the end.
+    fn hang_up(&mut self) -> Option<Waker>
+        ensures kept { self.new.queue ≡ self.old.queue }
+        panics_only_if { ⊥ }
+    {
+        self.senders = self.senders.saturating_sub(1);
+        if self.senders > 0 {
+            return None;
+        }
+        self.phase = lifecycle::chan_next(self.phase, ChanEvent::Hangup).unwrap_or(self.phase);
+        self.receiver.take()
+    }
+
+    /// The receiver's drop: gives every queued message, to drop unlocked, and the waiting
+    /// senders, to wake: their sends now fail. No message is left behind.
+    fn leave(&mut self) -> (VecDeque<T>, Vec<Waker>)
+        ensures dropped { (result.0 ≡ self.old.queue) × (length self.new.queue ≡ 0) }
+        ensures deserted { self.new.phase ≡ types.Deserted }
+        panics_only_if { ⊥ }
+    {
+        self.phase = lifecycle::chan_next(self.phase, ChanEvent::Leave).unwrap_or(ChanPhase::Deserted);
+        (mem::replace(&mut self.queue, VecDeque::new()), mem::take(&mut self.waiting))
+    }
+}
+
+/// Sends messages; clone it for more senders. Once every one is dropped, the receiver gets
+/// `None` after the last queued message.
+pub struct Sender<T> {
+    chan: Arc<Mutex<Chan<T>>>,
+}
+
+/// Receives each message once, oldest first.
+pub struct Receiver<T> {
+    chan: Arc<Mutex<Chan<T>>>,
+}
+
+/// A channel that queues at most `capacity` messages (at least 1).
+pub fn channel<T: Drop>(capacity: usize) -> (Sender<T>, Receiver<T>)
+    panics_only_if { ⊥ }
+{
+    let chan = Chan {
+        phase: ChanPhase::Open,
+        queue: VecDeque::new(),
+        capacity: capacity.max(1),
+        senders: 1,
+        receiver: None,
+        waiting: Vec::new(),
+    };
+    let chan = Arc::new(Mutex::new(chan));
+    (Sender { chan: chan.clone() }, Receiver { chan })
+}
+
+/// Wakes each of `wakers`, which the caller took out under the lock and has released.
+fn wake_all(wakers: Vec<Waker>) {
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
+impl<T: Drop> Sender<T> {
+    /// Sends `message`, waiting for room. Gives it back if the channel was closed or its
+    /// receiver dropped.
+    pub fn send(&self, message: T) -> Send<'_, T>
+        panics_only_if { ⊥ }
+    {
+        Send { sender: self, message: Some(message) }
+    }
+
+    /// Sends `message` if there is room now.
+    pub fn try_send(&self, message: T) -> Result<(), TrySendError<T>> {
+        let offer = self.chan.lock().offer(message);
+        match offer {
+            Offer::Accepted(receiver) => {
+                if let Some(waker) = receiver {
+                    waker.wake();
+                }
+                Ok(())
+            }
+            Offer::NoRoom(message) => Err(TrySendError::Full(message)),
+            Offer::Refused(message) => Err(TrySendError::Disconnected(message)),
+        }
+    }
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Sender<T>
+        panics_only_if { ⊥ }
+    {
+        let mut chan = self.chan.lock();
+        // Each `Sender` holds an `Arc`, so the count can't reach usize::MAX.
+        chan.senders = chan.senders.saturating_add(1);
+        drop(chan);
+        Sender { chan: self.chan.clone() }
+    }
+}
+
+impl<T: Drop> Drop for Sender<T> {
+    fn drop(&mut self) {
+        let receiver = self.chan.lock().hang_up();
+        if let Some(waker) = receiver {
+            waker.wake();
+        }
+    }
+}
+
+/// A `Sender::send`. Dropping it unsent drops its message.
+#[derive(Drop)]
+pub struct Send<'a, T> {
+    sender: &'a Sender<T>,
+    /// Taken by the poll that queues or refuses it.
+    message: Option<T>,
+}
+
+impl<'a, T: Drop> Future for Send<'a, T> {
+    type Output = Result<(), SendError<T>>;
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Result<(), SendError<T>>> {
+        let Some(message) = self.message.take() else { return Poll::Ready(Ok(())) };
+        let mut chan = self.sender.chan.lock();
+        match chan.offer(message) {
+            Offer::Accepted(receiver) => {
+                drop(chan);
+                if let Some(waker) = receiver {
+                    waker.wake();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Offer::Refused(message) => Poll::Ready(Err(SendError(message))),
+            Offer::NoRoom(message) => {
+                // Woken by the next receive or the close; a task waits once however often polled.
+                if !chan.waiting.iter().any(|it| it.will_wake(context.waker())) {
+                    chan.waiting.push(context.waker().clone());
+                }
+                drop(chan);
+                self.message = Some(message);
+                Poll::Pending
+            }
+        }
+    }
+
+    fn finish(pin self) {}
+}
+
+impl<T: Drop> Receiver<T> {
+    /// The oldest message, waiting for one; `None` once the channel is shut and empty.
+    pub fn recv(&mut self) -> Recv<'_, T>
+        panics_only_if { ⊥ }
+    {
+        Recv { receiver: self }
+    }
+
+    /// Takes no more sends; what is queued is still received.
+    pub fn close(&mut self) {
+        let waiting = self.chan.lock().close();
+        wake_all(waiting);
+    }
+}
+
+impl<T: Drop> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        let (queued, waiting) = self.chan.lock().leave();
+        // Dropped and woken unlocked: a message's drop or a waker may take the lock.
+        drop(queued);
+        wake_all(waiting);
+    }
+}
+
+/// A `Receiver::recv`.
+#[derive(Drop)]
+pub struct Recv<'a, T> {
+    receiver: &'a mut Receiver<T>,
+}
+
+impl<'a, T: Drop> Future for Recv<'a, T> {
+    type Output = Option<T>;
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Option<T>> {
+        let mut chan = self.receiver.chan.lock();
+        match chan.take() {
+            Took::Message(message, waiting) => {
+                drop(chan);
+                wake_all(waiting);
+                Poll::Ready(Some(message))
+            }
+            Took::Over => Poll::Ready(None),
+            Took::Nothing => {
+                let unneeded = chan.receiver.replace(context.waker().clone());
+                drop(chan);
+                drop(unneeded);
+                Poll::Pending
+            }
+        }
+    }
+
+    fn finish(pin self) {}
+}

@@ -39,6 +39,7 @@ Groups: **M** memory safety, **C** correctness or liveness, **P** provability on
 | [27](#27-timer-slack) | L | Timer slack: wake 50 µs past the earliest deadline | Buys CPU: timers due close together share one wake-up | `sleep` p50 lateness 21–61 µs against 8–16 µs with none; with none, 1.2–3.3× the CPU per timer op (measured) | `SLACK = 0` |
 | [28](#28-epoll-backend-completions-emulated-on-readiness) | C | epoll backend: completions emulated on readiness, an fd armed one-shot per op that would block | Same contract where io_uring is refused (Docker's seccomp, `io_uring_disabled`); a reused fd number never left unarmed | user cycles per MB ×2 on the driver echo, total CPU per MB within ±1% of io_uring (measured) | Edge-triggered, registered once per fd, if every close is seen |
 | [29](#29-datagram-metadata-ops-copy-and-carry-a-512-byte-head) | M | SENDMSG and RECVMSG copy their payload and carry a 512-byte head | The kernel reads its `msghdr`, address and control messages only from driver memory; no OS `cmsg` in bindings | a copy per op and a size class up; at 1200-byte GSO bursts 0.09 ms CPU per MB in all (not split out) | A lent buffer with room for the head, as #3's leases |
+| [30](#30-channels-a-lock-per-message-and-every-waiting-sender-woken) | C | Channels: a lock per send and receive; every waiting sender woken per receive | The queue's bounds, order and phase are proved through the lock; a woken sender that is dropped can't strand the others | not measured: a lock pair per message, and with n senders waiting, n wakes per receive | A lock-free ring with one waker handed on per slot freed |
 
 ## How to read the costs
 
@@ -243,6 +244,15 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `src/runtime.rt` `FRONT_RUNS`, `Local::poll_io`'s `first`, `Queue::append`.
 - **To reverse:** raise `FRONT_RUNS`. Must hold: some bound, or a connection that always has data starves the rest.
 - **In other languages:** language-independent. epoll servers get the locality for free by reading one socket until it would block, and pay the same unfairness (one connection 3.6 MB, another 141 MB, in one 512 × 200 KB run).
+
+### 30. Channels: a lock per message, and every waiting sender woken
+
+- **What:** `sync::mpsc` keeps its queue, phase and wakers in one `Mutex<Chan>`: each send, receive, clone and drop takes it. A receive that frees room wakes every sender waiting for it, which race to fill it; the losers wait again. A oneshot takes its slot's lock once per send, poll and drop.
+- **Protects against:** a lost wakeup. Woken one at a time, a sender dropped after its wake would take the wake with it, and with the receiver waiting on an empty queue and the others waiting for room, nothing would run. The lock is also what the proofs see through: the queue's bound, its order and the phase table are invariants of the locked `Chan` (P).
+- **Cost:** not measured; no benchmark uses channels yet. One lock pair per message, plus a clone of the waker per poll that waits; with n senders waiting on a full queue, n wakes per receive and n − 1 of them wasted.
+- **Where:** `src/sync/mpsc.rt` `Chan::take` (it takes all of `waiting`), `Send::poll`.
+- **To reverse:** wake one sender per freed slot, and have a `Send` dropped after its wake pass the wake on; or a lock-free ring (as tokio's bounded channel, a semaphore over a block list). Must hold: a freed slot always reaches a waiting sender.
+- **In other languages:** tokio's bounded `mpsc` wakes one waiter per permit and hands a dropped waiter's permit on; Go's channels take a lock per operation.
 
 ## Provability only
 

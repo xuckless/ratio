@@ -161,6 +161,19 @@ never panic. Not yet: that what it takes is the value its task finished with, wh
 Tests: 1009 handles awaited in shuffled order from tasks on other workers, stolen tasks, handles dropped before and
 after their task ends (the output is dropped either way), on io_uring and epoll.
 
+## 15. Channels (20th)
+
+ratio had no way for tasks to talk but a `JoinHandle`. Its slot was already a oneshot, so it moved to `sync::oneshot`
+with one more phase, Unsent, for a sender dropped before sending, and a `JoinHandle` became a oneshot's receiver; every
+clause of the handle's proof held unchanged. `sync::mpsc` is a bounded channel under one lock, moved through a sixth
+table, Open → Shut → Deserted. Proved: a oneshot's receiver gets at most one value, only its own sender's; the bounded
+queue never exceeds its capacity, a send appends and a receive takes the front, a send is taken only while the
+channel is open, `None` comes only once it is shut and empty, and the receiver's drop hands every queued message out.
+The mutant that found a gap: a slot that ended an Empty oneshot as if its sender had gone, which no clause named
+until `claim` stated the phase each answer comes from. Not stated: that the futures give what the locked channel
+gave (a ghost would have to hold a `T`), and that the sender count is right. Tests: up to 32 senders across workers,
+a stress row of 160000 messages, back-pressure, every way a channel ends, and `examples/pipeline`.
+
 ## In progress
 
 - **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too: see

@@ -1,0 +1,52 @@
+//! A pipeline of tasks joined by channels: `pipeline COUNT PRODUCERS`. PRODUCERS tasks share
+//! out 1..=COUNT over one bounded channel; a squaring stage passes each number's square on over
+//! another; a summing stage adds them up and hands the total back over a oneshot. Prints the
+//! count, the producers, the sum of squares, and whether each producer's numbers came in order.
+
+use ratio::sync::{mpsc, oneshot};
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let count: u64 = args.get(1).and_then(|arg| arg.parse().ok()).unwrap_or(1000);
+    let producers: u64 = args.get(2).and_then(|arg| arg.parse().ok()).unwrap_or(4).max(1);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let (sum, ordered) = ratio::run(workers, async move {
+        let (numbers, mut to_square) = mpsc::channel::<(u64, u64)>(8);
+        let (squares, mut to_sum) = mpsc::channel::<(u64, u64)>(8);
+        let (total, summed) = oneshot::channel::<(u64, bool)>();
+        // Producer p sends p+1, p+1+PRODUCERS, ...: so its own numbers rise.
+        for p in 0..producers {
+            let numbers = numbers.clone();
+            drop(ratio::spawn(async move {
+                let mut n = p + 1;
+                while n <= count {
+                    if numbers.send((p, n)).await.is_err() {
+                        return;
+                    }
+                    n += producers;
+                }
+            }));
+        }
+        drop(numbers);
+        drop(ratio::spawn(async move {
+            while let Some((p, n)) = to_square.recv().await {
+                if squares.send((p, n * n)).await.is_err() {
+                    return;
+                }
+            }
+        }));
+        drop(ratio::spawn(async move {
+            let mut last = vec![0u64; producers as usize];
+            let (mut sum, mut ordered) = (0u64, true);
+            while let Some((p, square)) = to_sum.recv().await {
+                ordered &= square > last[p as usize];
+                last[p as usize] = square;
+                sum += square;
+            }
+            drop(total.send((sum, ordered)));
+        }));
+        summed.await.expect("pipeline: the summing stage ended without a total")
+    });
+    println!("pipeline: count {} producers {} sum of squares {} in order {}", count, producers, sum, ordered);
+}

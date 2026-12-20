@@ -1,0 +1,5 @@
+//! Channels between tasks: `oneshot` carries one value, `mpsc` a bounded stream of them. Each
+//! keeps its state behind one lock and moves it only through its table in `lifecycle`.
+
+pub mod mpsc;
+pub mod oneshot;
