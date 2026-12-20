@@ -7,6 +7,8 @@ from Rattle.ratio.types use lifecycle-OpPhase, Unsubmitted, InFlight, Completed,
 from Rattle.ratio.types use lifecycle-OpEvent, Poll, Reap, Discard, Refuse
 from Rattle.ratio.types use lifecycle-TimerPhase, Armed, Fired, Cancelled
 from Rattle.ratio.types use lifecycle-TimerEvent, Due, Early, Disarm
+from Rattle.ratio.types use lifecycle-RingPhase, Serving, Draining, Closed, Leaked
+from Rattle.ratio.types use lifecycle-RingEvent, Stop, Emptied, Expired
 from Prim.Native.Nat use suc, zero
 -- A task's transitions, as `lifecycle::next` makes them.
 abbrev pub task_next : lifecycle-State → lifecycle-Event → Option lifecycle-State
@@ -75,3 +77,10 @@ timer_table Fired Disarm = Some Fired
 timer_table Cancelled Due = Some Cancelled
 timer_table Cancelled Early = Some Cancelled
 timer_table _ _ = None
+
+-- A worker ring's end, as `lifecycle::ring_next` makes it.
+abbrev pub ring_table : lifecycle-RingPhase → lifecycle-RingEvent → Option lifecycle-RingPhase
+ring_table Serving Stop = Some Draining
+ring_table Draining Emptied = Some Closed
+ring_table Draining Expired = Some Leaked
+ring_table _ _ = None

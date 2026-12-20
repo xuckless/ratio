@@ -57,11 +57,13 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::lifecycle::{self, RingEvent, RingPhase, TimerPhase};
 use crate::op;
 use crate::slab::Slab;
 use crate::steal;
 use crate::sys::{self, Driver, Notifier};
 use crate::task::{self, JoinHandle, Queued};
+use crate::time;
 use crate::wheel::{self, Wheel};
 
 const RING_ENTRIES: u32 = 256;
@@ -79,6 +81,9 @@ const FAIRNESS_INTERVAL: u32 = 61;
 // unbounded versions (always first; first as many times in a row as tasks are queued),
 // which spread 70x and 31x: some connections all but starved.
 const FRONT_RUNS: u32 = 4;
+/// How long a stopping worker waits for its ops' completions before it leaks what is left.
+/// Cancels complete within microseconds; only a kernel that never completes takes it all.
+const DRAIN_MS: u64 = 1000;
 
 // Runtime phases, in order. Only `run` moves the phase on.
 const RUNNING: u8 = 0;
@@ -420,15 +425,15 @@ impl Shared {
 impl Local {
     /// Puts remote submissions on the ring, waits for `min_complete` completions, and handles
     /// them. The task whose id is `first`, if they wake it, goes to the front of the queue
-    /// (0: none; no task has that id).
-    fn poll_io(&self, min_complete: u32, first: usize) {
+    /// (0: none; no task has that id). Gives how many ops it completed with ECANCELED.
+    fn poll_io(&self, min_complete: u32, first: usize) -> usize {
         // Only this thread borrows these, and only `submit` (from a poll) and `cancel` (which
         // falls back) do outside here, so both are free. Were one taken, nothing is reaped:
         // the completions wait in the ring for the next call.
-        let Ok(mut ops) = self.ops.try_borrow_mut() else { return };
-        let Ok(mut driver) = self.driver.try_borrow_mut() else { return };
-        let Ok(mut done) = self.done.try_borrow_mut() else { return };
-        let Ok(mut wheel) = self.wheel.try_borrow_mut() else { return };
+        let Ok(mut ops) = self.ops.try_borrow_mut() else { return 0 };
+        let Ok(mut driver) = self.driver.try_borrow_mut() else { return 0 };
+        let Ok(mut done) = self.done.try_borrow_mut() else { return 0 };
+        let Ok(mut wheel) = self.wheel.try_borrow_mut() else { return 0 };
         for errand in self.own.submissions.drain() {
             match errand {
                 Errand::Push(op) => {
@@ -444,9 +449,15 @@ impl Local {
         self.pushed.set(false);
         let reaped = driver.reap(&mut *done);
         self.reaping.set(true);
+        let mut cancelled: usize = 0;
         for completion in &done[..reaped] {
             match ops.take(completion.user) {
-                Some(entry) => op::complete(entry, completion.result, &mut *driver),
+                Some(entry) => {
+                    if completion.result == -sys::ECANCELED {
+                        cancelled = cancelled.saturating_add(1);
+                    }
+                    op::complete(entry, completion.result, &mut *driver)
+                }
                 // A key that finds nothing (UNWATCHED, or stale) has no op waiting; free its data.
                 None => driver.take(completion.user, &mut [], &mut []),
             }
@@ -455,9 +466,9 @@ impl Local {
             wheel.expire(sys::clock_ns());
         }
         self.reaping.set(false);
-        let Ok(mut woken) = self.woken.try_borrow_mut() else { return };
+        let Ok(mut woken) = self.woken.try_borrow_mut() else { return cancelled };
         if woken.is_empty() {
-            return;
+            return cancelled;
         }
         let front = match woken.iter().position(|task| panics_only_if { ⊥ } { first != 0 && task.id() == first }) {
             Some(at) => woken.remove(at),
@@ -467,6 +478,7 @@ impl Local {
         if self.own.spare() > 0 {
             self.shared.wake_one(Some(self.index));
         }
+        cancelled
     }
 
     fn next_task(&self, fair: bool) -> Option<Queued>
@@ -568,8 +580,15 @@ impl Local {
     }
 }
 
-/// One worker's thread, until `stopped` gives a value, which it returns.
-fn work<T, S>(index: usize, own: Arc<Remote>, shared: Arc<Shared>, mut stopped: S) -> T
+/// How a worker's ring ended: its last phase, and how many ops its drain ended with ECANCELED.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct Ending {
+    pub phase: RingPhase,
+    pub cancelled: usize,
+}
+
+/// One worker's thread, until `stopped` gives a value, which it returns with how its ring ended.
+fn work<T, S>(index: usize, own: Arc<Remote>, shared: Arc<Shared>, mut stopped: S) -> (T, Ending)
 where
     S: FnMut(&Shared) -> Option<T> + Unconditional + Drop,
     T: Drop,
@@ -625,20 +644,65 @@ where
             local.poll_io(0, if runs <= FRONT_RUNS { id } else { 0 });
         }
     };
+    // Draining: cancel every op the kernel holds, and reap until the slab and the driver hold
+    // nothing, so the close frees all their memory. Each completion releases its op as any
+    // does, and an abandoned op's lease goes home through the errands, so those are waited for
+    // too. A timer in the wheel bounds each wait; past it the ring is Leaked.
+    let mut phase = lifecycle::ring_next(RingPhase::Serving, RingEvent::Stop).unwrap_or(RingPhase::Leaked);
+    if let (Ok(ops), Ok(mut driver)) = (local.ops.try_borrow(), local.driver.try_borrow_mut()) {
+        for key in ops.keys() {
+            driver.push(&sys::Op::cancel(key), &[]);
+        }
+    }
+    let until = time::deadline(sys::clock_ns(), std::time::Duration::from_millis(DRAIN_MS));
+    let deadline: wheel::Cell = Arc::new(Mutex::new(wheel::Timer { phase: TimerPhase::Armed, waker: None }));
+    let armed = arm(until, deadline.clone()).ok();
+    let mut cancelled: usize = 0;
+    loop {
+        // A slab in use counts as holding something: only the deadline ends the wait then.
+        let held = local.ops.try_borrow().map_or(1, |ops| ops.len());
+        let expired = armed.is_none() || matches!(deadline.lock().phase, TimerPhase::Fired);
+        if expired || (held == 0 && local.own.submissions.len() == 0) {
+            break;
+        }
+        cancelled = cancelled.saturating_add(local.poll_io(if held > 0 { 1 } else { 0 }, 0));
+    }
+    if let Some((worker, key)) = armed {
+        disarm(worker, key, &deadline);
+    }
+    // What the slab didn't track (a SEND_ZC's notification, a lost insert's op) the driver's
+    // own drain takes, in what time is left; it drops what it reaps, so it comes last.
+    let left = until.saturating_sub(sys::clock_ns()) / 1_000_000;
+    let left = if left < DRAIN_MS { left as i32 } else { DRAIN_MS as i32 };
+    let drained = match local.driver.try_borrow_mut() {
+        Ok(mut driver) => driver.drain(left),
+        Err(_) => -sys::EBUSY,
+    };
+    let held = local.ops.try_borrow().map_or(1, |ops| ops.len());
+    phase = lifecycle::ring_next(phase, lifecycle::settled(held, drained)).unwrap_or(RingPhase::Leaked);
     set_current(Weak::new());
     // Only this thread can close its ring. Nothing borrows the driver between polls; were it
-    // borrowed, the ring would stay open. The state is freed below, with the ops still in
-    // flight: the kernel sees only the driver's buffers, which the close leaks.
+    // borrowed, the ring would stay open. Closed, the close frees every byte the driver has
+    // but LENT buffers; Leaked, it leaks what the kernel still holds, never frees it.
     if let Ok(mut driver) = local.driver.try_borrow_mut() {
         driver.close();
     }
-    output
+    (output, Ending { phase, cancelled })
 }
 
 /// Runs `future` on `workers` threads (the caller's among them) and returns its output once
-/// it is done. Tasks still running then are dropped, and so is each worker's state, with
-/// the ops still in flight.
+/// it is done. Each worker then cancels its ops in flight and reaps them, so its ring closes
+/// with nothing held (`Ending`), and tasks still running are dropped with each worker's state.
 pub fn run<T, F>(workers: usize, future: F) -> T
+where
+    F: Future<Output = T> + Send + Drop + 'static,
+    T: Send + Drop + 'static,
+{
+    serve(workers, future).0
+}
+
+/// `run`, also giving how each worker's ring ended, by worker.
+pub fn serve<T, F>(workers: usize, future: F) -> (T, Vec<Ending>)
 where
     F: Future<Output = T> + Send + Drop + 'static,
     T: Send + Drop + 'static,
@@ -684,17 +748,18 @@ where
         .map(|(index, own)| {
             let (own, shared) = (own.clone(), shared.clone());
             // The other workers stop once the root future is done.
-            std::thread::spawn(move || work(index, own, shared, |shared: &Shared| (shared.phase.load(Ordering::Acquire) != RUNNING).then_some(())))
+            std::thread::spawn(move || work(index, own, shared, |shared: &Shared| (shared.phase.load(Ordering::Acquire) != RUNNING).then_some(())).1)
         })
         .collect();
     // The phase moves on only after the output is in, so a running phase means no output
     // yet, without taking its lock on every turn of the loop.
-    let output = work(0, first, shared.clone(), |shared: &Shared| match shared.phase.load(Ordering::Acquire) {
+    let (output, ending) = work(0, first, shared.clone(), |shared: &Shared| match shared.phase.load(Ordering::Acquire) {
         RUNNING => None,
         _ => output.lock().take(),
     });
+    let mut endings = vec![ending];
     for thread in threads {
-        thread.join();
+        endings.push(thread.join());
     }
 
     // Tasks in queues hold the shared state, so clear them to break the cycle.
@@ -702,7 +767,7 @@ where
     for worker in &shared.workers {
         drop(worker.queue.drain());
     }
-    output
+    (output, endings)
 }
 
 /// Spawns `future` onto the current runtime. Panics off a worker thread.

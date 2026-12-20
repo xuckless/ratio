@@ -90,6 +90,31 @@ impl<T: Drop> Slab<T> {
         }
     }
 
+    /// How many values it holds: every slot but the Vacant ones, which `free` lists.
+    pub fn len(&self) -> usize
+        panics_only_if { ⊥ }
+    {
+        self.slots.len().saturating_sub(self.free.len())
+    }
+
+    /// The keys of every value it holds, as `take` finds them.
+    pub fn keys(&self) -> Vec<u64>
+        panics_only_if { ⊥ }
+    {
+        let mut keys = Vec::new();
+        let mut index = 0usize;
+        while index < self.slots.len() && index < SLOTS_PER_GENERATION as usize {
+            // An Occupied slot's generation is always one `next_generation` gave.
+            if let Some(Slot::Occupied(generation, _)) = self.slots.get(index) {
+                if 0 < *generation && *generation <= LAST_GENERATION {
+                    keys.push(key(*generation, index as u32));
+                }
+            }
+            index += 1;
+        }
+        keys
+    }
+
     /// The value stored under `key`, or None if the key is stale or never was.
     pub fn get_mut(&mut self, key: u64) -> Option<&mut T>
         panics_only_if { ⊥ }

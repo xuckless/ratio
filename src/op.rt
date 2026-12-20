@@ -308,8 +308,6 @@ impl Drop for Op {
         { it.discard(user) });
         drop(waker);
         let Some((worker, key)) = held else { return };
-        let mut cancel = sys::Op::of(sys::CANCEL, -1, 0, 0);
-        cancel.addr = key;
-        runtime::cancel(worker, cancel);
+        runtime::cancel(worker, sys::Op::cancel(key));
     }
 }

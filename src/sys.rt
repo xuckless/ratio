@@ -9,7 +9,8 @@
 //! lent-buffer imports are also axioms that they never panic: C code can't raise a Rattle panic.
 //! They are the imports that `Driver`'s methods, `Notifier::notify`, `clock_ns` and `Lease` call
 //! for the worker loop and `runtime::submit`; `open` and `close` get the same clause once
-//! something proved panic-free calls them.
+//! something proved panic-free calls them. `ratio_driver_drain` is an axiom of the same kind:
+//! C can't panic, and its result claims nothing (the caller acts on 0 alone, below).
 //!
 //! Lent buffers (driver 2.1, CONTRACT.md §6) add the only imports whose results reach memory
 //! the driver owns after the call: `lent_bytes` and `lent_bytes_mut` give a `Lease`'s bytes as
@@ -104,6 +105,9 @@ pub const ENOENT: i32 = 2;
 /// RATIO_ENOMEM: no memory, or no room to lend.
 pub const ENOMEM: i32 = 12;
 
+/// RATIO_ECANCELED: an op a cancel stopped.
+pub const ECANCELED: i32 = 125;
+
 #[repr(C)]
 #[derive(Clone, Copy, Drop)]
 pub struct Op {
@@ -120,6 +124,13 @@ impl Op {
     /// An op whose `user` is filled in when it is submitted.
     pub fn of(opcode: u32, fd: i32, len: u64, offset: u64) -> Op {
         Op { user: UNWATCHED, addr: 0, len, offset, fd, opcode }
+    }
+
+    /// A cancel of the op under `key`, whose own completion nobody waits for.
+    pub fn cancel(key: u64) -> Op
+        panics_only_if { ⊥ }
+    {
+        Op { user: UNWATCHED, addr: key, len: 0, offset: 0, fd: -1, opcode: CANCEL }
     }
 }
 
@@ -200,6 +211,11 @@ unsafe extern "C" {
     safe fn ratio_driver_take_msg(driver: i64, user: u64, out: &mut [u8], msg: &mut [u8]) -> i32
         panics_only_if { ⊥ };
     safe fn ratio_driver_notify(driver: i64) -> i32
+        panics_only_if { ⊥ };
+    // axiom: C can't raise a Rattle panic. Its result claims nothing here; CONTRACT.md §11
+    // promises that 0 means the driver holds no op's data, so its close frees all but LENT
+    // buffers, and that anything else leaves what is held held, for the close to leak.
+    safe fn ratio_driver_drain(driver: i64, timeout_ms: i32) -> i32
         panics_only_if { ⊥ };
 
     pub safe fn ratio_listen(addr: &[u8], backlog: i32) -> i32;
@@ -364,6 +380,16 @@ impl Driver {
 
     pub fn notifier(&self) -> Notifier {
         Notifier { handle: self.handle }
+    }
+
+    /// Cancels every op with data still in flight and reaps, dropping each completion, until
+    /// the driver holds nothing or `timeout_ms` passes: 0, or -ETIME with what is left still
+    /// held (-errno on failure). Call it after the last push, and after the ops' own completions
+    /// were handled, since it drops any it reaps.
+    pub fn drain(&mut self, timeout_ms: i32) -> i32
+        panics_only_if { ⊥ }
+    {
+        ratio_driver_drain(self.handle, timeout_ms)
     }
 
     /// Closes the ring. On another thread than the one that opened it, this does nothing.

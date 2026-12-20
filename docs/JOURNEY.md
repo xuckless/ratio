@@ -139,6 +139,17 @@ then slept to the exact earliest deadline rather than the next millisecond, whic
   on `transfer_with`, so their length clauses and the validity of every decoded address proved with no hand proof
   and no new axiom. `examples/udp_echo` now echoes with GRO in and GSO out, as `examples/dgram_echo` does in C.
 
+## 13. A drain at shutdown (20th)
+
+Since driver 2.1 `ratio_driver_drain` could close a ring without a leak, but the runtime never called it: `run`
+dropped every op still in flight with its worker, and the close leaked their buffers by design. Now each worker
+ends through a lifecycle of its own in `src/lifecycle.rt`, Serving → Draining → Closed, or Leaked past a one-second
+deadline. Draining cancels every op in the slab and reaps until the slab is empty, so each op is released by its own
+completion as before and an abandoned lent op's buffer goes home; the driver's drain then takes what the slab never
+tracked. `ring_next` and `settled` are proved: Closed only after a drain that emptied both. A test per case checks
+every ring Closed on both backends: reads pending on idle sockets (each ECANCELED), a timer armed, ops dropped in
+flight, and leases held by tasks.
+
 ## In progress
 
 - **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too: see

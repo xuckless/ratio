@@ -740,6 +740,121 @@ fn every_op_transition_matches_its_row() {
 }
 
 #[test]
+fn every_ring_transition_matches_its_row() {
+    use crate::lifecycle::{RingEvent, RingPhase, ring_next, settled};
+    use RingEvent::{Emptied, Expired, Stop};
+    use RingPhase::{Closed, Draining, Leaked, Serving};
+    let id = |event: RingEvent| event as u8;
+    // (from, event, to): None is an event that can't happen there.
+    let rows: [(RingPhase, RingEvent, Option<RingPhase>); 12] = [
+        (Serving, Stop, Some(Draining)),
+        (Serving, Emptied, None),
+        (Serving, Expired, None),
+        (Draining, Stop, None),
+        (Draining, Emptied, Some(Closed)),
+        (Draining, Expired, Some(Leaked)),
+        (Closed, Stop, None),
+        (Closed, Emptied, None),
+        (Closed, Expired, None),
+        (Leaked, Stop, None),
+        (Leaked, Emptied, None),
+        (Leaked, Expired, None),
+    ];
+    for (i, (from, event, to)) in rows.into_iter().enumerate() {
+        assert_eq!(ring_next(from, event), to, "row {}", i);
+    }
+    // (ops still in the slab, the driver's drain's result, event): Emptied only with both at 0.
+    let drains: [(usize, i32, RingEvent); 5] = [
+        (0, 0, Emptied),
+        (0, -62, Expired),
+        (0, -12, Expired),
+        (1, 0, Expired),
+        (usize::MAX, -62, Expired),
+    ];
+    for (held, drained, event) in drains {
+        assert_eq!(id(settled(held, drained)), id(event), "held {} drained {}", held, drained);
+    }
+}
+
+/// What a root leaves behind when it returns, for `every_ring_drains_at_shutdown`.
+#[derive(Clone, Copy, Drop)]
+enum Left {
+    /// Receives pending on this many idle sockets.
+    Reads(usize),
+    /// A task asleep for a minute.
+    Timer,
+    /// A receive and a lent receive, each dropped in flight.
+    Abandoned,
+    /// A task holding a lease while it receives, and a lent receive, pending.
+    Leases,
+}
+
+/// A UDP socket connected to itself, which nobody sends to.
+fn idle() -> crate::net::ConnectedDatagram {
+    let socket = Datagram::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("bind");
+    let at = socket.local_addr().expect("address");
+    socket.connect(&at).expect("connect")
+}
+
+fn leave(left: Left) -> Pin<Box<dyn Future<Output = ()> + Send + Drop>> {
+    Box::pin(async move {
+        match left {
+            Left::Reads(count) => {
+                for _ in 0..count {
+                    let socket = idle();
+                    drop(spawn(async move { drop(socket.recv(vec![0u8; 64]).await) }));
+                }
+            }
+            Left::Timer => drop(spawn(sleep(Duration::from_secs(60)))),
+            Left::Abandoned => {
+                let socket = idle();
+                assert!(timeout(ms(1), socket.recv(vec![0u8; 64])).await.is_none());
+                assert!(timeout(ms(1), socket.recv_lease(Lease::new(64).expect("lease"))).await.is_none());
+            }
+            Left::Leases => {
+                let (socket, held) = (Arc::new(idle()), Lease::new(64).expect("lease"));
+                let lent = socket.clone();
+                drop(spawn(async move {
+                    let _held = held;
+                    drop(socket.recv(vec![0u8; 64]).await)
+                }));
+                drop(spawn(async move { drop(lent.recv_lease(Lease::new(64).expect("lease")).await) }));
+            }
+        }
+        // Time for every spawned task to submit its op.
+        sleep(ms(20)).await;
+    })
+}
+
+#[test]
+fn every_ring_drains_at_shutdown() {
+    use crate::lifecycle::RingPhase;
+    use crate::runtime::serve;
+    // (name, what the root leaves, fewest and most ops the drains end with ECANCELED). An op
+    // dropped in flight was cancelled already, and may be done before the drain. A lease a
+    // task holds outlives its worker: it leaks, as close leaves LENT buffers, and stays valid.
+    let rows: [(&str, Left, usize, usize); 4] = [
+        ("reads pending on idle sockets", Left::Reads(4), 4, 4),
+        ("a timer armed", Left::Timer, 0, 0),
+        ("ops abandoned in flight", Left::Abandoned, 0, 2),
+        ("leases held by tasks", Left::Leases, 2, 2),
+    ];
+    for (name, left, fewest, most) in rows {
+        for workers in WORKER_COUNTS {
+            let started = Instant::now();
+            let ((), endings) = serve(workers, leave(left));
+            let cancelled: usize = endings.iter().map(|ending| ending.cancelled).sum();
+            assert_eq!(endings.len(), workers, "{} workers {}", name, workers);
+            // Closed: the slab and the driver held nothing, so the close freed it all.
+            assert!(endings.iter().all(|ending| ending.phase == RingPhase::Closed), "{} workers {}: {:?}", name, workers, endings);
+            assert!(fewest <= cancelled && cancelled <= most, "{} workers {}: {} cancelled", name, workers, cancelled);
+            // Nobody waits for a task's timer.
+            assert!(started.elapsed() < Duration::from_secs(5), "{} workers {}", name, workers);
+        }
+    }
+}
+
+#[test]
 fn stealing_visits_every_other_worker_once() {
     use crate::steal::{kept, victim};
     for workers in [2usize, 3, 8] {
@@ -780,24 +895,27 @@ fn a_slab_key_finds_only_its_own_value() {
     let fresh = slab.vacancy();
     let b = slab.insert(20).ok().expect("insert b");
     assert_eq!(fresh, Some(b), "vacancy names a fresh slot's key");
+    assert_eq!((slab.len(), slab.keys()), (2, vec![a, b]), "two held");
     assert_eq!(slab.take(a), Some(10), "take a");
+    assert_eq!((slab.len(), slab.keys()), (1, vec![b]), "a taken");
     // a's slot is reused for c under a new generation, so a's key is stale.
     let named = slab.vacancy();
     let c = slab.insert(30).ok().expect("insert c");
     assert!(c != a, "a reused slot gets a new key");
     assert_eq!(named, Some(c), "vacancy names the key insert gives");
-    // (name, key, expected): each take runs in order on the same slab.
-    let rows: [(&str, u64, Option<u32>); 7] = [
-        ("unwatched key", 0, None),
-        ("stale key", a, None),
-        ("never issued", key(1, 99), None),
-        ("live key", b, Some(20)),
-        ("taken twice", b, None),
-        ("reused slot", c, Some(30)),
-        ("reused slot twice", c, None),
+    // (name, key, expected, keys left): each take runs in order on the same slab.
+    let rows: [(&str, u64, Option<u32>, Vec<u64>); 7] = [
+        ("unwatched key", 0, None, vec![c, b]),
+        ("stale key", a, None, vec![c, b]),
+        ("never issued", key(1, 99), None, vec![c, b]),
+        ("live key", b, Some(20), vec![c]),
+        ("taken twice", b, None, vec![c]),
+        ("reused slot", c, Some(30), vec![]),
+        ("reused slot twice", c, None, vec![]),
     ];
-    for (name, k, want) in rows {
+    for (name, k, want, left) in rows {
         assert_eq!(slab.take(k), want, "{}", name);
+        assert_eq!((slab.len(), slab.keys()), (left.len(), left), "{}", name);
     }
     // Generations wrap within range: never 0, never a top bit, which would collide with
     // UNWATCHED or the driver's u64::MAX.
