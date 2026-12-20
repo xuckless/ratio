@@ -222,4 +222,4 @@ No bug was found: all four harnesses pass under RC11. Run once by hand under IMM
 
 ### CI
 
-The `genmc` job in `.github/workflows/driver.yml` builds GenMC v0.20.0 against Ubuntu's LLVM 19, caches the build keyed by tag and LLVM, and runs `make -C sys genmc`.
+The `genmc` job in `.github/workflows/driver.yml` builds GenMC v0.20.0 against LLVM 20 from apt.llvm.org, caches the build keyed by tag and LLVM, and runs `make -C sys genmc`. Ubuntu's own LLVM 19 won't do: v0.20.0 fails to compile against it (`EliminateCastsPass.cpp`, `CastInst::Create`), though its README lists 19 as supported.
