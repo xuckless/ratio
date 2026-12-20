@@ -3,9 +3,23 @@ name = "monoio_echo"
 version = "0.1.0"
 edition = "2021"
 publish = false
+autobins = false
 
 [dependencies]
+bench_common = { path = "../bench_common" }
 monoio = "0.2"
+
+[[bin]]
+name = "monoio_echo"
+path = "src/main.rs"
+
+[[bin]]
+name = "monoio_proxy"
+path = "src/bin/proxy.rs"
+
+[[bin]]
+name = "monoio_http"
+path = "src/bin/http.rs"
 
 [profile.release]
 codegen-units = 1

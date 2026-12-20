@@ -1,0 +1,211 @@
+//! ratio's servers for `bench/tpc.py`: `NAME PORT WORKERS MODE [UPSTREAM]`, where NAME, the
+//! name it runs as, picks the workload (`ratio_echo`, `ratio_proxy`, `ratio_http`) and MODE
+//! the runtime's shape (`ws`, `tpc`, `hybrid`). Bench code, not a library: the HTTP here is
+//! just enough for `bench/http_load.c`.
+
+use core::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use ratio::net::{SocketAddr, TcpListener, TcpStream};
+
+const BUFFER: usize = 16384;
+const LOCALHOST: [u8; 4] = [127, 0, 0, 1];
+
+const PLAINTEXT: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nContent-Type: text/plain\r\n\r\nHello, World!";
+const MISSING: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+
+/// What each connection gets: its workload, by the program's name.
+#[derive(Clone, Copy, Drop)]
+enum Workload {
+    Echo,
+    /// Every byte both ways to this port on localhost.
+    Proxy(u16),
+    Http,
+}
+
+const WORKLOADS: [(&str, Workload); 3] = [
+    ("ratio_echo", Workload::Echo),
+    ("ratio_proxy", Workload::Proxy(0)),
+    ("ratio_http", Workload::Http),
+];
+
+/// What a request asks for.
+#[derive(Drop)]
+enum Ask {
+    Plain,
+    /// The CPU kernel, this many rounds, then the plain reply.
+    Work(u64),
+    Missing,
+}
+
+fn ask(head: &[u8]) -> Ask {
+    if head.starts_with(b"GET /plaintext ") {
+        return Ask::Plain;
+    }
+    let Some(rest) = head.strip_prefix(b"GET /work/") else { return Ask::Missing };
+    let mut rounds: u64 = 0;
+    for &byte in rest {
+        if byte == b' ' {
+            return Ask::Work(rounds);
+        }
+        if !byte.is_ascii_digit() {
+            return Ask::Missing;
+        }
+        rounds = rounds.saturating_mul(10).saturating_add((byte - b'0') as u64);
+    }
+    Ask::Missing
+}
+
+/// The fixed CPU kernel every server in bench/ runs for `/work/N`.
+fn work(rounds: u64) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for round in 0..rounds {
+        for i in 0..1024u64 {
+            h = (h ^ i.wrapping_add(round)).wrapping_mul(1099511628211);
+        }
+    }
+    h
+}
+
+fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
+    bytes.windows(what.len()).position(|window| window == what)
+}
+
+async fn echo(stream: TcpStream) {
+    let mut buffer = vec![0u8; BUFFER];
+    loop {
+        let (read, filled) = stream.read(buffer).await;
+        let Ok(count) = read else { return };
+        if count == 0 {
+            return;
+        }
+        let mut reply = filled;
+        reply.truncate(count);
+        let (written, mut sent) = stream.write_all(reply).await;
+        if written.is_err() {
+            return;
+        }
+        sent.resize(BUFFER, 0);
+        buffer = sent;
+    }
+}
+
+/// Copies `from` to `to` until `from` ends or either fails.
+async fn copy(from: &TcpStream, to: &TcpStream) {
+    let mut buffer = vec![0u8; BUFFER];
+    loop {
+        let (read, filled) = from.read(buffer).await;
+        let Ok(count) = read else { return };
+        if count == 0 {
+            return;
+        }
+        let mut chunk = filled;
+        chunk.truncate(count);
+        let (written, mut sent) = to.write_all(chunk).await;
+        if written.is_err() {
+            return;
+        }
+        sent.resize(BUFFER, 0);
+        buffer = sent;
+    }
+}
+
+/// Whichever of two futures ends first; dropping it drops both, which cancels the other's ops.
+#[derive(Drop)]
+struct Race<A: Drop, B: Drop> {
+    a: Pin<Box<A>>,
+    b: Pin<Box<B>>,
+}
+
+impl<A: Future<Output = ()> + Drop, B: Future<Output = ()> + Drop> Future for Race<A, B> {
+    type Output = ();
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        if self.a.as_mut().poll(context).is_ready() || self.b.as_mut().poll(context).is_ready() {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+async fn proxy(client: TcpStream, upstream: u16) {
+    let Ok(server) = TcpStream::connect(&SocketAddr::V4(LOCALHOST, upstream)).await else { return };
+    Race { a: Box::pin(copy(&client, &server)), b: Box::pin(copy(&server, &client)) }.await;
+}
+
+/// Answers each whole request in what has arrived, in order, with one write per read.
+async fn http(stream: TcpStream, offload: bool) {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buffer = vec![0u8; BUFFER];
+    loop {
+        let (read, filled) = stream.read(buffer).await;
+        let Ok(count) = read else { return };
+        if count == 0 {
+            return;
+        }
+        pending.extend_from_slice(&filled[..count]);
+        buffer = filled;
+        let mut reply: Vec<u8> = Vec::new();
+        while let Some(end) = find(&pending, b"\r\n\r\n") {
+            let answer = match ask(&pending[..end]) {
+                Ask::Plain => PLAINTEXT,
+                Ask::Work(rounds) if offload => {
+                    core::hint::black_box(ratio::spawn(async move { work(rounds) }).await);
+                    PLAINTEXT
+                }
+                Ask::Work(rounds) => {
+                    core::hint::black_box(work(rounds));
+                    PLAINTEXT
+                }
+                Ask::Missing => MISSING,
+            };
+            reply.extend_from_slice(answer);
+            pending.drain(..end + 4);
+        }
+        if reply.is_empty() {
+            continue;
+        }
+        let (written, _) = stream.write_all(reply).await;
+        if written.is_err() {
+            return;
+        }
+    }
+}
+
+async fn serve(workload: Workload, stream: TcpStream, offload: bool) {
+    match workload {
+        Workload::Echo => echo(stream).await,
+        Workload::Proxy(upstream) => proxy(stream, upstream).await,
+        Workload::Http => http(stream, offload).await,
+    }
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = "usage: ratio_{echo,proxy,http} PORT WORKERS ws|tpc|hybrid [UPSTREAM]";
+    let name = args.first().map(|path| path.rsplit('/').next().unwrap_or("").to_string()).unwrap_or_default();
+    let found = WORKLOADS.iter().find(|row| row.0 == name).map(|row| row.1);
+    let number = |at: usize| args.get(at).and_then(|arg| arg.parse::<usize>().ok());
+    let (Some(workload), Some(port), Some(workers)) = (found, number(1), number(2)) else { panic!("{}", usage) };
+    let workload = match workload {
+        Workload::Proxy(_) => Workload::Proxy(number(4).expect(usage) as u16),
+        other => other,
+    };
+    let mode = args.get(3).map(|arg| arg.as_str()).unwrap_or("ws");
+    if mode != "ws" {
+        panic!("{}", usage);
+    }
+    ratio::run(workers, async move {
+        let listener = TcpListener::bind(&SocketAddr::V4(LOCALHOST, port as u16)).expect("can't listen");
+        loop {
+            match listener.accept().await {
+                Ok(stream) => drop(ratio::spawn(serve(workload, stream, false))),
+                Err(error) => println!("accept failed: {}", error),
+            }
+        }
+    });
+}

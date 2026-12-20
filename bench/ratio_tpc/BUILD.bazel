@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# One binary, three servers by the name it runs as: ratio_echo, ratio_proxy, ratio_http.
+# bench/tpc.py runs copies under those names.
+rattle_binary(
+    name = "ratio_tpc",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//:ratio",
+        "@rattle//library/std",
+    ],
+)

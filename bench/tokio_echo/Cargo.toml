@@ -3,9 +3,23 @@ name = "tokio_echo"
 version = "0.1.0"
 edition = "2021"
 publish = false
+autobins = false
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util"] }
+bench_common = { path = "../bench_common" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros"] }
+
+[[bin]]
+name = "tokio_echo"
+path = "src/main.rs"
+
+[[bin]]
+name = "tokio_proxy"
+path = "src/bin/proxy.rs"
+
+[[bin]]
+name = "tokio_http"
+path = "src/bin/http.rs"
 
 [profile.release]
 codegen-units = 1

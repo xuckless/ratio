@@ -1,0 +1,27 @@
+[package]
+name = "glommio_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+autobins = false
+
+[dependencies]
+bench_common = { path = "../bench_common" }
+glommio = "0.9"
+futures-lite = "2"
+
+[[bin]]
+name = "glommio_echo"
+path = "src/bin/echo.rs"
+
+[[bin]]
+name = "glommio_proxy"
+path = "src/bin/proxy.rs"
+
+[[bin]]
+name = "glommio_http"
+path = "src/bin/http.rs"
+
+[profile.release]
+codegen-units = 1
+lto = true

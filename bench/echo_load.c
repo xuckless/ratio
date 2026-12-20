@@ -9,7 +9,7 @@
 //
 // Every echoed byte is checked against what was sent. After 0.5 s of warm-up,
 // SECONDS of steady state are measured. Prints one line:
-//   mode conns size MB/s msgs/s p50_us p99_us client_cpu_s spread
+//   mode conns size MB/s msgs/s p50_us p99_us client_cpu_s spread p999_us
 // spread is the fairness: the most bytes one connection got echoed in the window over the
 // fewest (inf if one got none).
 // client_cpu_s is this process's user+system time over the whole run, so a
@@ -227,8 +227,8 @@ int main(int argc, char **argv) {
         most = conns[i].echoed > most ? conns[i].echoed : most;
         fewest = conns[i].echoed < fewest ? conns[i].echoed : fewest;
     }
-    printf("%s %d %d %.1f %.0f %.1f %.1f %.2f %.2f\n", argv[1], nconns, size, bytes / seconds / 1e6,
+    printf("%s %d %d %.1f %.0f %.1f %.1f %.2f %.2f %.1f\n", argv[1], nconns, size, bytes / seconds / 1e6,
            msgs / seconds, nrtt ? rtt[nrtt / 2] : 0, nrtt ? rtt[nrtt * 99 / 100] : 0, cpu,
-           fewest ? (double)most / fewest : 1.0 / 0.0);
+           fewest ? (double)most / fewest : 1.0 / 0.0, nrtt ? rtt[nrtt * 999 / 1000] : 0);
     return 0;
 }

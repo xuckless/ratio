@@ -6,6 +6,22 @@ Where to look:
 - **Why each choice:** the experiments below, in order: the scheduler fix, driver per-op costs, the liveness fix, fewer locks per op, kernel-side io_uring flags, submission order (`FRONT_RUNS`), gathering completions, timers. Each deliberate cost they found is priced in [THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md); where the CPU goes is in [PROFILE.md](PROFILE.md).
 - **Run it yourself:** [Method](#method) and [Reproduce](#reproduce).
 
+## Thread per core: the baseline (work stealing only, at fe6bf93)
+
+The workloads and conditions of `tpc.py` (docs/HYBRID.md, "Benchmark plan"), run on ratio as it was before
+thread per core: `run(8)`, one listener, a roaming task per connection. Server on CPUs 0-7 (4 P-cores), load on
+the E-cores, the proxy's upstream `epoll_echo` on 8-11; busy spins CPUs 0-1; skew is 2 of 256 http connections
+asking for `/work/1000` (0.8 ms of CPU). 3 rounds, medians [min–max], every run in `results-tpc-baseline.csv`.
+
+| workload | idle | busy | skew |
+|---|---|---|---|
+| echo 64 × 16 KB, MB/s | 15 712 [14 172–15 893] | 13 101 [11 716–14 119] | |
+| echo latency, p50/p99/p999 µs | 125/220/1699 | 112/1890/3478 | |
+| proxy 64 × 16 KB, MB/s | 4100 [4076–4139] | 3567 [3559–3610] | |
+| proxy latency, p50/p99/p999 µs | 318/528/1437 | 214/3408/5590 | |
+| http, requests/s | 785 k [783 k–789 k] | 683 k [642 k–688 k] | 716 k [654 k–722 k] |
+| http p50/p99/p999 µs (cold, skew) | 261/697/861 | 248/2948/4120 | 291/1341/2318 |
+
 ## Current comparison (main at 2c8bf2d, one session)
 
 Six echo servers, all reading **16 KB** at a time and writing it all back: ratio's `examples/echo` copying (`ratio`) and through one `ratio::Lease` per connection (`lease`, `echo PORT lease`), both `bazel build -c opt`; `epoll_echo.c` (`-O2`); `tokio_echo/` and `monoio_echo/` (`--release`); and `driver_echo.c lent` (`driver`), a one-thread C echo straight on `libratio_driver` with lent buffers (`push_buf` / `take_buf`, no copy), `-O2`, so 1 worker only. main at 2c8bf2d has cap-4 run-again scheduling (`FRONT_RUNS`), the `poll_io` zeroing fix and leases since the table below it.
@@ -534,7 +550,21 @@ For the current comparison, put `ratio_echo`, `epoll_echo`, `echo_load`, the two
 ```sh
 taskset -c 2 /tmp/epoll_echo 7100 1 &
 ECHO_QUICKACK=1 taskset -c 16-27 /tmp/echo_load latency 7100 64 16384 8 2
-# prints: mode conns size MB/s msgs/s p50_us p99_us client_cpu_s
+# prints: mode conns size MB/s msgs/s p50_us p99_us client_cpu_s spread p999_us
 kill %1
+```
+
+Thread-per-core against work stealing (`tpc.py`, its header has the workloads, conditions and CPU placement). The Rust crates share `bench_common` (arguments, pinned per-core threads, the SO_REUSEPORT listener, the HTTP responder and its `/work` kernel) and one cargo target; everything lands in the gitignored `bench/bin/`. glommio 0.9's vendored liburing doesn't compile against this machine's kernel headers without `struct open_how`, hence the `CFLAGS`:
+
+```sh
+cd bench
+for c in tokio_echo monoio_echo glommio_bench; do
+  (cd $c && CFLAGS="-include linux/openat2.h" CARGO_TARGET_DIR=../target cargo build --release -j4)
+done
+mkdir -p bin && cp target/release/{tokio,monoio,glommio}_{echo,proxy,http} bin/
+for c in epoll_echo echo_load http_load spin; do cc -std=gnu11 -O2 -pthread -o bin/$c $c.c; done
+(cd .. && bazel build -c opt //bench/ratio_tpc)          # ratio's servers, one binary named three ways
+for n in echo proxy http; do cp ../bazel-bin/bench/ratio_tpc/ratio_tpc bin/ratio_$n; done
+python3 tpc.py bin 5 > results-tpc.csv                   # TPC_SERVERS, TPC_WORKLOADS, TPC_CONDITIONS pick a subset
 ```
 
