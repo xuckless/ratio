@@ -1284,20 +1284,23 @@ struct feed {
     const struct gather *row;
     int64_t d;
     int fds[2][2];
+    uint64_t start;
 };
 
-// Writes each arrival's byte and makes the notify, in time order.
+// Writes each arrival's byte and makes the notify, in time order, timed on ratio_clock_ns from
+// `start`: the clock wait_min and the check keep. usleep keeps another, which on macOS ran
+// 6 ms short of it in 30.
 static void *feeder(void *arg) {
     struct feed *f = arg;
-    int at[3] = {f->row->arrivals[0], f->row->arrivals[1], f->row->notify_ms}, now = 0;
+    int at[3] = {f->row->arrivals[0], f->row->arrivals[1], f->row->notify_ms};
     for (int done = 0; done < 3; done++) {
         int next = -1;
         for (int k = 0; k < 3; k++) {
             if (at[k] && (next < 0 || at[k] < at[next])) next = k;
         }
         if (next < 0) break;
-        usleep((useconds_t)(at[next] - now) * 1000);
-        now = at[next];
+        uint64_t due = f->start + (uint64_t)at[next] * 1000000;
+        for (uint64_t now; (now = ratio_clock_ns()) < due;) usleep((useconds_t)((due - now + 999) / 1000));
         at[next] = 0;
         if (next < 2) t_write(f->fds[next][1], "x", 1);
         else ratio_driver_notify(f->d);
@@ -1319,10 +1322,10 @@ static void gathers(int64_t d, const struct gather *rows, size_t n) {
         // The RECVs go in before the clock starts.
         ratio_driver_wait(d, 0);
         pthread_t thread;
+        f.start = ratio_clock_ns();
         pthread_create(&thread, NULL, feeder, &f);
-        uint64_t start = ratio_clock_ns();
         CHECK(row->name, ratio_driver_wait_min(d, row->min_complete, row->min_usec, row->max_ns) >= 0, 1);
-        uint64_t took = (ratio_clock_ns() - start) / 1000;
+        uint64_t took = (ratio_clock_ns() - f.start) / 1000;
         struct ratio_done done[4];
         int got = ratio_driver_reap(d, done, 4);
         for (int k = 0; k < got; k++) {
