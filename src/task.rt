@@ -193,8 +193,11 @@ impl Queued {
 }
 
 impl std::task::Task for TaskRef {
-    fn wake_by_ref(&self) {
+    fn wake_by_ref(&self)
+        panics_only_if { ⊥ }
+    {
         let woken = self.0.life.with(|it|
+            panics_only_if { ⊥ }
             ensures key { it.new.inside.name ≡ it.old.inside.name }
             ensures turn {
                 elim result [ Some t ↦ (t.name ≡ it.old.inside.name) × (specs.count t % 3 ≡ 1) | None ↦ ⊤ ]

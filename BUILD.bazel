@@ -18,7 +18,10 @@ rattle_library(
     const_eval = True,
     unproved_tests = ["tests"],
     visibility = ["//visibility:public"],
-    deps = ["@rattle//library/std"],
+    deps = [
+        "@rattle//library/access",
+        "@rattle//library/std",
+    ],
 )
 
 rattle_test(

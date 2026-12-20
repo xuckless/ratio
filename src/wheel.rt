@@ -103,7 +103,9 @@ impl Wheel {
     }
 
     /// Holds timer `cell`, due at `deadline`: its key, or `cell` back if the wheel is full.
-    pub fn insert(&mut self, deadline: u64, cell: Cell) -> Result<u64, Cell> {
+    pub fn insert(&mut self, deadline: u64, cell: Cell) -> Result<u64, Cell>
+        panics_only_if { ⊥ }
+    {
         let key = match self.entries.insert(Entry { deadline, cell, index: 0, at: 0 }) {
             Ok(key) => key,
             Err(entry) => return Err(entry.cell),
@@ -115,7 +117,9 @@ impl Wheel {
 
     /// Takes out timer `key`, if it is `cell`'s: a key from another wheel finds another timer,
     /// or none.
-    pub fn remove(&mut self, key: u64, cell: &Cell) {
+    pub fn remove(&mut self, key: u64, cell: &Cell)
+        panics_only_if { ⊥ }
+    {
         let ours = match self.entries.get_mut(key) {
             Some(entry) => Arc::ptr_eq(&entry.cell, cell),
             None => false,
@@ -123,9 +127,14 @@ impl Wheel {
         if !ours {
             return;
         }
-        if let Some(entry) = self.entries.take(key) {
-            self.unlist(entry.index, entry.at);
+        // The caller holds `cell` too, so `into_inner` gives nothing, and the entry's `Arc` goes
+        // without the drop of a `Timer`, whose waker may panic (ISSUES.md 13).
+        if let Some(Entry { cell, index, at, .. }) = self.entries.take(key) {
+            self.unlist(index, at);
             self.len = self.len.saturating_sub(1);
+            if let Some(last) = Arc::into_inner(cell) {
+                core::mem::forget(last);
+            }
         }
     }
 
@@ -225,7 +234,9 @@ impl Wheel {
 
     /// Lists timer `key` in the slot of the tick its deadline is in, or in `soon` if the wheel
     /// is at or past that tick.
-    fn place(&mut self, key: u64) {
+    fn place(&mut self, key: u64)
+        panics_only_if { ⊥ }
+    {
         let elapsed = self.elapsed;
         let Some(entry) = self.entries.get_mut(key) else { return };
         let tick = entry.deadline / TICK;
@@ -246,7 +257,9 @@ impl Wheel {
     }
 
     /// Takes the key at `at` out of slot `index`'s list, moving the last into its place.
-    fn unlist(&mut self, index: usize, at: usize) {
+    fn unlist(&mut self, index: usize, at: usize)
+        panics_only_if { ⊥ }
+    {
         let Some(list) = self.slots.get_mut(index) else { return };
         if at >= list.len() {
             return;

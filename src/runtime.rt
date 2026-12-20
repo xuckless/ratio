@@ -234,17 +234,98 @@ struct Local {
     pushed: Cell<bool>,
 }
 
-std::thread_local! {
-    // A Weak, not an Rc: a thread local's drop at thread exit must be proved not to panic,
-    // and a worker's state reaches wakers, whose drops nothing promises about yet
-    // (VERIFICATION.md, stage 5). A Weak's drop is total whatever it points to, and `work`
-    // holds the only Rc, so the state is freed when the worker returns.
-    static CURRENT: Cell<Weak<Local>> = const { Cell::new(Weak::new()) };
+// `std::thread_local!` written out, so that its `Declaration` can say it doesn't panic: the
+// macro's methods take the crate's default, which may (ISSUES.md 12). A Weak, not an Rc: a
+// thread local's drop at thread exit must be proved not to panic, and a worker's state reaches
+// wakers, whose drops nothing promises about (VERIFICATION.md, stage 5). A Weak's drop is total
+// whatever it points to, and `work` holds the only Rc, so the state is freed when the worker returns.
+const CURRENT: std::thread::LocalKey<Cell<Weak<Local>>, current::__LocalKey> = std::thread::LocalKey::new();
+
+// `std::thread::local_key::slot!`, written out too, as its `access` and `lend` take the default.
+mod current {
+    use super::*;
+    use std::alloc::Global as __Used;
+
+    #[uses(__SLOT)]
+    pub struct __LocalKey;
+
+    #[thread_local(uses(__Used))]
+    pub static __SLOT: access::ThreadLocal<Cell<Weak<Local>>>;
+}
+
+// The compiler knows these functions by their names.
+impl current::__LocalKey {
+    fn access(value: Option<Cell<Weak<Local>>>) -> Option<Cell<Weak<Local>>>
+        panics_only_if { ⊥ }
+    {
+        unsafe {
+            access::replace(
+                &raw const current::__SLOT,
+                value,
+                access::destroy::<Cell<Weak<Local>>>,
+                access::stage(&raw const current::__SLOT),
+            )
+        }
+    }
+
+    #[inline]
+    unsafe fn lend() -> access::Lending<Cell<Weak<Local>>>
+        panics_only_if { ⊥ }
+    {
+        unsafe { access::lend(&raw const current::__SLOT) }
+    }
+}
+
+impl std::thread::local_key::Declaration<Cell<Weak<Local>>> for current::__LocalKey {
+    fn store(new: Option<Cell<Weak<Local>>>) -> Option<Cell<Weak<Local>>>
+        panics_only_if { ⊥ }
+    {
+        Self::access(new)
+    }
+
+    unsafe fn lent() -> std::thread::local_key::Lending<Cell<Weak<Local>>>
+        panics_only_if { ⊥ }
+    {
+        unsafe { Self::lend() }
+    }
+
+    fn initial() -> Cell<Weak<Local>>
+        panics_only_if { ⊥ }
+    {
+        Cell::new(Weak::new())
+    }
+
+    fn is_const() -> bool
+        panics_only_if { ⊥ }
+    {
+        true
+    }
+}
+
+/// This thread's worker, if it is one (`None` off a worker), as `try_current` lends it.
+/// `work` holds another `Rc` for the worker's whole life, but `Rc`'s own drop can't know that,
+/// so it would run `Local`'s, which reaches wakers and may panic (ISSUES.md 12). This drop
+/// gives up its owner with `into_inner` instead, which hands over the `Local` only to its last
+/// owner, and leaks it then.
+struct Current(Option<Rc<Local>>);
+
+impl Drop for Current {
+    fn drop(&mut self)
+        panics_only_if { ⊥ }
+    {
+        if let Some(local) = self.0.take() {
+            if let Some(last) = Rc::into_inner(local) {
+                core::mem::forget(last);
+            }
+        }
+    }
 }
 
 /// This thread's worker, if it is one: `work` sets it for the worker's whole life.
-fn try_current() -> Option<Rc<Local>> {
-    CURRENT
+fn try_current() -> Current
+    panics_only_if { ⊥ }
+{
+    let local = CURRENT
         .try_with(|current| panics_only_if { ⊥ } {
             let worker = current.replace(Weak::new());
             let local = worker.upgrade();
@@ -252,41 +333,50 @@ fn try_current() -> Option<Rc<Local>> {
             local
         })
         .ok()
-        .flatten()
+        .flatten();
+    Current(local)
 }
 
-/// Makes `worker` this thread's worker.
-fn set_current(worker: Weak<Local>) {
-    CURRENT.with(|current| current.set(worker));
+/// Makes `worker` this thread's worker. It can't fail on a live thread.
+fn set_current(worker: Weak<Local>)
+    panics_only_if { ⊥ }
+{
+    // The closure borrows `worker`: one that owned it would take the crate's default in its drop.
+    let worker = &worker;
+    CURRENT.try_with(move |current| panics_only_if { ⊥ } { current.set(worker.clone()) }).ok();
 }
 
 impl Shared {
     /// Queues a task: on this thread's worker if it is one of ours, or else on the injector.
-    pub fn schedule(&self, task: Queued) {
+    pub fn schedule(&self, task: Queued)
+        panics_only_if { ⊥ }
+    {
         let current = try_current();
-        let own = match &current {
+        let own = match &current.0 {
             Some(local) if core::ptr::eq(&*local.shared, self) => Some(&**local),
             _ => None,
         };
         // Stealable: a task our queue can spare, or any task on the injector.
         let stealable = match own {
-            // `poll_io` queues these, and wakes for them, once its completions are handled.
-            // Only it borrows `woken` otherwise, and not while `reaping`.
-            Some(local) if local.reaping.get() => {
-                local.woken.borrow_mut().push_back(task);
-                false
-            }
-            Some(local) => {
-                local.own.queue.push(task);
-                local.own.spare() > 0
-            }
+            Some(local) => match (local.reaping.get(), local.woken.try_borrow_mut()) {
+                // `poll_io` queues these, and wakes for them, once its completions are handled.
+                // Only it borrows `woken` otherwise, and not while `reaping`.
+                (true, Ok(mut woken)) => {
+                    woken.push_back(task);
+                    false
+                }
+                _ => {
+                    local.own.queue.push(task);
+                    local.own.spare() > 0
+                }
+            },
             None => {
                 self.injector.push(task);
                 true
             }
         };
         if stealable {
-            self.wake_one(own.map(|local| local.index));
+            self.wake_one(own.map(|local| panics_only_if { ⊥ } { local.index }));
         }
     }
 
@@ -620,8 +710,10 @@ where
 /// driver is in use, ENOMEM.
 pub fn lease(size: usize) -> Result<sys::Lease, i32>
     ensures { elim result [ Ok it ↦ (it.size ≡ size) × (it.len ≡ 0) | Err _ ↦ ⊤ ] }
+    panics_only_if { ⊥ }
 {
-    let Some(local) = try_current() else { return Err(-sys::EPERM) };
+    let current = try_current();
+    let Some(local) = &current.0 else { return Err(-sys::EPERM) };
     let Ok(mut driver) = local.driver.try_borrow_mut() else { return Err(-sys::EBUSY) };
     driver.lease(size, local.index)
 }
@@ -632,7 +724,7 @@ where
     T: Send + Drop + 'static,
 {
     let (future, handle) = task::joined(future);
-    let shared = try_current().expect("ratio: spawn off a runtime worker").shared.clone();
+    let shared = try_current().0.as_ref().expect("ratio: spawn off a runtime worker").shared.clone();
     shared.schedule(Queued::new(shared.clone(), future));
     handle
 }
@@ -646,8 +738,10 @@ where
 /// lease goes back to its own driver. The op's completion is then a lease of this one's.
 pub fn submit(mut op: sys::Op, data: &[u8], lease: Option<sys::Lease>, entry: op::Submitted) -> Result<(usize, u64), (i32, op::Submitted, Option<sys::Lease>)>
     ensures { elim result [ Ok _ ↦ ⊤ | Err it ↦ it.1 ≡ entry ] }
+    panics_only_if { ⊥ }
 {
-    let Some(local) = try_current() else { return Err((-sys::EPERM, entry, lease)) };
+    let current = try_current();
+    let Some(local) = &current.0 else { return Err((-sys::EPERM, entry, lease)) };
     let Ok(mut ops) = local.ops.try_borrow_mut() else { return Err((-sys::EBUSY, entry, lease)) };
     let Ok(mut driver) = local.driver.try_borrow_mut() else { return Err((-sys::EBUSY, entry, lease)) };
     let Some(key) = ops.vacancy() else { return Err((-sys::EAGAIN, entry, lease)) };
@@ -674,8 +768,11 @@ pub fn submit(mut op: sys::Op, data: &[u8], lease: Option<sys::Lease>, entry: op
 
 /// Puts timer `cell`, due at `deadline` (nanoseconds on `sys::clock_ns`), in this worker's
 /// wheel: the worker and its key there. Off a worker, or with the wheel in use, `cell` back.
-pub fn arm(deadline: u64, cell: wheel::Cell) -> Result<(usize, u64), wheel::Cell> {
-    let Some(local) = try_current() else { return Err(cell) };
+pub fn arm(deadline: u64, cell: wheel::Cell) -> Result<(usize, u64), wheel::Cell>
+    panics_only_if { ⊥ }
+{
+    let current = try_current();
+    let Some(local) = &current.0 else { return Err(cell) };
     let Ok(mut wheel) = local.wheel.try_borrow_mut() else { return Err(cell) };
     let key = wheel.insert(deadline, cell)?;
     Ok((local.index, key))
@@ -684,8 +781,11 @@ pub fn arm(deadline: u64, cell: wheel::Cell) -> Result<(usize, u64), wheel::Cell
 /// Takes timer `cell`, under `key`, out of the wheel of `worker`, if this is that worker and its
 /// wheel is free. Elsewhere the wheel keeps it until it comes up, and drops it then: its phase
 /// says Cancelled.
-pub fn disarm(worker: usize, key: u64, cell: &wheel::Cell) {
-    let Some(local) = try_current() else { return };
+pub fn disarm(worker: usize, key: u64, cell: &wheel::Cell)
+    panics_only_if { ⊥ }
+{
+    let current = try_current();
+    let Some(local) = &current.0 else { return };
     if local.index != worker {
         return;
     }
@@ -697,19 +797,24 @@ pub fn disarm(worker: usize, key: u64, cell: &wheel::Cell) {
 /// Gives lent buffer `id` back to the driver of `worker`, which lent it: at once on that
 /// worker's thread while its driver is free, else through its errands. Off a worker it does
 /// nothing, and the buffer leaks.
-pub fn release(worker: usize, id: u64) {
-    let Some(local) = try_current() else { return };
+pub fn release(worker: usize, id: u64)
+    panics_only_if { ⊥ }
+{
+    let current = try_current();
+    let Some(local) = &current.0 else { return };
     if local.index == worker {
         if let Ok(mut driver) = local.driver.try_borrow_mut() {
             driver.free(id);
             return;
         }
     }
-    errand(&local, worker, Errand::Free(id));
+    errand(local, worker, Errand::Free(id));
 }
 
 /// Queues `errand` for `worker`'s driver and wakes it.
-fn errand(local: &Local, worker: usize, errand: Errand) {
+fn errand(local: &Local, worker: usize, errand: Errand)
+    panics_only_if { ⊥ }
+{
     let Some(remote) = local.shared.workers.get(worker) else { return };
     remote.submissions.push(errand);
     if let Some(notifier) = remote.notifier.get() {
@@ -719,8 +824,11 @@ fn errand(local: &Local, worker: usize, errand: Errand) {
 
 /// Queues a cancel on the ring of `worker`, which submitted the op. Off a worker, as when
 /// a runtime is being torn down, it does nothing: the ring's close cancels everything.
-pub fn cancel(worker: usize, op: sys::Op) {
-    let Some(local) = try_current() else { return };
+pub fn cancel(worker: usize, op: sys::Op)
+    panics_only_if { ⊥ }
+{
+    let current = try_current();
+    let Some(local) = &current.0 else { return };
     // Its own ring, unless the driver is borrowed (a completion being handled): then the
     // cancel waits in its own submissions, as a remote one does.
     if local.index == worker {
@@ -730,5 +838,5 @@ pub fn cancel(worker: usize, op: sys::Op) {
             return;
         }
     }
-    errand(&local, worker, Errand::Push(op));
+    errand(local, worker, Errand::Push(op));
 }
