@@ -69,7 +69,7 @@ Written in the [caveman-code](https://github.com/xuckless/caveman-code) style: b
 
 | Layer | File | What it does |
 |---|---|---|
-| Driver API | `sys/driver.h` | Completion-based: `push` an op with its input bytes, `wait`, `reap` completions, `take` an op's output, `notify` from any thread. The driver owns all memory the kernel touches, drivers are integer handles, and every call is safe at any arguments on any thread, so Rattle can take these functions as true axioms. Specified in [sys/CONTRACT.md](sys/CONTRACT.md); version 2.2. |
+| Driver API | `sys/driver.h` | Completion-based: `push` an op with its input bytes, `wait`, `reap` completions, `take` an op's output, `notify` from any thread. The driver owns all memory the kernel touches, drivers are integer handles, and every call is safe at any arguments on any thread, so Rattle can take these functions as true axioms. Specified in [sys/CONTRACT.md](sys/CONTRACT.md); version 2.3. |
 | io_uring | `sys/uring.c` | Raw syscalls, no liburing. Opcodes map by table. An eventfd read in the ring lets other threads wake a parked worker. |
 | kqueue | `sys/kqueue.c` | macOS and FreeBSD. Completions emulated on readiness: each op tries its syscall at once and, if it would block, again when its fd's filter fires. |
 | IOCP | `sys/iocp.c` | Windows. One completion port for the process; a router thread reposts each completion to its driver's port. |
