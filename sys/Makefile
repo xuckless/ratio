@@ -5,6 +5,7 @@
 #   make fuzz             build driver_fuzz (clang) and run it for FUZZ_TIME seconds
 #   make prove            check common.c's contracts with Frama-C/WP (docs/DRIVER_PROOFS.md)
 #   make prove-vacuity    check that no proved function's requires is contradictory
+#   make genmc            model-check the lock-free code with GenMC, and its mutants
 #   make clean
 #
 # Sanitizers: make test OUT=build/san CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
@@ -99,10 +100,17 @@ prove: | $(OUT)
 prove-vacuity: | $(OUT)
 	proof/vacuity.sh $(OUT) $(FRAMA_C) -- $(PROVE_FCT)
 
+# GenMC v0.20.0 (docs/DRIVER_PROOFS.md, "Concurrency"): every RC11 execution of small harnesses
+# over the real common.c and uring.c, and a model of iocp.c's router; then each harness's
+# mutants must fail.
+GENMC ?= genmc
+genmc:
+	GENMC=$(GENMC) sh proof/genmc/check.sh
+
 $(OUT):
 	mkdir -p $@
 
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all test fuzz prove prove-vacuity clean
+.PHONY: all test fuzz prove prove-vacuity genmc clean

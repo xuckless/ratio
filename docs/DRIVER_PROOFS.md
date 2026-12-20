@@ -110,7 +110,7 @@ Each assumption is written in the code next to what it covers.
 
 | Assumption | Where | Why |
 |---|---|---|
-| Threads don't race: atomics are plain reads and writes | `sys/proof/proof.h` | WP has no concurrency model. The table lock, cross-thread notify, the returned-lease stack and IOCP's epochs are checked by TSan and `driver_test`; GenMC is the plan for them. |
+| Threads don't race: atomics are plain reads and writes | `sys/proof/proof.h` | WP has no concurrency model. The table lock, cross-thread notify, the returned-lease stack and IOCP's epochs are checked by TSan and `driver_test`, and model-checked with GenMC ([below](#concurrency-the-lock-free-code-under-genmc)). |
 | `take_returns` keeps `table_ok`, touching only the slot's return stack and its driver's lent table | contract in `common.c` | It takes the stack other threads push returned leases onto, by an atomic exchange. |
 | `pooled` and `unpool` keep `SHARED_OK` and give a buffer of the class's size | contracts in `common.c` | Their spare list is linked through the buffers' own first bytes, a cast WP's typed model refuses (removed in step 2 below). ASan and the fuzzer check them. |
 | `ratio_driver_take_msg` meets its contract | `common.c` | Its last 10 goals, about the copy and the message write, time out; step 3 below proves it. `ratio_driver_take` is proved on it. |
@@ -150,4 +150,76 @@ In the order it will be done:
 6. **An Eva pass** over `common.c` and `socket.c` for run-time errors in the functions WP doesn't reach.
 
 Not planned for WP: `uring.c`, `epoll.c`, `kqueue.c` and `iocp.c` talk to the kernel through structs that would need
-modelling first, and the concurrent parts are a model checker's (GenMC), not WP's.
+modelling first, and the concurrent parts are a model checker's (GenMC, [below](#concurrency-the-lock-free-code-under-genmc)), not WP's.
+
+## Concurrency: the lock-free code under GenMC
+
+WP proves sequential code; the driver also has code that other threads, or the kernel, run at the same time. [GenMC](https://github.com/MPI-SWS/genmc) checks that part: a stateless model checker for C11 that runs a small program in every execution its memory model allows, and reports failed asserts, races on plain memory, use after free and double free. It checks small bounded harnesses, not the unbounded driver, so what it shows is: no bug in any interleaving at these bounds.
+
+`make -C sys genmc` (`GENMC=` the binary) runs every harness, then every mutant, and fails if a harness finds an error or a mutant survives. About two minutes on one core.
+
+### Setup
+
+- GenMC **v0.20.0** (commit fab5bba), the latest release, built from source with LLVM 20.1.8 (`cmake -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR=/usr/lib64/llvm20/lib64/cmake/llvm`).
+- Memory model **RC11** (`--rc11`, GenMC's default), which is C11's with no out-of-thin-air values.
+- Flags pinned in `sys/proof/genmc/check.sh`: `--disable-estimation --disable-function-inliner -- -std=c11 -DRATIO_TEST_HOOKS -include cas.h`. GenMC's inliner never finishes on `uring.c` with `common.c`, so it is off for every harness.
+- `cas.h` makes the driver's weak CASes strong. GenMC explores a weak CAS's spurious failures, so a loop around one has endless executions. Making them strong is sound for these loops: each one retries with the value its CAS read, so a spurious failure only means a slower thread, an interleaving GenMC already explores.
+
+### What is checked
+
+The harnesses are in `sys/proof/genmc/`. Three of them `#include` the real `common.c` (and `uring.c`), so GenMC checks the code that ships, not a copy. `harness.h` swaps in an allocator: blocks of 64 bytes or less come from a pool that hands back the last freed block first, so a freed address is reused at once and an ABA would show, and freeing a block that isn't live fails. Larger blocks use GenMC's own malloc, where GenMC catches use after free.
+
+| Harness | Code | Threads and bounds | Checked in every execution | Executions |
+|---|---|---|---|---|
+| `returns.c` (2.4 lease return stack) | real `common.c`: `ratio_buf_return`, `take_returns`, `owned`, close | owner: two lent buffers, one owner call (drains the stack), close. Two threads give back three ids: buffer 0, buffer 1, then buffer 0 again (a double give-back racing the first) | each give-back gives 0 or -EBADF; a buffer is freed exactly when one of its give-backs gave 0, and never twice; one whose give-backs all gave -EBADF stays allocated (a LENT buffer at close); every stack node is freed (no lost id); `ratio_test_dropped_returns` counts exactly the extra give-backs; no races. Node addresses are reused straight away, so an ABA on the head is possible in the model | 20,100, 43 s |
+| `notify.c` (notify from another thread) | real `common.c`: `ratio_driver_notify`, open, close, `owned` | owner: open, look for the wake, close, open again (same slot, next generation). Notifier: write a message, notify the first handle twice | an owner that sees the wake sees the message written before the notify; notify never touches a closed driver (no use after free); a notify on the closed handle gives -EBADF and never wakes the driver that took its slot | 10 |
+| `ring.c` (io_uring ring indices) | real `uring.c` + `common.c`: `free_sqes`, `next_sqe`, `submit`, `reap`, open, wait, close | owner: three NOPs with waits and reaps over two SQEs and one CQE, so both rings wrap while ops are in flight. A kernel thread consumes SQEs (acquire `sq_tail`, release `sq_head`) and posts CQEs (acquire `cq_head`, release `cq_tail`) | no race on any SQE or CQE byte: the driver never fills an SQE the kernel may still read, and never reads a CQE before its tail store; the kernel gets each op once, as pushed; the owner reaps each completion once, with the kernel's result | 606 (+490 blocked) |
+| `routing.c` (IOCP router epoch) | **a model** of `iocp.c` (Windows only) | router: two completions of driver d, one batch each, either repost possibly failing onto d's `pending`. Owner: close d (NULL store, wait out an odd `routing`, drain the port and `pending`, free), then open e on the same entry | nothing touches d after it is freed; each record is freed exactly once, by close (posted or pending) or by the router (an orphan); e never gets d's records | 29 |
+
+The io_uring kernel thread runs beside the owner, as with SQPOLL, not only inside `io_uring_enter`: that is the least the driver may assume. The fake syscalls (`setup`, `register`, `enter`, `mmap`) are the harness's. Its CQ has one entry, smaller than a real kernel's, so the third CQE lands in a slot the owner may still be reading. The protocol is the same at any size.
+
+`routing.c` is a model, not the real code. `iocp.c`'s protocol is woven through Win32 calls (`GetQueuedCompletionStatusEx`, `PostQueuedCompletionStatus`, `SwitchToThread`), and pulling it out would add single-use helpers to a file that only CI's Windows job compiles. Instead each atomic step in the model is `iocp.c`'s, with the same ordering, and the model quotes that line in a `// iocp.c:` comment. `check.sh` fails if any quoted line is missing from `iocp.c`, so the model can't drift from the code without notice. The OS's ports are modelled as seq_cst stacks: a port is a kernel object, and posting and dequeuing are syscalls.
+
+### Mutants
+
+A harness that can't fail proves nothing. Each mutant below is a `sed` on a copy of the sources (`check.sh`, `mutant` lines). GenMC must report it, and an edit that matches nothing fails the run. All 17 are caught:
+
+| Harness | Mutant | GenMC reports |
+|---|---|---|
+| returns | `ratio_buf_return`'s CAS release → relaxed | race (the owner reads the node's id) |
+| returns | `take_returns`'s exchange acquire → relaxed | race |
+| returns | the give-back ignores CLOSED | assert (a node lost or followed past close) |
+| returns | close leaves the stack NULL instead of CLOSED | assert (a give-back gives 0, then nothing frees it) |
+| notify | notify without the table lock | race on the table slot |
+| notify | notify skips the generation check | assert (the stale handle wakes the new driver) |
+| notify | the model's eventfd add relaxed (the OS side, so the message check is live) | race on the message |
+| ring | `submit`'s `sq_tail` store release → relaxed | race on an SQE |
+| ring | `free_sqes`'s `sq_head` load acquire → relaxed | race (an SQE reused under the kernel) |
+| ring | `reap`'s `cq_tail` load acquire → relaxed | race on a CQE |
+| ring | `reap`'s `cq_head` store release → relaxed | race (the kernel overwrites a CQE being read) |
+| ring | `free_sqes` counts one SQE more than is free | assert (an unconsumed op overwritten) |
+| routing | the batch's odd add seq_cst → relaxed | use after free |
+| routing | close's NULL store seq_cst → release | use after free (store buffering: both sides need seq_cst) |
+| routing | close doesn't wait out the odd batch | use after free |
+| routing | the router skips the serial check | assert (e gets d's record) |
+| routing | the batch's even add seq_cst → relaxed | use after free |
+
+The first run caught a weak harness: `ring.c` had two CQEs, and the `cq_head` mutant survived, because the owner's next `sq_tail` store ordered its CQE reads before the kernel's next CQE anyway. With one CQE the kernel posts while the owner is still reaping, and the mutant is caught.
+
+### Results
+
+No bug was found: all four harnesses pass under RC11. Run once by hand under IMM (`--imm`, the hardware-level model), `returns.c`, `notify.c` and `routing.c` pass too (`returns.c` in 9 minutes), and `ring.c` ran out of its 10 minutes. IMM isn't part of `make genmc`.
+
+### What is not covered
+
+- **Bounds.** Two or three threads, two or three ids, two SQEs, one CQE, two router batches. Four give-backs instead of three would take most of an hour.
+- **`routing.c` is a model** of `iocp.c`, kept in step with it only through the quoted lines.
+- **The OS.** The kernel's side of io_uring, eventfd and IOCP ports are assumed to behave as the harnesses model them (acquire and release on the ring indices, seq_cst syscalls). The real `io_uring_enter` is a full barrier, which only adds ordering.
+- **Reopen during a give-back.** The window CONTRACT.md §6 describes, where a driver opens on the slot between a give-back's two reads, isn't in `returns.c`. Its outcome (the old id misses the new serials and is dropped) rests on serials, a sequential argument.
+- **The other backends' atomics.** `epoll.c`'s `chosen`, written once under the table lock, and kqueue's code, which has no lock-free part of its own.
+- **Liveness.** Executions where the kernel thread falls behind are dropped (`__VERIFIER_assume`), not failed: GenMC checks safety only. `close`'s wait for a batch to end is not shown to terminate.
+- **Weak CAS spurious failures** are left out (`cas.h`, see above).
+
+### CI
+
+The `genmc` job in `.github/workflows/driver.yml` builds GenMC v0.20.0 against Ubuntu's LLVM 19, caches the build keyed by tag and LLVM, and runs `make -C sys genmc`.

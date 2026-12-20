@@ -141,3 +141,28 @@ jobs:
       - name: Fuzz for 60 s (ASan + UBSan)
         timeout-minutes: 5
         run: make -C sys fuzz FUZZ_TIME=60
+
+  # GenMC (docs/DRIVER_PROOFS.md, "Concurrency"): the lock-free code under every RC11 execution of small
+  # harnesses, then the mutants each must catch. GenMC is built once per tag and LLVM, then cached.
+  genmc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GENMC_TAG: v0.20.0
+    steps:
+      - uses: actions/checkout@v5
+      - name: LLVM 19 and g++ 14
+        run: sudo apt-get update && sudo apt-get install -y llvm-19-dev clang-19 g++-14 libffi-dev zlib1g-dev libedit-dev
+      - uses: actions/cache@v4
+        id: genmc
+        with:
+          path: ~/genmc
+          key: genmc-${{ env.GENMC_TAG }}-llvm19-ubuntu-24.04
+      - name: Build GenMC
+        if: steps.genmc.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$GENMC_TAG" https://github.com/MPI-SWS/genmc ~/genmc
+          CXX=g++-14 cmake -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR=/usr/lib/llvm-19/lib/cmake/llvm -B ~/genmc/Release -S ~/genmc
+          cmake --build ~/genmc/Release -j4
+      - name: make genmc
+        run: make -C sys genmc GENMC=$HOME/genmc/Release/bin/genmc
