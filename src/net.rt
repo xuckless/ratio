@@ -17,6 +17,7 @@
 use std::io;
 
 use crate::op::Op;
+use crate::runtime;
 use crate::sys::{self, Lease};
 
 /// A socket address.
@@ -271,6 +272,18 @@ impl Listener {
     pub fn bind(addr: &SocketAddr) -> io::Result<Listener> {
         let fd = sys::check(sys::ratio_listen(&addr.encode(), 1024))?;
         Ok(Listener { fd: Fd(fd) })
+    }
+
+    /// Listens on TCP `addr` beside the other shards' listeners on it (SO_REUSEPORT), so the
+    /// kernel spreads connections over them, preferring, on Linux 6.1 and later, this worker's
+    /// CPU's own (SO_INCOMING_CPU) when the worker is pinned. Call it on each shard, from a
+    /// task pinned there (`spawn_on`), and serve what it accepts with `spawn_local`.
+    pub fn bind_shard(addr: &SocketAddr) -> io::Result<Listener> {
+        let listener = Listener { fd: Fd(sys::check(sys::ratio_listen_shared(&addr.encode(), 1024))?) };
+        if let Some(cpu) = runtime::cpu() {
+            sys::check(sys::ratio_set_option(listener.fd.0, sys::OPT_INCOMING_CPU, cpu))?;
+        }
+        Ok(listener)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

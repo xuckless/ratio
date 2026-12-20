@@ -621,6 +621,58 @@ fn a_roaming_task_from_a_shard_goes_where_its_row_says() {
 }
 
 #[test]
+fn shard_listeners_serve_each_connection_where_it_landed() {
+    // Each shard listens on one port with `bind_shard`, and serves what it accepts with a task
+    // pinned there. Clients connect from each shard in turn: a pinned shard's listener prefers
+    // connections handled on its own CPU (SO_INCOMING_CPU; on loopback, the client's), so each
+    // is served on the shard it came from; an unpinned one (fewer CPUs than shards) anywhere.
+    for (shards, pool) in [(1usize, 0usize), (2, 0), (4, 0), (2, 2)] {
+        let served = Builder::new().shards(shards).pool(pool).run(async move {
+            let port = TcpListener::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("probe").port().expect("port");
+            let at = SocketAddr::V4(LOCALHOST, port);
+            for shard in 0..shards {
+                let here = at.clone();
+                let listener = spawn_on(shard, async move { TcpListener::bind_shard(&here) }).await.expect("bind_shard");
+                drop(spawn_on(shard, async move {
+                    loop {
+                        let Ok(stream) = listener.accept().await else { return };
+                        let accepted = worker();
+                        drop(spawn_local(async move {
+                            let (read, _) = stream.read(vec![0u8; 1]).await;
+                            if read.is_err() {
+                                return;
+                            }
+                            let served = worker();
+                            let reply = vec![served.unwrap_or(255) as u8, (served == accepted) as u8];
+                            drop(stream.write_all(reply).await);
+                        }));
+                    }
+                }));
+            }
+            // (client's shard, whether it is pinned, the shard that served it, served where accepted)
+            let mut served = Vec::new();
+            for round in 0..32 {
+                let from = round % shards;
+                let to = at.clone();
+                served.push(spawn_on(from, async move {
+                    let client = TcpStream::connect(&to).await.expect("connect");
+                    let (sent, _) = client.write_all(vec![1u8]).await;
+                    sent.expect("send");
+                    let (read, reply) = client.read(vec![0u8; 2]).await;
+                    let whole = read.map(|count| count == 2).unwrap_or(false);
+                    (from, crate::runtime::cpu().is_some(), reply[0] as usize, whole && reply[1] == 1)
+                }).await);
+            }
+            served
+        });
+        for (from, pinned, shard, home) in &served {
+            let landed = !*pinned || shard == from;
+            assert!(*shard < shards && *home && landed, "shards {} pool {}: {:?}", shards, pool, served);
+        }
+    }
+}
+
+#[test]
 fn a_task_queued_behind_a_long_poll_is_stolen() {
     // (workers, children): the root spawns children that count themselves done, then spins
     // on the count without yielding. They wait on the root's queue, the last of them as its
