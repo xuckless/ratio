@@ -57,7 +57,7 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::lifecycle::{self, RingEvent, RingPhase, TimerPhase};
+use crate::lifecycle::{self, Home, Lane, RingEvent, RingPhase, Role, Row, TimerPhase};
 use crate::op;
 use crate::slab::Slab;
 use crate::steal;
@@ -168,6 +168,11 @@ struct Remote {
     notifier: OnceLock<Notifier>,
     /// `LOOKING` or `POLLING`.
     activity: AtomicU8,
+    /// Pinned tasks woken away from this worker, for it to run.
+    inbox: Queue<Queued>,
+    role: Role,
+    /// `lifecycle::row` of its role, fixed at the start.
+    row: Row,
 }
 
 impl Remote {
@@ -175,6 +180,9 @@ impl Remote {
     fn spare(&self) -> usize
         panics_only_if { ⊥ }
     {
+        if !self.row.lends {
+            return 0;
+        }
         let len = self.queue.len();
         len - steal::kept(len, self.activity.load(Ordering::Acquire) == POLLING)
     }
@@ -190,6 +198,8 @@ pub struct Shared {
     /// `idle.sleepers.len()`, stored under the lock after every change, so a waker that sees
     /// no sleeper needn't lock.
     sleeping: AtomicUsize,
+    /// Workers 0..shards are Shards (docs/HYBRID.md).
+    shards: usize,
 }
 
 #[derive(Drop)]
@@ -211,8 +221,14 @@ enum Search {
 #[derive(Drop)]
 struct Local {
     index: usize,
-    /// `shared.workers[index]`, looked up once.
+    /// `shared.workers[index]`, looked up once, and its row, which clauses can't reach through
+    /// the `Arc` (ISSUES.md 11).
     own: Arc<Remote>,
+    row: Row,
+    /// Pinned tasks ready to run here: only this thread touches them, so no lock.
+    pinned: RefCell<VecDeque<Queued>>,
+    /// The CPU this worker's thread is pinned to first, or a -errno if it isn't.
+    cpu: i32,
     shared: Arc<Shared>,
     driver: RefCell<Driver>,
     /// The ops this worker's ring holds, by the key in their `user_data`.
@@ -342,7 +358,8 @@ fn set_current(worker: Weak<Local>)
 }
 
 impl Shared {
-    /// Queues a task: on this thread's worker if it is one of ours, or else on the injector.
+    /// Queues a task in the lane `lifecycle::lane` gives it, and wakes a worker for it if
+    /// another could take it.
     pub fn schedule(&self, task: Queued)
         panics_only_if { ⊥ }
     {
@@ -351,27 +368,52 @@ impl Shared {
             Some(local) if core::ptr::eq(&*local.shared, self) => Some(&**local),
             _ => None,
         };
-        // Stealable: a task our queue can spare, or any task on the injector.
-        let stealable = match own {
-            Some(local) => match (local.reaping.get(), local.woken.try_borrow_mut()) {
-                // `poll_io` queues these, and wakes for them, once its completions are handled.
-                // Only it borrows `woken` otherwise, and not while `reaping`.
-                (true, Ok(mut woken)) => {
-                    woken.push_back(task);
-                    false
-                }
-                _ => {
-                    local.own.queue.push(task);
-                    local.own.spare() > 0
-                }
-            },
-            None => {
+        let here = match own {
+            Some(local) => Some(local.index),
+            None => None,
+        };
+        let keeps = match own {
+            Some(local) => local.row.keeps,
+            None => false,
+        };
+        let stealable = match (lifecycle::lane(task.home(), here, keeps), own) {
+            (Lane::Mail(worker), _) => {
+                self.mail(worker, task);
+                false
+            }
+            (Lane::Here, Some(local)) => local.ready(task, true),
+            (Lane::Queue, Some(local)) => local.ready(task, false),
+            // Off a worker `lane` gives neither Here nor Queue: the injector.
+            _ => {
                 self.injector.push(task);
                 true
             }
         };
         if stealable {
-            self.wake_one(own.map(|local| panics_only_if { ⊥ } { local.index }));
+            self.wake_one(here);
+        }
+    }
+
+    /// Gives pinned `task` to its home `worker`'s inbox, and notifies that worker if it sleeps.
+    fn mail(&self, worker: usize, task: Queued)
+        panics_only_if { ⊥ }
+    {
+        let Some(remote) = self.workers.get(worker) else {
+            // `spawn_on` checks its worker, so never; the injector keeps the task rather than drop it.
+            self.injector.push(task);
+            return;
+        };
+        remote.inbox.push(task);
+        // Pairs with the fence in `park`: we see its registration, or it sees its inbox.
+        atomic::fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let idle = self.idle.lock();
+        if idle.sleepers.iter().any(|index| panics_only_if { ⊥ } { *index == worker }) {
+            if let Some(notifier) = remote.notifier.get() {
+                notifier.notify();
+            }
         }
     }
 
@@ -388,11 +430,22 @@ impl Shared {
         if idle.searching > 0 {
             return;
         }
+        // The last sleeper that can take stealable work: its row steals or takes the injector.
         // A worker is a sleeper at most once. The caller is one while it parks, and is awake.
-        let picked = match idle.sleepers.last() {
-            Some(&last) if Some(last) == caller => idle.sleepers.len().checked_sub(2),
-            Some(_) => idle.sleepers.len().checked_sub(1),
-            None => None,
+        let mut at = idle.sleepers.len();
+        let picked = loop {
+            if at == 0 {
+                break None;
+            }
+            at -= 1;
+            let Some(&index) = idle.sleepers.get(at) else { break None };
+            let takes = match self.workers.get(index) {
+                Some(worker) => worker.row.steals || worker.row.injected,
+                None => false,
+            };
+            if takes && Some(index) != caller {
+                break Some(at);
+            }
         };
         let Some(at) = picked else { return };
         let index = idle.sleepers.swap_remove(at);
@@ -413,6 +466,39 @@ impl Shared {
 }
 
 impl Local {
+    /// Queues a task that runs here, pinned (`here`) or roaming. While `poll_io` handles
+    /// completions it waits in `woken`, which `poll_io` queues, and wakes for, once they are
+    /// handled; only `poll_io` borrows `woken` otherwise, and not while `reaping`. Says whether
+    /// another worker could take it now.
+    fn ready(&self, task: Queued, here: bool) -> bool
+        panics_only_if { ⊥ }
+    {
+        match (self.reaping.get(), self.woken.try_borrow_mut(), here) {
+            (true, Ok(mut woken), _) => {
+                woken.push_back(task);
+                false
+            }
+            (_, _, true) => {
+                self.pin(task);
+                false
+            }
+            _ => {
+                self.own.queue.push(task);
+                self.own.spare() > 0
+            }
+        }
+    }
+
+    /// Puts a pinned task of ours on our deque, or, were the deque borrowed, in our inbox.
+    fn pin(&self, task: Queued)
+        panics_only_if { ⊥ }
+    {
+        match self.pinned.try_borrow_mut() {
+            Ok(mut pinned) => pinned.push_back(task),
+            Err(_) => self.own.inbox.push(task),
+        }
+    }
+
     /// Puts remote submissions on the ring, waits for `min_complete` completions, and handles
     /// them. The task whose id is `first`, if they wake it, goes to the front of the queue
     /// (0: none; no task has that id). Gives how many ops it completed with ECANCELED.
@@ -459,30 +545,76 @@ impl Local {
             Some(at) => woken.remove(at),
             None => None,
         };
-        self.own.queue.append(front, &mut woken);
+        // Pinned ones to our deque, the rest to our queue; `front` first in whichever it joins.
+        let mut roaming = VecDeque::new();
+        while let Some(task) = woken.pop_front() {
+            match task.home() {
+                Home::Roaming => roaming.push_back(task),
+                Home::Pinned(_) => self.pin(task),
+            }
+        }
+        let front = match (front, self.pinned.try_borrow_mut()) {
+            (Some(task), Ok(mut pinned)) if task.home() != Home::Roaming => {
+                pinned.push_front(task);
+                None
+            }
+            (front, _) => front,
+        };
+        self.own.queue.append(front, &mut roaming);
         if self.own.spare() > 0 {
             self.shared.wake_one(Some(self.index));
         }
         cancelled
     }
 
+    /// The next task to run here: pinned ones first, then our queue, then the injector and
+    /// others' queues as our row allows. Every source passes the one check at the end, so a
+    /// pinned task runs only on its home, whatever queue it was found in.
     fn next_task(&self, fair: bool) -> Option<Queued>
+        ensures here { elim result [ Some it ↦ elim it [ | types.Pinned w ↦ w ≡ self.now.index | types.Roaming ↦ ⊤ ] | None ↦ ⊤ ] }
         panics_only_if { ⊥ }
     {
+        if self.own.inbox.len() > 0 {
+            if let Ok(mut pinned) = self.pinned.try_borrow_mut() {
+                let mut mail = self.own.inbox.drain();
+                pinned.append(&mut mail);
+            }
+        }
+        let injected = self.row.injected;
+        let pinned = || panics_only_if { ⊥ } {
+            match self.pinned.try_borrow_mut() {
+                Ok(mut pinned) => pinned.pop_front(),
+                Err(_) => None,
+            }
+        };
         let own = || panics_only_if { ⊥ } { self.own.queue.pop() };
-        let injected = || panics_only_if { ⊥ } { self.shared.injector.pop() };
+        let injected = || panics_only_if { ⊥ } { if injected { self.shared.injector.pop() } else { None } };
         let steal = || panics_only_if { ⊥ } { self.steal() };
-        if fair {
-            injected().or_else(own).or_else(steal)
+        let found = if fair {
+            injected().or_else(pinned).or_else(own).or_else(steal)
         } else {
-            own().or_else(injected).or_else(steal)
+            pinned().or_else(own).or_else(injected).or_else(steal)
+        };
+        let Some(task) = found else { return None };
+        match task.home() {
+            Home::Pinned(home) if home != self.index => {
+                self.shared.mail(home, task);
+                None
+            }
+            _ => Some(task),
         }
     }
 
-    /// Takes what the first queue after ours can spare, and runs from it.
+    /// Takes what the first queue after ours can spare, and runs from it: only a roaming
+    /// task, and only on a worker whose row steals.
     fn steal(&self) -> Option<Queued>
+        ensures roaming { elim result [ Some it ↦ it ≡ types.Roaming | None ↦ ⊤ ] }
+        ensures honours_row { self.now.row.steals ≡ false → result ≡ None }
         panics_only_if { ⊥ }
     {
+        if !self.row.steals {
+            return None;
+        }
         let count = self.shared.workers.len();
         if self.index >= count {
             return None;
@@ -500,23 +632,40 @@ impl Local {
                 stolen
             };
             if !stolen.is_empty() {
-                let mut own = self.own.queue.tasks.lock();
-                // `append`, not `extend`, whose panic clause asks about the iterator it is given.
-                own.append(&mut stolen);
-                let task = own.pop_front();
-                self.own.queue.len.store(own.len(), Ordering::Release);
-                return task;
+                let task = {
+                    let mut own = self.own.queue.tasks.lock();
+                    // `append`, not `extend`, whose panic clause asks about the iterator it is given.
+                    own.append(&mut stolen);
+                    let task = own.pop_front();
+                    self.own.queue.len.store(own.len(), Ordering::Release);
+                    task
+                };
+                // Only roaming tasks are ever on a run queue; a pinned one would go home.
+                return match task {
+                    Some(task) => match task.home() {
+                        Home::Roaming => Some(task),
+                        Home::Pinned(home) => {
+                            self.shared.mail(home, task);
+                            None
+                        }
+                    },
+                    None => None,
+                };
             }
         }
         None
     }
 
-    /// Work this worker could do without waiting: our queue is empty when we park, and
-    /// only we push on it.
+    /// Work this worker could do without waiting, beyond its own queue and deque, which are
+    /// empty when it parks and which only it fills: its submissions and inbox, and what its
+    /// row lets it take from the injector and other queues.
     fn has_work(&self) -> bool
         panics_only_if { ⊥ }
     {
-        self.own.submissions.len() > 0 || self.shared.stealable()
+        self.own.submissions.len() > 0
+            || self.own.inbox.len() > 0
+            || (self.row.injected && self.shared.injector.len() > 0)
+            || (self.row.steals && self.shared.workers.iter().any(|worker| panics_only_if { ⊥ } { worker.spare() > 0 }))
     }
 
     /// Stops counting as searching, having found a task, and passes the search on if
@@ -538,7 +687,11 @@ impl Local {
         // First, without the `Idle` lock: hand the ring what our tasks queued and take what
         // is done. Sends often complete at once, so this usually gives a task to run.
         self.poll_io(0, 0);
-        if self.own.queue.len() > 0 || self.has_work() {
+        let pinned = match self.pinned.try_borrow() {
+            Ok(pinned) => pinned.len(),
+            Err(_) => 1,
+        };
+        if pinned > 0 || self.own.queue.len() > 0 || self.has_work() {
             return search;
         }
         {
@@ -580,9 +733,19 @@ where
 {
     let driver = Driver::open(RING_ENTRIES).expect("ratio: can't open io_uring");
     own.notifier.set(driver.notifier()).ok();
+    let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    // A CPU past the process's allowed ones (more shards than CPUs) leaves the thread unpinned.
+    let cpu = match lifecycle::cpus(own.role, number(index), number(shared.shards)) {
+        Some((first, count)) => sys::ratio_pin_thread(first, count),
+        None => -sys::EPERM,
+    };
+    let row = own.row;
     let local = Rc::new(Local {
         index,
         own,
+        row,
+        pinned: RefCell::new(VecDeque::new()),
+        cpu,
         shared,
         driver: RefCell::new(driver),
         ops: RefCell::new(Slab::new()),
@@ -620,7 +783,7 @@ where
         }
         search = Search::Uncounted;
         let id = task.id();
-        task.run();
+        task.run(local.index);
         local.own.activity.store(LOOKING, Ordering::Release);
         // What the task submitted goes in now, and if it completes at once, the task runs next.
         if local.pushed.get() {
@@ -678,6 +841,7 @@ where
 /// Runs `future` on `workers` threads (the caller's among them) and returns its output once
 /// it is done. Each worker then cancels its ops in flight and reaps them, so its ring closes
 /// with nothing held (`Ending`), and tasks still running are dropped with each worker's state.
+/// Every worker is a Pool worker: they steal from each other (`Builder` for shards).
 pub fn run<T, F>(workers: usize, future: F) -> T
 where
     F: Future<Output = T> + Send + Drop + 'static,
@@ -692,19 +856,63 @@ where
     F: Future<Output = T> + Send + Drop + 'static,
     T: Send + Drop + 'static,
 {
+    start(0, workers, future)
+}
+
+/// A runtime's shape (docs/HYBRID.md): workers 0..shards are Shards, which run their pinned
+/// tasks on a CPU each and never steal, and the next `pool` are Pool workers, which steal.
+/// `shards(0)` is `run`'s runtime; `pool(0)` is thread per core.
+#[derive(Clone, Copy, Drop)]
+pub struct Builder {
+    shards: usize,
+    pool: usize,
+}
+
+impl Builder {
+    pub fn new() -> Builder {
+        Builder { shards: 0, pool: 0 }
+    }
+
+    pub fn shards(self, shards: usize) -> Builder {
+        Builder { shards, pool: self.pool }
+    }
+
+    pub fn pool(self, pool: usize) -> Builder {
+        Builder { shards: self.shards, pool }
+    }
+
+    /// `run` on this shape. With shards, worker 0 runs on a thread of its own too, so pinning
+    /// never touches the caller's thread.
+    pub fn run<T, F>(self, future: F) -> T
+    where
+        F: Future<Output = T> + Send + Drop + 'static,
+        T: Send + Drop + 'static,
+    {
+        start(self.shards, self.pool, future).0
+    }
+}
+
+fn start<T, F>(shards: usize, pool: usize, future: F) -> (T, Vec<Ending>)
+where
+    F: Future<Output = T> + Send + Drop + 'static,
+    T: Send + Drop + 'static,
+{
+    let remote = |role: Role| Arc::new(Remote {
+        queue: Queue::new(),
+        submissions: Queue::new(),
+        notifier: OnceLock::new(),
+        activity: AtomicU8::new(LOOKING),
+        inbox: Queue::new(),
+        role,
+        row: lifecycle::row(role, pool > 0),
+    });
     let shared = Arc::new(Shared {
         phase: AtomicU8::new(RUNNING),
         injector: Queue::new(),
-        workers: (0..workers)
-            .map(|_| Arc::new(Remote {
-                    queue: Queue::new(),
-                    submissions: Queue::new(),
-                    notifier: OnceLock::new(),
-                    activity: AtomicU8::new(LOOKING),
-                }))
-            .collect(),
+        workers: (0..shards).map(|_| remote(Role::Shard)).chain((0..pool).map(|_| remote(Role::Pool))).collect(),
         idle: Mutex::new(Idle { sleepers: Vec::new(), searching: 0 }),
         sleeping: AtomicUsize::new(0),
+        shards,
     });
     // Worker 0 is this thread. With no workers nothing could run the future: a caller's error.
     let Some(first) = shared.workers.first().cloned() else { panic!("ratio: a runtime needs a worker") };
@@ -723,7 +931,7 @@ where
             }
         }
     });
-    shared.injector.push(Queued::new(shared.clone(), root));
+    shared.injector.push(Queued::new(shared.clone(), root, Home::Roaming));
 
     let threads: Vec<_> = shared
         .workers
@@ -738,10 +946,12 @@ where
         .collect();
     // The phase moves on only after the output is in, so a running phase means no output
     // yet, without taking its lock on every turn of the loop.
-    let (output, ending) = work(0, first, shared.clone(), |shared: &Shared| match shared.phase.load(Ordering::Acquire) {
+    let root_shared = shared.clone();
+    let first_worker = move || work(0, first, root_shared, move |shared: &Shared| match shared.phase.load(Ordering::Acquire) {
         RUNNING => None,
         _ => output.lock().take(),
     });
+    let (output, ending) = if shards > 0 { std::thread::spawn(first_worker).join() } else { first_worker() };
     let mut endings = vec![ending];
     for thread in threads {
         endings.push(thread.join());
@@ -751,11 +961,11 @@ where
     drop(shared.injector.drain());
     for worker in &shared.workers {
         drop(worker.queue.drain());
+        drop(worker.inbox.drain());
     }
     (output, endings)
 }
 
-/// Spawns `future` onto the current runtime. Panics off a worker thread.
 /// A lease of `size` bytes from this worker's driver: EPERM off a worker, EBUSY while its
 /// driver is in use, ENOMEM.
 pub fn lease(size: usize) -> Result<sys::Lease, i32>
@@ -768,15 +978,82 @@ pub fn lease(size: usize) -> Result<sys::Lease, i32>
     driver.lease(size)
 }
 
+/// Spawns `future` onto the current runtime as a roaming task: any worker that steals may run
+/// it, and from a Shard beside a pool it goes to the pool. Panics off a worker thread.
 pub fn spawn<T, F>(future: F) -> JoinHandle<T>
+where
+    F: Future<Output = T> + Send + Drop + 'static,
+    T: Send + Drop + 'static,
+{
+    spawned(Home::Roaming, future)
+}
+
+/// Spawns `future` pinned to this worker: it runs only here and is never stolen. Panics off a
+/// worker thread.
+pub fn spawn_local<T, F>(future: F) -> JoinHandle<T>
+where
+    F: Future<Output = T> + Send + Drop + 'static,
+    T: Send + Drop + 'static,
+{
+    let home = worker().expect("ratio: spawn_local off a runtime worker");
+    spawned(Home::Pinned(home), future)
+}
+
+/// Spawns `future` pinned to worker `home`, through its inbox. Panics off a worker thread, or
+/// for a worker the runtime doesn't have.
+pub fn spawn_on<T, F>(home: usize, future: F) -> JoinHandle<T>
+where
+    F: Future<Output = T> + Send + Drop + 'static,
+    T: Send + Drop + 'static,
+{
+    spawned(Home::Pinned(home), future)
+}
+
+fn spawned<T, F>(home: Home, future: F) -> JoinHandle<T>
 where
     F: Future<Output = T> + Send + Drop + 'static,
     T: Send + Drop + 'static,
 {
     let (future, handle) = task::joined(future);
     let shared = try_current().0.as_ref().expect("ratio: spawn off a runtime worker").shared.clone();
-    shared.schedule(Queued::new(shared.clone(), future));
+    if let Home::Pinned(at) = home {
+        assert!(at < shared.workers.len(), "ratio: no worker {} to pin a task to", at);
+    }
+    shared.schedule(Queued::new(shared.clone(), future, home));
     handle
+}
+
+/// This thread's worker index, if it is a worker.
+pub fn worker() -> Option<usize>
+    panics_only_if { ⊥ }
+{
+    let current = try_current();
+    match &current.0 {
+        Some(local) => Some(local.index),
+        None => None,
+    }
+}
+
+/// How many Shards this thread's runtime has: workers 0 to `shards() - 1`. 0 off a worker.
+pub fn shards() -> usize
+    panics_only_if { ⊥ }
+{
+    let current = try_current();
+    match &current.0 {
+        Some(local) => local.shared.shards,
+        None => 0,
+    }
+}
+
+/// The CPU this thread's worker is pinned to first, if it is pinned.
+pub fn cpu() -> Option<i32>
+    panics_only_if { ⊥ }
+{
+    let current = try_current();
+    match &current.0 {
+        Some(local) if local.cpu >= 0 => Some(local.cpu),
+        _ => None,
+    }
 }
 
 /// Queues `op` on this worker's ring, with its input `data`, or with `lease` as its buffer,

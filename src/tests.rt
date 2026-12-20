@@ -15,10 +15,13 @@ use crate::wheel::{self, Timer, Wheel};
 use crate::fs::{File, OpenOptions};
 use crate::net::{Datagram, DgramMeta, Listener, SocketAddr, SocketOption, Stream, TcpListener, TcpStream};
 use crate::time::{sleep, timeout};
-use crate::{run, spawn, Lease};
+use crate::{run, spawn, spawn_local, spawn_on, worker, Builder, Lease};
 
 /// One worker runs everything without stealing; more steal and wake across threads.
 const WORKER_COUNTS: [usize; 3] = [1, 2, 8];
+
+/// Runtime shapes as (shards, pool): thread per core, work stealing, and hybrids.
+const SHAPES: [(usize, usize); 5] = [(1, 0), (4, 0), (0, 4), (2, 2), (3, 1)];
 
 const LOCALHOST: [u8; 4] = [127, 0, 0, 1];
 
@@ -538,6 +541,82 @@ fn wakes_across_workers_are_never_lost() {
             assert_eq!(done, tasks * rounds, "tasks {} workers {}", tasks, workers);
             assert!(elapsed < ms(5000), "tasks {} workers {}: {:?}", tasks, workers, elapsed);
         }
+    }
+}
+
+/// How many times a task pinned to `home` found itself elsewhere, across awaits of each
+/// kind: a sleep on its worker's wheel, a roaming task's handle (whose wake often comes from
+/// another worker, through the inbox), and a busy poll that leaves its queue to thieves.
+async fn strays(home: usize) -> usize {
+    let mut strays = 0;
+    for round in 0..20u64 {
+        strays += (worker() != Some(home)) as usize;
+        match round % 3 {
+            0 => sleep(ms(round % 2)).await,
+            1 => drop(spawn(async move { round }).await),
+            _ => {
+                let until = Instant::now() + Duration::from_micros(200);
+                while Instant::now() < until {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+    strays + (worker() != Some(home)) as usize
+}
+
+#[test]
+fn a_pinned_task_runs_only_on_its_home() {
+    // Every worker of every shape gets pinned tasks by `spawn_on`, each of which pins a child
+    // with `spawn_local`; none ever runs anywhere else.
+    for (shards, pool) in SHAPES {
+        let (strayed, seen) = Builder::new().shards(shards).pool(pool).run(async move {
+            let mut handles = Vec::new();
+            for home in 0..shards + pool {
+                for _ in 0..4 {
+                    handles.push(spawn_on(home, async move {
+                        let child = spawn_local(strays(home));
+                        strays(home).await + child.await
+                    }));
+                }
+            }
+            let mut strayed = 0;
+            for handle in handles {
+                strayed += handle.await;
+            }
+            (strayed, crate::shards())
+        });
+        assert_eq!((strayed, seen), (0, shards), "shards {} pool {}", shards, pool);
+    }
+}
+
+#[test]
+fn a_roaming_task_from_a_shard_goes_where_its_row_says() {
+    // (name, shards, pool, to the pool): beside a pool a shard's `spawn` runs there; with no
+    // pool it stays on the shard, which nobody steals from.
+    let rows: [(&str, usize, usize, bool); 4] = [
+        ("hybrid", 2, 2, true),
+        ("one pool worker", 3, 1, true),
+        ("thread per core", 2, 0, false),
+        ("one shard", 1, 0, false),
+    ];
+    for (name, shards, pool, to_pool) in rows {
+        let ran = Builder::new().shards(shards).pool(pool).run(async move {
+            spawn_on(0, async move {
+                let mut ran = Vec::new();
+                for _ in 0..50 {
+                    ran.push(spawn(async { worker() }).await);
+                }
+                ran
+            })
+            .await
+        });
+        let right = |at: &Option<usize>| match at {
+            Some(at) if to_pool => *at >= shards,
+            Some(at) => *at == 0,
+            None => false,
+        };
+        assert!(ran.iter().all(right), "{}: {:?}", name, ran);
     }
 }
 
@@ -1161,6 +1240,54 @@ fn every_task_transition_matches_its_row() {
         let got = next(from, event);
         assert_eq!(got, to, "row {}", i);
         assert_eq!(got.map(|got| queues(from, got)).unwrap_or(false), queued, "row {} queues", i);
+    }
+}
+
+#[test]
+fn every_lane_matches_its_row() {
+    use crate::lifecycle::{lane, Home, Lane};
+    // (home, the scheduling worker, its row keeps roaming tasks, lane)
+    let rows: [(Home, Option<usize>, bool, Lane); 10] = [
+        (Home::Pinned(1), Some(1), true, Lane::Here),
+        (Home::Pinned(1), Some(1), false, Lane::Here),
+        (Home::Pinned(1), Some(0), true, Lane::Mail(1)),
+        (Home::Pinned(1), Some(0), false, Lane::Mail(1)),
+        (Home::Pinned(1), None, true, Lane::Mail(1)),
+        (Home::Pinned(0), Some(1), true, Lane::Mail(0)),
+        (Home::Roaming, Some(0), true, Lane::Queue),
+        (Home::Roaming, Some(0), false, Lane::Injector),
+        (Home::Roaming, None, true, Lane::Injector),
+        (Home::Roaming, None, false, Lane::Injector),
+    ];
+    for (i, (home, here, keeps, want)) in rows.into_iter().enumerate() {
+        assert_eq!(lane(home, here, keeps), want, "row {}", i);
+    }
+}
+
+#[test]
+fn every_role_has_its_row() {
+    use crate::lifecycle::{cpus, row, Role, Row};
+    let row_of = |steals, lends, keeps, injected| Row { steals, lends, keeps, injected };
+    // (role, the runtime has a pool, steals, lends, keeps, injected)
+    let rows: [(Role, bool, Row); 4] = [
+        (Role::Pool, true, row_of(true, true, true, true)),
+        (Role::Pool, false, row_of(true, true, true, true)),
+        (Role::Shard, true, row_of(false, false, false, false)),
+        (Role::Shard, false, row_of(false, false, true, true)),
+    ];
+    for (i, (role, pools, want)) in rows.into_iter().enumerate() {
+        assert_eq!(row(role, pools), want, "row {}", i);
+    }
+    // (role, index, shards, the CPUs it pins to)
+    let pins: [(Role, u32, u32, Option<(u32, u32)>); 5] = [
+        (Role::Shard, 0, 2, Some((0, 1))),
+        (Role::Shard, 1, 2, Some((1, 1))),
+        (Role::Pool, 2, 2, Some((2, 0))),
+        (Role::Pool, 0, 0, None),
+        (Role::Pool, 3, 0, None),
+    ];
+    for (i, (role, index, shards, want)) in pins.into_iter().enumerate() {
+        assert_eq!(cpus(role, index, shards), want, "pin row {}", i);
     }
 }
 

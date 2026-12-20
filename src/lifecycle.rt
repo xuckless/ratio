@@ -82,6 +82,111 @@ pub fn queues(from: State, to: State) -> bool
     }
 }
 
+/// Where a task may run: on any worker, which may steal it, or only on one (docs/HYBRID.md).
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum Home {
+    Roaming,
+    Pinned(usize),
+}
+
+/// Where a task that becomes runnable is queued.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum Lane {
+    /// Its home worker's own deque, which only that worker's thread touches.
+    Here,
+    /// The scheduling worker's run queue.
+    Queue,
+    Injector,
+    /// That worker's inbox: a pinned task woken away from its home.
+    Mail(usize),
+}
+
+/// home × the worker scheduling it (if any) × whether that worker's row keeps roaming tasks →
+/// the lane. `Shared::schedule` queues every task by this, and nowhere else.
+#[total]
+pub fn lane(home: Home, here: Option<usize>, keeps: bool) -> Lane
+    // A pinned task goes only to its home: straight into its deque there, else by mail.
+    ensures pinned_stays_home {
+        elim home [
+            | types.Pinned w ↦ (result ≡ types.Here × here ≡ Some w) ⊎ result ≡ types.Mail w
+            | types.Roaming ↦ result ≡ types.Queue ⊎ result ≡ types.Injector
+        ]
+    }
+    // A roaming task stays with a worker that keeps them; any other sends it to the injector.
+    ensures roaming_kept { home ≡ types.Roaming → here ≢ None → keeps ≡ true → result ≡ types.Queue }
+    ensures roaming_sent { home ≡ types.Roaming → (here ≡ None ⊎ keeps ≡ false) → result ≡ types.Injector }
+{
+    match (home, here) {
+        (Home::Pinned(w), Some(at)) if w == at => Lane::Here,
+        (Home::Pinned(w), _) => Lane::Mail(w),
+        (Home::Roaming, Some(_)) if keeps => Lane::Queue,
+        (Home::Roaming, _) => Lane::Injector,
+    }
+}
+
+/// A worker's role (docs/HYBRID.md, "Roles").
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum Role {
+    /// Runs its pinned tasks; never steals, and is never stolen from.
+    Shard,
+    /// Steals roaming tasks, and is stolen from.
+    Pool,
+}
+
+/// What a role does. Each field is one capability that the runtime reads where it acts.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct Row {
+    /// It takes from others' run queues.
+    pub steals: bool,
+    /// Others take from its run queue.
+    pub lends: bool,
+    /// Roaming tasks it spawns or wakes stay on its run queue (else the injector).
+    pub keeps: bool,
+    /// It takes from the injector.
+    pub injected: bool,
+}
+
+/// role × whether the runtime has any Pool worker → its row. Every difference between roles is
+/// a field here: add a field or a row, never a branch on the role elsewhere.
+#[total]
+pub fn row(role: Role, pools: bool) -> Row
+    ensures pool {
+        role ≡ types.Pool →
+            (result.steals ≡ true) × (result.lends ≡ true) × (result.keeps ≡ true) × (result.injected ≡ true)
+    }
+    // With a pool, a shard sends roaming work there and takes none of it.
+    ensures shard_beside_pool {
+        role ≡ types.Shard → pools ≡ true →
+            (result.steals ≡ false) × (result.lends ≡ false) × (result.keeps ≡ false) × (result.injected ≡ false)
+    }
+    // With none, shards share the injector and keep what they spawn, still unstolen.
+    ensures shard_alone {
+        role ≡ types.Shard → pools ≡ false →
+            (result.steals ≡ false) × (result.lends ≡ false) × (result.keeps ≡ true) × (result.injected ≡ true)
+    }
+{
+    match (role, pools) {
+        (Role::Pool, _) => Row { steals: true, lends: true, keeps: true, injected: true },
+        (Role::Shard, true) => Row { steals: false, lends: false, keeps: false, injected: false },
+        (Role::Shard, false) => Row { steals: false, lends: false, keeps: true, injected: true },
+    }
+}
+
+/// Which of the process's allowed CPUs (`sys::ratio_pin_thread`'s first and count, count 0 for
+/// all the rest) worker `index` of `role` pins to, when `shards` of the workers are Shards:
+/// shard i to the i'th, the pool to those the shards left. With no shards nothing is pinned.
+#[total]
+pub fn cpus(role: Role, index: u32, shards: u32) -> Option<(u32, u32)>
+    ensures shard_owns_one { role ≡ types.Shard → result ≡ Some (index, 1) }
+    ensures pool_keeps_off { role ≡ types.Pool → elim result [ Some it ↦ (it.0 ≡ shards) × (it.1 ≡ 0) | None ↦ shards ≡ 0 ] }
+{
+    match (role, shards) {
+        (Role::Shard, _) => Some((index, 1)),
+        (Role::Pool, 0) => None,
+        (Role::Pool, _) => Some((shards, 0)),
+    }
+}
+
 /// Where an op is. `op::State` carries each phase's data.
 #[derive(Clone, Copy, Drop)]
 pub enum OpPhase {

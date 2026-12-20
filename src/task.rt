@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::{Arc, KeyedMutex};
 use std::task::{Context, Poll, Waker};
 
-use crate::lifecycle::{self, Event, State};
+use crate::lifecycle::{self, Event, Home, State};
 use crate::runtime::Shared;
 use crate::sync::oneshot;
 
@@ -115,37 +115,51 @@ impl Lifecycle {
 pub struct Task {
     life: Arc<KeyedMutex<Lifecycle>>,
     shared: Arc<Shared>,
+    home: Home,
 }
 
 /// The handle that wakers hold.
 #[derive(Clone, Drop)]
 pub struct TaskRef(Arc<Task>);
 
-/// A task in a run queue, with the turn that lets one worker start it. `life` is the task's
-/// own: a clause can't reach it through `Task` (ISSUES.md 11).
+/// A task in a run queue, with the turn that lets one worker start it. `life` and `home` are
+/// the task's own: a clause can't reach them through `Task` (ISSUES.md 11).
 #[derive(Drop)]
 pub struct Queued {
     task: TaskRef,
     life: Arc<KeyedMutex<Lifecycle>>,
     turn: Half,
+    home: Home,
     ghost queued: { (turn.name ≡ life.first.inside.name) × (specs.count turn % 3 ≡ 1) },
 }
 
-/// Its turn matters only inside `run`, so contracts outside see nothing of it.
+/// Contracts outside see where it may run; its turn matters only inside `run`.
 impl Model for Queued {
-    ghost Value = { Unit };
-    ghost Queued = { λ _ _ _. tt };
-    ghost any = { tt };
+    ghost { from Rattle.ratio.types use lifecycle-Home as Home };
+
+    ghost Value = { Home };
+    ghost Queued = { λ _ _ _ home. home };
+    ghost any = { types.Roaming };
 }
 
 impl Queued {
     /// A task that starts out scheduled; the caller queues it.
-    pub fn new(shared: Arc<Shared>, future: BoxFuture) -> Queued {
+    pub fn new(shared: Arc<Shared>, future: BoxFuture, home: Home) -> Queued
+        ensures { result ≡ home }
+    {
         let (mut inside, mut turn) = Half::pair();
         turn.advance(&mut inside);
         let life = Arc::new(KeyedMutex::new(Lifecycle { state: State::Scheduled, future: Some(future), inside, spare: None }));
-        let task = TaskRef(Arc::new(Task { life: life.clone(), shared }));
-        Queued { task, life, turn }
+        let task = TaskRef(Arc::new(Task { life: life.clone(), shared, home }));
+        Queued { task, life, turn, home }
+    }
+
+    /// Where it may run.
+    pub fn home(&self) -> Home
+        ensures { result ≡ self.now }
+        panics_only_if { ⊥ }
+    {
+        self.home
     }
 
     /// Its task's `Task::id`, which no other live task has.
@@ -155,9 +169,12 @@ impl Queued {
         Arc::as_ptr(&self.task.0) as usize
     }
 
-    /// Polls the future once. Only a worker that took the task from a queue can.
-    pub fn run(self) {
-        let Queued { task, life, turn } = self;
+    /// Polls the future once, on worker `at`. Only a worker that took the task from a queue
+    /// can, and a pinned task only on its home.
+    pub fn run(self, at: usize)
+        requires { elim self [ | types.Pinned w ↦ w ≡ at | types.Roaming ↦ ⊤ ] }
+    {
+        let Queued { task, life, turn, home } = self;
         let (turn, future) = life.with(move |it|
             requires { (turn.name ≡ it.old.inside.name) × (specs.count turn % 3 ≡ 1) }
             ensures key { it.new.inside.name ≡ it.old.inside.name }
@@ -188,7 +205,7 @@ impl Queued {
         { it.pend(turn, future) });
         if let Some(turn) = again {
             let shared = task.0.shared.clone();
-            shared.schedule(Queued { task, life, turn });
+            shared.schedule(Queued { task, life, turn, home });
         }
     }
 }
@@ -205,7 +222,7 @@ impl std::task::Task for TaskRef {
             }
         { it.wake() });
         if let Some(turn) = woken {
-            self.0.shared.schedule(Queued { task: self.clone(), life: self.0.life.clone(), turn });
+            self.0.shared.schedule(Queued { task: self.clone(), life: self.0.life.clone(), turn, home: self.0.home });
         }
     }
 
