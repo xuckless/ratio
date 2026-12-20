@@ -222,4 +222,4 @@ No bug was found: all four harnesses pass under RC11. Run once by hand under IMM
 
 ### CI
 
-The `genmc` job in `.github/workflows/driver.yml` builds GenMC v0.20.0 against LLVM 20 from apt.llvm.org, caches the build keyed by tag and LLVM, and runs `make -C sys genmc`. GenMC's `CMakeLists.txt` unsets `LLVM_DIR`, so `CMAKE_PREFIX_PATH` is what picks the LLVM; without it the build finds the runner's LLVM 18, which GenMC doesn't support.
+The `genmc` job in `.github/workflows/driver.yml` builds GenMC v0.20.0 against Ubuntu 26.04's LLVM 20 (26.04 for kernel headers that know io_uring's 6.10 names), caches the build keyed by tag and LLVM, and runs `make -C sys genmc`. GenMC's `CMakeLists.txt` unsets `LLVM_DIR`, so `CMAKE_PREFIX_PATH` is what picks the LLVM; without it the build finds the runner's default LLVM.
