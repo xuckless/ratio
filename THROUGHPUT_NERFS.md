@@ -38,6 +38,7 @@ Groups: **M** memory safety, **C** correctness or liveness, **P** provability on
 | [26](#26-no-zero-copy-send) | N | No zero-copy send (`SEND_ZC`) | A buffer is never reused while the kernel holds it | on the bare ring −35–53% CPU per MB with 64 KB sends, but −13% MB/s at 64 connections, unusable at 16 KB (measured) | **Reversible (driver 2.1, `RATIO_SEND_ZC`)**; through the driver on loopback it cost +2–11% CPU per MB |
 | [27](#27-timer-slack) | L | Timer slack: wake 50 µs past the earliest deadline | Buys CPU: timers due close together share one wake-up | `sleep` p50 lateness 21–61 µs against 8–16 µs with none; with none, 1.2–3.3× the CPU per timer op (measured) | `SLACK = 0` |
 | [28](#28-epoll-backend-completions-emulated-on-readiness) | C | epoll backend: completions emulated on readiness, an fd armed one-shot per op that would block | Same contract where io_uring is refused (Docker's seccomp, `io_uring_disabled`); a reused fd number never left unarmed | user cycles per MB ×2 on the driver echo, total CPU per MB within ±1% of io_uring (measured) | Edge-triggered, registered once per fd, if every close is seen |
+| [29](#29-datagram-metadata-ops-copy-and-carry-a-512-byte-head) | M | SENDMSG and RECVMSG copy their payload and carry a 512-byte head | The kernel reads its `msghdr`, address and control messages only from driver memory; no OS `cmsg` in bindings | a copy per op and a size class up; at 1200-byte GSO bursts 0.09 ms CPU per MB in all (not split out) | A lent buffer with room for the head, as #3's leases |
 
 ## How to read the costs
 
@@ -366,6 +367,14 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `sys/epoll.c` `watch`, `arm`, `ready`.
 - **To reverse:** register each fd once, edge-triggered for both directions, and drop the arm per op; it needs every close of a watched fd to be seen (ratio's own CLOSE is; `ratio_close` and `close(2)` aren't), or a reused number can hang. Must hold: an op that would block is never left without a wake.
 - **In other languages:** mio and tokio register once, edge-triggered, and own every close of a registered fd through their types.
+
+### 29. Datagram metadata ops copy and carry a 512-byte head
+
+- **What:** `RATIO_SENDMSG` and `RATIO_RECVMSG` (driver 2.3) copy their payload into and out of a driver buffer, as #3 did before leases, behind a 512-byte head: the OS `sockaddr`, the `msghdr` and `iovec`, and 240 bytes of control messages (GSO segment, TOS, packet info). The caller passes and gets a portable `struct ratio_dgram`, which push and take translate.
+- **Protects against:** the kernel reading a `msghdr`, address or control message from memory the caller freed or moved; and every binding building OS `cmsg`s by hand (CONTRACT.md §8, "Datagram metadata").
+- **Cost:** a copy per op, the head's 512 bytes moving a 1200-byte datagram up a size class, and a translation per op. Not measured apart: at 1200-byte datagrams the whole path costs 0.09 ms CPU per MB with GSO or GRO, 0.9 ms without (`bench/README.md`, "QUIC-sized datagrams"); the per-datagram UDP path dominates.
+- **Where:** `sys/common.c` `push`, `write_msg`; `sys/socket.c` `to_control`, `from_control`.
+- **To reverse:** let a lent buffer carry a head in front of its payload, so GSO bursts go out of and GRO buffers land in caller-visible memory with no copy. Must hold: the head stays driver-owned while the kernel holds the op.
 
 ## The account
 

@@ -35,7 +35,7 @@
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATIO_DRIVER_VERSION_MAJOR 2
-#define RATIO_DRIVER_VERSION_MINOR 2
+#define RATIO_DRIVER_VERSION_MINOR 3
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -64,7 +64,9 @@
     X(ENOSYS, 38)                  \
     X(ETIME, 62)                   \
     X(ENOTSOCK, 88)                \
+    X(EDESTADDRREQ, 89)            \
     X(EMSGSIZE, 90)                \
+    X(ENOPROTOOPT, 92)             \
     X(EOPNOTSUPP, 95)              \
     X(EAFNOSUPPORT, 97)            \
     X(EADDRINUSE, 98)              \
@@ -114,13 +116,19 @@ enum ratio_opcode {
                          // the pages it is a plain SEND, and take_msg says RATIO_MSG_COPIED
     RATIO_RECV_DGRAM = 14, // fd, len: RECV of one datagram on a datagram socket; take_msg says if
                            // it was cut (RATIO_MSG_TRUNC), with no sender. Not for stream sockets
-    RATIO_OPCODES = 15,
+    RATIO_SENDMSG = 15,  // fd, data (the bytes, then a struct ratio_dgram: destination, GSO segment, TOS,
+                         // source address); one datagram, or with a segment many (2.3)
+    RATIO_RECVMSG = 16,  // fd, len; output, and a struct ratio_dgram for take_msg: sender, GRO segment,
+                         // TOS, local address, truncation (2.3)
+    RATIO_OPCODES = 17,
 };
 
 // The most bytes one op may carry in or out. SENDTO and RECVFROM carry 256 fewer: the
 // driver keeps the peer's address beside their bytes.
 #define RATIO_MAX_DATA (64u << 20)
 #define RATIO_MAX_DATAGRAM (RATIO_MAX_DATA - 256u)
+// SENDMSG and RECVMSG carry 512 fewer: the driver keeps the address and the control messages.
+#define RATIO_MAX_DATAGRAM_MSG (RATIO_MAX_DATA - 512u)
 
 // A socket address, the same on every OS: the driver converts it to and from the OS's
 // sockaddr, so no sockaddr layout reaches a binding. Addresses cross the ABI as bytes
@@ -141,7 +149,8 @@ struct ratio_addr {
     uint8_t bytes[RATIO_PATH_MAX];
 };
 
-// What take_msg gives of a RECVFROM, RECV_DGRAM or SEND_ZC besides its bytes.
+// What take_msg gives of a RECVFROM, RECV_DGRAM or SEND_ZC besides its bytes (a RECVMSG: a
+// struct ratio_dgram, below).
 #define RATIO_MSG_TRUNC 1u  // the datagram was longer than the op's len: the rest is lost
 #define RATIO_MSG_COPIED 2u // a SEND_ZC the OS sent from a copy: it couldn't pin the pages
                             // ([uring] -ENOMEM past RLIMIT_MEMLOCK), or has no zero copy
@@ -149,6 +158,23 @@ struct ratio_msg {
     struct ratio_addr from; // the sender; family RATIO_AF_NONE if unnamed, the op failed, or not a RECVFROM
     uint32_t flags;         // RATIO_MSG_*
     uint32_t reserved;      // 0
+};
+
+// A datagram's metadata (2.3), what SENDMSG reads after its bytes and take_msg gives of a RECVMSG
+// (CONTRACT.md §8, "Datagram metadata"). Its first 128 bytes are a struct ratio_msg.
+struct ratio_dgram {
+    struct ratio_addr peer;  // SENDMSG: the destination, family NONE for a connected socket's peer;
+                             // RECVMSG: the sender
+    uint32_t flags;          // RECVMSG: RATIO_MSG_TRUNC; SENDMSG: ignored
+    uint32_t segment;        // SENDMSG: GSO, the bytes are datagrams of `segment` bytes, the last may be
+                             // shorter; 0 or at least the bytes: one datagram. RECVMSG: GRO, the bytes are
+                             // datagrams of `segment` bytes coalesced (RATIO_OPT_GRO); 0: one datagram
+    struct ratio_addr local; // SENDMSG: the source address (INET or INET6; port ignored), family NONE: the
+                             // OS picks. RECVMSG: the address the datagram was sent to (RATIO_OPT_PKTINFO)
+    uint32_t tos;            // the IPv4 TOS or IPv6 traffic class byte; ECN is its low 2 bits. SENDMSG:
+                             // 0 sends the socket's own; RECVMSG: needs RATIO_OPT_RECV_TOS
+    uint32_t ifindex;        // SENDMSG: the interface to send from, 0: any; RECVMSG: the one it came
+                             // in on (RATIO_OPT_PKTINFO)
 };
 
 // Socket types for the helpers.
@@ -219,7 +245,8 @@ uint64_t ratio_clock_ns(void);
 
 // take, also giving a RECVFROM's sender and flags: for a RECVFROM, RECV_DGRAM or SEND_ZC, if `msg_len`
 // is at least sizeof(struct ratio_msg), writes one struct ratio_msg to `msg` (all zero if the op
-// failed; only a RECVFROM's names a sender). For any other op `msg` is left alone. take(d, u, out, n) is
+// failed; only a RECVFROM's names a sender); for a RECVMSG, if it is at least sizeof(struct
+// ratio_dgram), one struct ratio_dgram. For any other op `msg` is left alone. take(d, u, out, n) is
 // take_msg(d, u, out, n, NULL, 0).
 int ratio_driver_take_msg(int64_t driver, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len);
 
@@ -316,6 +343,18 @@ int ratio_local_addr(int32_t fd, void *addr, size_t addr_len);
 // IPv4 TCP shorthands: `ip` and `port` in host byte order.
 int ratio_tcp_listen(uint32_t ip, uint16_t port, int32_t backlog);
 int ratio_tcp_socket(void);
+// Socket options for ratio_set_option (2.3), the same on every OS: each names the IPv4 or the
+// IPv6 option by the socket's family. -EOPNOTSUPP where the OS has none (CONTRACT.md §9).
+enum ratio_option {
+    RATIO_OPT_GRO = 1,      // UDP_GRO: RECVMSG may coalesce datagrams (Linux)
+    RATIO_OPT_RECV_TOS = 2, // IP_RECVTOS, IPV6_RECVTCLASS: RECVMSG gives each datagram's TOS (ECN)
+    RATIO_OPT_PKTINFO = 3,  // IP_PKTINFO, IPV6_RECVPKTINFO: RECVMSG gives its local address
+    RATIO_OPT_TOS = 4,      // IP_TOS, IPV6_TCLASS: the TOS of every datagram sent
+    RATIO_OPT_RCVBUF = 5,   // SO_RCVBUF, in bytes
+    RATIO_OPT_SNDBUF = 6,   // SO_SNDBUF, in bytes
+};
+// Sets option `option` of socket `fd` to `value`. 0 or -RATIO_E*: -EINVAL for an unknown option.
+int ratio_set_option(int32_t fd, uint32_t option, int32_t value);
 // The port a socket is bound to, or -RATIO_E*.
 int ratio_local_port(int32_t fd);
 // close(2), except it refuses with -EBADF an fd that a live driver owns. Returns 0 or -RATIO_E*.

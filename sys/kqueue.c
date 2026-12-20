@@ -40,6 +40,8 @@ static const short FILTER[RATIO_OPCODES] = {
     [RATIO_RECVFROM] = EVFILT_READ,
     [RATIO_SEND_ZC] = EVFILT_WRITE,
     [RATIO_RECV_DGRAM] = EVFILT_READ,
+    [RATIO_SENDMSG] = EVFILT_WRITE,
+    [RATIO_RECVMSG] = EVFILT_READ,
 };
 
 // SEND never raises SIGPIPE: FreeBSD has MSG_NOSIGNAL; macOS sets SO_NOSIGPIPE first.
@@ -74,7 +76,7 @@ struct op {
     uint32_t opcode;
     uint32_t next;  // the next op in its fd's list, or in the free list
     uintptr_t seq;  // moves on at each use of the record, so a timer's event names one use
-    uint32_t msg_flags; // RECVFROM, RECV_DGRAM: RATIO_MSG_TRUNC, for reaped
+    uint32_t msg_flags; // RECVFROM, RECV_DGRAM, RECVMSG: RATIO_MSG_TRUNC, for reaped
     enum phase phase;
 };
 
@@ -279,27 +281,35 @@ static int32_t attempt(struct ratio_driver *d, uint32_t i, const struct kevent *
     // SEND_ZC is SEND: a readiness API has no zero-copy send to wait on.
     case RATIO_SEND:
     case RATIO_SEND_ZC:
-    case RATIO_SENDTO: {
+    case RATIO_SENDTO:
+    case RATIO_SENDMSG: {
 #ifdef SO_NOSIGPIPE
         int on = 1;
         if (!ev) setsockopt(o->fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
 #endif
-        if (o->opcode != RATIO_SENDTO) return result(send(o->fd, o->bytes, o->len, SEND_FLAGS), EAGAIN);
+        if (o->opcode != RATIO_SENDTO && o->opcode != RATIO_SENDMSG) return result(send(o->fd, o->bytes, o->len, SEND_FLAGS), EAGAIN);
+        // A SENDMSG names no destination for the connected peer, and its control messages.
         struct head *h = (struct head *)o->bytes;
-        struct iovec iov = {o->bytes + sizeof *h, o->len};
-        struct msghdr m = {.msg_name = h->addr, .msg_namelen = (socklen_t)h->addr_len, .msg_iov = &iov, .msg_iovlen = 1};
+        struct mhead *mh = o->opcode == RATIO_SENDMSG ? (struct mhead *)o->bytes : NULL;
+        struct iovec iov = {o->bytes + OPCODES[o->opcode].head, o->len};
+        struct msghdr m = {.msg_name = h->addr_len ? h->addr : NULL, .msg_namelen = (socklen_t)h->addr_len, .msg_iov = &iov, .msg_iovlen = 1,
+                           .msg_control = mh && mh->control_len ? mh->control : NULL, .msg_controllen = mh ? mh->control_len : 0};
         return result(sendmsg(o->fd, &m, SEND_FLAGS), EAGAIN);
     }
-    // One datagram: a RECVFROM's sender goes to its head and either's truncation to the op at
-    // once, since the call is done here. A RECV_DGRAM asks for no sender.
+    // One datagram: a RECVFROM's sender, a RECVMSG's control messages and either's truncation go
+    // to the op at once, since the call is done here. A RECV_DGRAM asks for no sender.
     case RATIO_RECVFROM:
-    case RATIO_RECV_DGRAM: {
-        int from = o->opcode == RATIO_RECVFROM;
-        struct head *h = from ? (struct head *)o->bytes : NULL;
-        struct iovec iov = {o->bytes + (from ? sizeof *h : 0), o->len};
-        struct msghdr m = {.msg_name = from ? h->addr : NULL, .msg_namelen = from ? sizeof h->addr : 0, .msg_iov = &iov, .msg_iovlen = 1};
+    case RATIO_RECV_DGRAM:
+    case RATIO_RECVMSG: {
+        uint32_t head = OPCODES[o->opcode].head;
+        struct head *h = head ? (struct head *)o->bytes : NULL;
+        struct mhead *mh = head == sizeof *mh ? (struct mhead *)o->bytes : NULL;
+        struct iovec iov = {o->bytes + head, o->len};
+        struct msghdr m = {.msg_name = h ? h->addr : NULL, .msg_namelen = h ? sizeof h->addr : 0, .msg_iov = &iov, .msg_iovlen = 1,
+                           .msg_control = mh ? mh->control : NULL, .msg_controllen = mh ? CONTROL : 0};
         ssize_t n = recvmsg(o->fd, &m, MSG_DONTWAIT);
-        if (from) h->addr_len = n < 0 ? 0 : (int32_t)m.msg_namelen;
+        if (h) h->addr_len = n < 0 ? 0 : (int32_t)m.msg_namelen;
+        if (mh && n >= 0) mh->control_len = (uint32_t)m.msg_controllen;
         o->msg_flags = n >= 0 && (m.msg_flags & MSG_TRUNC) ? RATIO_MSG_TRUNC : 0;
         return result(n, EAGAIN);
     }

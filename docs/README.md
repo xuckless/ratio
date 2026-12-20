@@ -15,14 +15,14 @@ facts live in one place each; the others link to them.
 
 | Doc | Covers |
 |---|---|
-| [sys/CONTRACT.md](../sys/CONTRACT.md) | The specification every backend meets and every binding relies on: threads, buffer ownership, lent buffers, opcodes, errors, completion, cancel, close, and how kqueue and IOCP emulate io_uring |
+| [sys/CONTRACT.md](../sys/CONTRACT.md) | The specification every backend meets and every binding relies on: threads, buffer ownership, lent buffers, opcodes, datagram metadata (GSO, GRO, ECN, local addresses), errors, completion, cancel, close, and how epoll, kqueue and IOCP emulate io_uring |
 | [C_DRIVERS.md](C_DRIVERS.md) | A survey of liburing, libuv, libxev, libevent, Seastar, nginx and others, against ratio's driver, and what it could borrow |
 
 ## Performance
 
 | Doc | Covers |
 |---|---|
-| [bench/README.md](../bench/README.md) | Echo benchmarks against epoll, tokio and monoio, with per-connection fairness; leases; the Rust dialect; every experiment, kept or not, and how to reproduce it |
+| [bench/README.md](../bench/README.md) | Echo benchmarks against epoll, tokio and monoio, with per-connection fairness; leases; the Rust dialect; QUIC-sized datagrams (single, batched, GSO/GRO); every experiment, kept or not, and how to reproduce it |
 | [bench/PROFILE.md](../bench/PROFILE.md) | Where the CPU goes, newest first: multishot receive, the fair gap split, the kernel's share and softirq time, the user-cycle profiles |
 | [ALGORITHMS.md](ALGORITHMS.md) | Recent work that could speed ratio up (2022–2026), ranked, each with its status |
 

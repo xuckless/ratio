@@ -115,6 +115,8 @@ Kernel bypass: user-space TCP (F-Stack ports FreeBSD's) with an epoll/kqueue-lik
 4. **CLOSE as a hard-linked cancel-all-on-fd then close**, which `proxy.c` does as separate cancel and shutdown+close SQEs [V].
 5. **ACCEPT never waits**, around the cancelled-accept wakeup bug none of the others works around [V, `CONTRACT.md` §8; ISSUES.md].
 6. **Truncation never silent** for datagrams on every OS, including Windows' `STATUS_BUFFER_OVERFLOW` [V, CONTRACT.md].
+7. **Datagram metadata in one portable struct** (driver 2.3): GSO and GRO, the TOS (ECN) and each datagram's local address and interface, through `RATIO_SENDMSG`/`RECVMSG` and `struct ratio_dgram`, and socket options through `ratio_set_option`; a binding never builds a `cmsg`. On epoll, neighbouring datagram ops go to the kernel in one `sendmmsg` or `recvmmsg`. [CONTRACT.md §8; bench/README.md, "QUIC-sized datagrams"].
+8. **Opcode probing at open**: `IORING_REGISTER_PROBE` for every opcode used, falling back to epoll on a kernel short of one.
 
 ## 4. What the fastest ones do that ratio doesn't
 

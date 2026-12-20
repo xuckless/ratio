@@ -97,7 +97,9 @@ static const struct {
     {WSAEINPROGRESS, RATIO_EINPROGRESS},
     {WSAEALREADY, RATIO_EALREADY},
     {WSAENOTSOCK, RATIO_ENOTSOCK},
+    {WSAEDESTADDRREQ, RATIO_EDESTADDRREQ},
     {WSAEMSGSIZE, RATIO_EMSGSIZE},
+    {WSAENOPROTOOPT, RATIO_ENOPROTOOPT},
     {WSAEOPNOTSUPP, RATIO_EOPNOTSUPP},
     {WSAEAFNOSUPPORT, RATIO_EAFNOSUPPORT},
     {WSAEADDRINUSE, RATIO_EADDRINUSE},
@@ -147,6 +149,8 @@ static const int32_t AT_END[RATIO_OPCODES] = {
     [RATIO_RECVFROM] = 0,
     [RATIO_SEND_ZC] = END_FAILS,
     [RATIO_RECV_DGRAM] = 0,
+    [RATIO_SENDMSG] = END_FAILS,
+    [RATIO_RECVMSG] = 0,
 };
 
 // The most queued ops a driver takes, as io_uring's limit.
@@ -621,7 +625,7 @@ static int32_t started(uint32_t opcode, NTSTATUS status) {
 // STATUS_BUFFER_OVERFLOW, and its packet comes as any warning's does.
 static int32_t wsa_started(uint32_t opcode, int ok) {
     int e = ok ? 0 : WSAGetLastError();
-    int datagram = opcode == RATIO_RECVFROM || opcode == RATIO_RECV_DGRAM;
+    int datagram = opcode == RATIO_RECVFROM || opcode == RATIO_RECV_DGRAM || opcode == RATIO_RECVMSG;
     return ok || e == WSA_IO_PENDING || (e == WSAEMSGSIZE && datagram) ? STARTED : failed(opcode, (DWORD)e);
 }
 
@@ -689,16 +693,20 @@ static int32_t overlap(struct io *io, int32_t fd, uint64_t offset) {
         return wsa_started(io->opcode, (sends ? WSASend(s, &io->buf, 1, NULL, 0, &io->ov, NULL)
                                               : WSARecv(s, &io->buf, 1, NULL, &io->flags, &io->ov, NULL)) == 0);
     }
+    // SENDMSG and RECVMSG are SENDTO and RECVFROM: to_control refused any metadata at push, and
+    // a SENDMSG to a connected socket's peer names none.
     case RATIO_SENDTO:
-    case RATIO_RECVFROM: {
+    case RATIO_RECVFROM:
+    case RATIO_SENDMSG:
+    case RATIO_RECVMSG: {
         // The head's sockaddr and its length stay put until the packet comes.
         struct head *head = (struct head *)io->bytes;
         if ((r = bind_port(h))) return r;
-        io->buf = (WSABUF){(ULONG)io->len, (char *)io->bytes + sizeof *head};
-        struct sockaddr *addr = (struct sockaddr *)head->addr;
-        return wsa_started(io->opcode, (io->opcode == RATIO_SENDTO
-                                            ? WSASendTo(s, &io->buf, 1, NULL, 0, addr, head->addr_len, &io->ov, NULL)
-                                            : WSARecvFrom(s, &io->buf, 1, NULL, &io->flags, addr, (INT *)&head->addr_len, &io->ov, NULL)) == 0);
+        io->buf = (WSABUF){(ULONG)io->len, (char *)io->bytes + OPCODES[io->opcode].head};
+        struct sockaddr *addr = head->addr_len ? (struct sockaddr *)head->addr : NULL;
+        int sends = io->opcode == RATIO_SENDTO || io->opcode == RATIO_SENDMSG;
+        return wsa_started(io->opcode, (sends ? WSASendTo(s, &io->buf, 1, NULL, 0, addr, head->addr_len, &io->ov, NULL)
+                                              : WSARecvFrom(s, &io->buf, 1, NULL, &io->flags, addr, (INT *)&head->addr_len, &io->ov, NULL)) == 0);
     }
     case RATIO_CONNECT: {
         if ((r = bind_port(h))) return r;
@@ -753,6 +761,7 @@ static int32_t outcome(struct io *io, DWORD bytes) {
     }
     case RATIO_RECVFROM:
     case RATIO_RECV_DGRAM:
+    case RATIO_RECVMSG:
         // A datagram longer than the buffer ends with NT's warning, its head received.
         io->msg_flags = status == STATUS_BUFFER_OVERFLOW ? RATIO_MSG_TRUNC : 0;
         return (int32_t)bytes;

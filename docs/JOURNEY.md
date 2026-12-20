@@ -123,6 +123,18 @@ then slept to the exact earliest deadline rather than the next millisecond, whic
   MB: the emulation's extra syscalls weigh what io_uring's kernel path does ([bench/README.md](../bench/README.md);
   [THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md), 28).
 
+## 12. Datagrams for QUIC (20th)
+
+- **Driver 2.3: SENDMSG and RECVMSG** with a portable `struct ratio_dgram`: GSO and GRO on Linux, the TOS (ECN) and
+  each datagram's local address and interface both ways, `ratio_set_option` for the socket options. Every backend
+  meets the contract: kqueue carries the TOS and addresses but refuses GSO, IOCP refuses all metadata, each with a
+  documented -EOPNOTSUPP. With 1200-byte datagrams on one core, GSO sends 16× the datagrams of one SENDMSG each at a
+  tenth of the CPU per MB, and GRO receives 3.9× ([bench/README.md](../bench/README.md), "QUIC-sized datagrams").
+- **Batches without a batch opcode.** The ABI already batches (push N, wait once): on io_uring that is one enter for
+  N SQEs, all a sendmmsg-style op would be. The epoll backend gives neighbouring datagram ops to the kernel in one
+  `sendmmsg` or `recvmmsg`.
+- **An old kernel falls back to epoll at open**, found by probing io_uring's opcodes, instead of failing ACCEPT later.
+
 ## In progress
 
 - **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too: see

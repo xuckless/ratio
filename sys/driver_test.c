@@ -25,7 +25,7 @@ static int failures;
     } while (0)
 
 // One op with its data: `in` is copied by push, and `out` receives take's copy, `msg`
-// (if not NULL) take_msg's. A `lent` call goes through a lent buffer instead: `in` written
+// (if not NULL) take_msg's, or `dgram` a RECVMSG's. A `lent` call goes through a lent buffer instead: `in` written
 // into it and push_buf, or room for op.len; then take_buf_msg, its bytes copied to `out`.
 struct call {
     struct ratio_op op;
@@ -35,6 +35,7 @@ struct call {
     size_t out_len;
     struct ratio_msg *msg;
     int lent;
+    struct ratio_dgram *dgram;
 };
 
 // Pushes the calls (users 1 .. n; 0 takes no data), waits until each has completed, takes
@@ -62,7 +63,9 @@ static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t 
             size_t size;
             results[k] = done[i].result;
             if (!calls[k].lent) {
-                taken[k] = ratio_driver_take_msg(d, done[i].user, calls[k].out, calls[k].out_len, calls[k].msg, sizeof *calls[k].msg);
+                void *msg = calls[k].dgram ? (void *)calls[k].dgram : (void *)calls[k].msg;
+                size_t msg_len = calls[k].dgram ? sizeof *calls[k].dgram : sizeof *calls[k].msg;
+                taken[k] = ratio_driver_take_msg(d, done[i].user, calls[k].out, calls[k].out_len, msg, msg_len);
                 continue;
             }
             taken[k] = ratio_driver_take_buf_msg(d, done[i].user, &id, &ptr, &size, calls[k].msg, sizeof *calls[k].msg);
@@ -135,7 +138,7 @@ static void single_ops(int64_t d) {
     memset(secret, 'S', sizeof secret);
     for (size_t i = 0; i < sizeof SINGLE / sizeof *SINGLE; i++) {
         memset(buffer, 0, sizeof buffer);
-        struct call call = {SINGLE[i].op, SINGLE[i].in, SINGLE[i].in_len, buffer, sizeof buffer, NULL, 0};
+        struct call call = {SINGLE[i].op, SINGLE[i].in, SINGLE[i].in_len, buffer, sizeof buffer, NULL, 0, NULL};
         if (call.op.opcode == RATIO_WRITE && call.op.fd == 0) call.op.fd = pipe_fds[1];
         if (call.op.opcode == RATIO_READ && call.op.fd == 0) call.op.fd = pipe_fds[0];
         int32_t result = 1 << 30, taken = 1 << 30;
@@ -594,6 +597,187 @@ static void datagrams(int64_t d) {
         for (int k = 0; k < 2; k++) CHECK("close a datagram socket", ratio_close(fds[k]), 0);
         for (int k = 0; k < 2; k++) if (at[k].family == RATIO_AF_UNIX) t_unlink((const char *)at[k].bytes);
     }
+}
+
+// What each OS can do with a datagram's metadata (CONTRACT.md §8, "Datagram metadata"): GSO
+// and GRO on Linux alone; the TOS and the local address everywhere but Windows, whose SENDMSG
+// and RECVMSG carry none. A send the OS can't make is refused at push.
+#ifdef __linux__
+#define GSO(ok) (ok)
+#else
+#define GSO(ok) (-RATIO_EOPNOTSUPP)
+#endif
+#ifdef _WIN32
+#define META(ok) (-RATIO_EOPNOTSUPP)
+#else
+#define META(ok) (ok)
+#endif
+
+// SENDMSG and RECVMSG on UDP and UDP over IPv6: two bound sockets, `a` sending to `b`. The rows
+// run in order on each family: options set on b, sends with their metadata and what b's
+// RECVMSG gets of each, GSO without GRO and with it, truncation, a connected socket. Then
+// four receives and four sends in one wait, and a RECVMSG cancelled with nothing to receive.
+static void datagram_meta(int64_t d) {
+    enum act { OPT, SEND, RECV, CONNECT };
+    static const struct {
+        const char *name;
+        enum act act;
+        uint32_t option;   // OPT: the option set to 1 on b
+        const char *bytes; // SEND: what a sends; RECV: what b gets
+        size_t len;        // SEND: its length; RECV: the op's len
+        uint32_t segment;  // SEND: the GSO segment; RECV: the GRO segment b gets
+        uint32_t tos;      // SEND: the TOS sent; RECV: the TOS b gets, with RATIO_OPT_RECV_TOS on
+        int source;        // SEND: from a's own address
+        int32_t result;    // OPT: set_option's; SEND: push's if negative, else the op's; RECV: the
+                           // op's, the row skipped if negative (nothing was sent)
+        uint32_t flags;    // RECV: the dgram's flags
+    } rows[] = {
+        {"recv_tos on", OPT, RATIO_OPT_RECV_TOS, NULL, 0, 0, 0, 0, META(0), 0},
+        {"pktinfo on", OPT, RATIO_OPT_PKTINFO, NULL, 0, 0, 0, 0, META(0), 0},
+        {"a plain datagram", SEND, 0, "hello", 5, 0, 0, 0, 5, 0},
+        {"arrives with its sender and local address", RECV, 0, "hello", 64, 0, 0, 0, 5, 0},
+        {"a datagram with ECT(0)", SEND, 0, "ecn", 3, 0, 2, 0, META(3), 0},
+        {"arrives with its TOS", RECV, 0, "ecn", 64, 0, 2, 0, META(3), 0},
+        {"a datagram from a source address", SEND, 0, "src", 3, 0, 0, 1, META(3), 0},
+        {"arrives from it", RECV, 0, "src", 64, 0, 0, 0, META(3), 0},
+        {"one datagram, within its segment", SEND, 0, "whole", 5, 8, 0, 0, 5, 0},
+        {"arrives whole", RECV, 0, "whole", 64, 0, 0, 0, 5, 0},
+        {"GSO: four datagrams in one send", SEND, 0, "aaaabbbbccccdd", 14, 4, 0, 0, GSO(14), 0},
+        {"without GRO: the first alone", RECV, 0, "aaaa", 64, 0, 0, 0, GSO(4), 0},
+        {"the second", RECV, 0, "bbbb", 64, 0, 0, 0, GSO(4), 0},
+        {"the third", RECV, 0, "cccc", 64, 0, 0, 0, GSO(4), 0},
+        {"the short last", RECV, 0, "dd", 64, 0, 0, 0, GSO(2), 0},
+        {"gro on", OPT, RATIO_OPT_GRO, NULL, 0, 0, 0, 0, GSO(0), 0},
+        {"GSO again", SEND, 0, "aaaabbbbccccdd", 14, 4, 0, 0, GSO(14), 0},
+        {"with GRO: one buffer and its segment", RECV, 0, "aaaabbbbccccdd", 64, 4, 0, 0, GSO(14), 0},
+        {"a long datagram", SEND, 0, "0123456789", 10, 0, 0, 0, 10, 0},
+        {"cut, and flagged", RECV, 0, "0123", 4, 0, 0, 0, 4, RATIO_MSG_TRUNC},
+        {"connect a to b", CONNECT, 0, NULL, 0, 0, 0, 0, 0, 0},
+        {"to the connected peer, named by none", SEND, 0, "peer", 4, 0, 0, 0, 4, 0},
+        {"arrives", RECV, 0, "peer", 64, 0, 0, 0, 4, 0},
+    };
+    static const struct {
+        const char *name;
+        uint16_t family;
+    } families[] = {{"udp", RATIO_AF_INET}, {"udp6", RATIO_AF_INET6}};
+    static const uint8_t ZERO[RATIO_PATH_MAX];
+    for (size_t f = 0; f < sizeof families / sizeof *families; f++) {
+        struct ratio_addr at[2] = {address(families[f].family, NULL), address(families[f].family, NULL)};
+        int fds[2];
+        for (int k = 0; k < 2; k++) fds[k] = ratio_bind_datagram(&at[k], sizeof at[k]);
+        if (missing(families[f].name, fds[0])) continue;
+        for (int k = 0; k < 2; k++) CHECK("bound address", ratio_local_addr(fds[k], &at[k], sizeof at[k]), 0);
+        int on[RATIO_OPT_SNDBUF + 1] = {0}, connected = 0;
+        for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+            char name[96];
+            snprintf(name, sizeof name, "%s, %s", families[f].name, rows[i].name);
+            int receives = rows[i].act == RECV;
+            if (rows[i].act == OPT) {
+                int r = ratio_set_option(fds[1], rows[i].option, 1);
+                CHECK(name, r, rows[i].result);
+                on[rows[i].option] = r == 0;
+                continue;
+            }
+            if (rows[i].act == CONNECT) {
+                CHECK(name, ratio_connect_datagram(fds[0], &at[1], sizeof at[1]), 0);
+                connected = 1;
+                continue;
+            }
+            if (receives && rows[i].result < 0) continue;
+            uint8_t in[64 + sizeof(struct ratio_dgram)], out[64] = {0};
+            struct ratio_dgram meta = {.peer = at[1], .segment = rows[i].segment, .tos = rows[i].tos}, got;
+            if (connected) meta.peer.family = RATIO_AF_NONE;
+            if (rows[i].source) meta.local = at[0];
+            if (!receives) memcpy(in, rows[i].bytes, rows[i].len);
+            if (!receives) memcpy(in + rows[i].len, &meta, sizeof meta);
+            memset(&got, 0xff, sizeof got);
+            struct call call = {.op = {.fd = fds[receives], .opcode = receives ? RATIO_RECVMSG : RATIO_SENDMSG, .len = rows[i].len},
+                                .in = receives ? NULL : in, .in_len = receives ? 0 : rows[i].len + sizeof meta,
+                                .out = out, .out_len = sizeof out, .dgram = &got};
+            if (!receives && rows[i].result < 0) {
+                struct ratio_op op = {.user = 1, .opcode = RATIO_SENDMSG, .fd = fds[0]};
+                CHECK(name, ratio_driver_push(d, &op, call.in, call.in_len), rows[i].result);
+                continue;
+            }
+            int32_t result = 1 << 30, taken = 1 << 30;
+            run(d, &call, 1, &result, &taken);
+            CHECK(name, result, rows[i].result);
+            if (!receives) continue;
+            CHECK(name, taken, rows[i].result);
+            CHECK(name, memcmp(out, rows[i].bytes, strlen(rows[i].bytes)), 0);
+            CHECK(name, got.flags, rows[i].flags);
+            CHECK(name, got.segment, rows[i].segment);
+            CHECK(name, same_addr(&got.peer, &at[0]), 1);
+            CHECK(name, got.tos, on[RATIO_OPT_RECV_TOS] ? rows[i].tos : 0);
+            // The local address: b's own (with no port), and on Linux the interface it came in on.
+            CHECK(name, got.local.family, on[RATIO_OPT_PKTINFO] ? families[f].family : RATIO_AF_NONE);
+            CHECK(name, memcmp(got.local.bytes, on[RATIO_OPT_PKTINFO] ? at[1].bytes : ZERO, sizeof ZERO), 0);
+#ifdef __linux__
+            CHECK(name, got.ifindex != 0, 1);
+#endif
+        }
+        // Four receives, then four sends, pushed together: the receives wait, then each gets one
+        // datagram, whole ([epoll] one recvmmsg once the socket is readable, one sendmmsg).
+        enum { N = 4 }; // 2N fill the driver's queue of 8
+        struct call calls[2 * N];
+        uint8_t ins[N][4 + sizeof(struct ratio_dgram)], outs[N][8];
+        struct ratio_dgram metas[N], meta = {.peer = at[1]};
+        int32_t results[2 * N], taken[2 * N];
+        for (int k = 0; k < N; k++) {
+            memcpy(ins[k], "dg", 2);
+            ins[k][2] = (uint8_t)('0' + k);
+            ins[k][3] = '!';
+            memcpy(ins[k] + 4, &meta, sizeof meta);
+            calls[k] = (struct call){.op = {.opcode = RATIO_RECVMSG, .fd = fds[1], .len = 8}, .out = outs[k], .out_len = 8, .dgram = &metas[k]};
+            calls[N + k] = (struct call){.op = {.opcode = RATIO_SENDMSG, .fd = fds[0]}, .in = ins[k], .in_len = sizeof ins[k]};
+        }
+        run(d, calls, 2 * N, results, taken);
+        unsigned seen = 0;
+        for (int k = 0; k < N; k++) {
+            CHECK("a batch of sends", results[N + k], 4);
+            CHECK("a batch of receives", results[k], 4);
+            CHECK("a batch of receives", memcmp(outs[k], "dg", 2) == 0 && outs[k][3] == '!' && outs[k][2] >= '0' && outs[k][2] < '0' + N, 1);
+            CHECK("a batch of receives: the sender", same_addr(&metas[k].peer, &at[0]), 1);
+            seen |= 1u << (outs[k][2] - '0');
+        }
+        CHECK("a batch of receives: each once", seen, (1u << N) - 1);
+        // Nothing to receive: the RECVMSG waits until cancelled, then gives no metadata.
+        struct ratio_dgram none;
+        memset(&none, 0xff, sizeof none);
+        struct call cancel[2] = {
+            {.op = {.opcode = RATIO_RECVMSG, .fd = fds[1], .len = 8}, .dgram = &none},
+            {.op = {.opcode = RATIO_CANCEL, .addr = 1}},
+        };
+        run(d, cancel, 2, results, taken);
+        CHECK("cancelled recvmsg", results[0], -RATIO_ECANCELED);
+        CHECK("cancelled recvmsg: all zero", memcmp(&none, &(struct ratio_dgram){0}, sizeof none), 0);
+        for (int k = 0; k < 2; k++) CHECK("close a datagram socket", ratio_close(fds[k]), 0);
+    }
+    // Refused: at push, before any socket; options on what can't take them.
+    static uint8_t big[70000 + sizeof(struct ratio_dgram)];
+    static const struct {
+        const char *name;
+        struct ratio_dgram meta;
+        size_t payload;
+        int want;
+    } bad[] = {
+        {"sendmsg to an unknown family", {.peer = {.family = 99}}, 3, -RATIO_EAFNOSUPPORT},
+        {"sendmsg from a Unix address", {.peer = {.family = RATIO_AF_INET}, .local = {.family = RATIO_AF_UNIX}}, 3, META(-RATIO_EINVAL)},
+        {"sendmsg with a TOS above a byte", {.peer = {.family = RATIO_AF_INET}, .tos = 256}, 3, META(-RATIO_EINVAL)},
+        {"sendmsg with a GSO segment above 65535", {.peer = {.family = RATIO_AF_INET}, .segment = 65536}, 70000, GSO(-RATIO_EINVAL)},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        memcpy(big + bad[i].payload, &bad[i].meta, sizeof bad[i].meta);
+        struct ratio_op op = {.user = 1, .opcode = RATIO_SENDMSG, .fd = pipe_fds[1]};
+        CHECK(bad[i].name, ratio_driver_push(d, &op, big, bad[i].payload + sizeof bad[i].meta), bad[i].want);
+    }
+    struct ratio_op op = {.user = 1, .opcode = RATIO_SENDMSG, .fd = pipe_fds[1]};
+    CHECK("sendmsg with no room for its metadata", ratio_driver_push(d, &op, big, sizeof(struct ratio_dgram) - 1), -RATIO_EINVAL);
+    op = (struct ratio_op){.user = 1, .opcode = RATIO_RECVMSG, .len = RATIO_MAX_DATAGRAM_MSG + 1};
+    CHECK("recvmsg too large", ratio_driver_push(d, &op, NULL, 0), -RATIO_EINVAL);
+    CHECK("no option 0", ratio_set_option(pipe_fds[1], 0, 1), -RATIO_EINVAL);
+    CHECK("no option past the last", ratio_set_option(pipe_fds[1], RATIO_OPT_SNDBUF + 1, 1), -RATIO_EINVAL);
+    CHECK("an option on a pipe", ratio_set_option(pipe_fds[1], RATIO_OPT_RCVBUF, 1 << 16), -RATIO_ENOTSOCK);
 }
 
 // Stream sockets of each family: listen, CONNECT, ACCEPT, a round trip, and the addresses.
@@ -1364,7 +1548,41 @@ static void close_races_router(void) {
 // rely on these, and other backends skip them, epoll too.
 #ifdef __linux__
 #ifdef RATIO_TEST_HOOKS
-extern int ratio_test_no_min_wait;
+#include <sys/wait.h>
+extern int ratio_test_no_min_wait, ratio_test_probe_fails;
+void ratio_test_unchoose(void);
+
+// A kernel short of an opcode the driver needs (the probe at open, made to fail by a test hook):
+// with io_uring forced, open gives -ENOSYS; unforced, the driver falls back to epoll, whose
+// eventpoll fd it opens, and runs. In a child, which chooses its backend anew.
+static void probe_falls_back(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        __atomic_store_n(&ratio_test_probe_fails, 1, __ATOMIC_RELAXED);
+        setenv("RATIO_BACKEND", "uring", 1);
+        ratio_test_unchoose();
+        CHECK("forced io_uring without its opcodes", ratio_driver_open(8), -RATIO_ENOSYS);
+        unsetenv("RATIO_BACKEND");
+        ratio_test_unchoose();
+        int64_t d;
+        int fds[4], n = open_with_fds(&d, fds), epoll = 0;
+        for (int k = 0; k < n; k++) {
+            char path[64], link[64] = {0};
+            snprintf(path, sizeof path, "/proc/self/fd/%d", fds[k]);
+            epoll |= readlink(path, link, sizeof link - 1) > 0 && strstr(link, "eventpoll") != NULL;
+        }
+        CHECK("falls back to epoll", epoll, 1);
+        struct call nop = {.op = {.opcode = RATIO_NOP}};
+        int32_t result = 1, taken;
+        run(d, &nop, 1, &result, &taken);
+        CHECK("epoll runs after the fallback", result, 0);
+        CHECK("close after the fallback", ratio_driver_close(d), 0);
+        _exit(failures != 0);
+    }
+    int status = 1;
+    waitpid(child, &status, 0);
+    CHECK("the fallback child", WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+}
 #endif
 // Each row opens a driver with `entries`, fills its queue until push refuses, and waits
 // once with nothing to wait for: the queue is the submission ring, `entries` rounded up to
@@ -1426,6 +1644,7 @@ static void uring_only(void) {
     __atomic_store_n(&ratio_test_no_min_wait, 0, __ATOMIC_RELAXED);
     gathers(d, fallback, 1);
     ratio_driver_close(d);
+    probe_falls_back();
 #else
     (void)fallback;
 #endif
@@ -1505,6 +1724,7 @@ int main(void) {
     streams(d);
     pending_connect(d);
     datagrams(d);
+    datagram_meta(d);
     bad_addresses(d);
     close_cuts_off(d);
     lent_buffers(d);

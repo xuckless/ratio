@@ -53,6 +53,11 @@ The whole server, with a zero-copy variant over a `Lease`, is [examples/echo](ex
 - **Zero copy when you want it.** A `Lease` is a buffer the driver lent: reads land in it and writes go from it, on
   two narrow axioms ([stage 6](docs/VERIFICATION.md)).
 - **TCP, UDP and Unix sockets** over IPv4, IPv6 or a path, and `sleep` and `timeout` on a timing wheel per worker.
+- **Datagrams for QUIC.** The driver (2.3) sends many datagrams in one GSO call and receives GRO's coalesced
+  buffers, carries the ECN bits and each datagram's local address both ways, and on epoll hands neighbouring datagram
+  ops to the kernel in one `sendmmsg` or `recvmmsg`: 1200-byte datagrams at 6.6 M/s sent and 7.0 M/s received on one
+  core ([bench/README.md](bench/README.md), "QUIC-sized datagrams"). In C for now (`examples/dgram_echo`); the
+  Rattle API is next.
 - **Ordinary Rust, too.** Rattle reads a `.rs` file as Rust. One client source builds with both rustc and Rattle,
   and the echo server runs from a `.rs` root.
 - **An honest account.** Benchmarks against epoll, tokio and monoio with per-connection fairness, every deliberate
@@ -121,7 +126,7 @@ above a fair plain epoll loop ([bench/README.md](bench/README.md), "The driver's
 
 ## Build and run
 
-You need Linux 6.10 or later (for `IORING_ACCEPT_DONTWAIT`; tested on 7.3), a C compiler,
+You need Linux 6.10 or later for io_uring (for `IORING_ACCEPT_DONTWAIT`; tested on 7.3; an older kernel runs on epoll), a C compiler,
 [Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel`, and the Rattle compiler built from source:
 
 ```sh
@@ -138,6 +143,7 @@ bazel test //:driver_test             # the C driver, alone
 bazel test //:ratio_test              # the runtime
 bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007; add `lease` for zero copy
 bazel run //examples/udp_echo -- 7007 # then: nc -u 127.0.0.1 7007
+bazel run //examples/dgram_echo -- 7007 # the same in C on the driver: GRO, GSO, ECN, local addresses
 ```
 
 The Rattle runtime targets x86-64 Linux only (`#![targets("x86_64-linux")]`), since that is Rattle's only target

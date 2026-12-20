@@ -6,6 +6,7 @@
 
 #include "common.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,24 +18,29 @@
 #endif
 
 const struct opcode OPCODES[RATIO_OPCODES] = {
-    [RATIO_NOP] = {NO_DATA, 0, 0},
-    [RATIO_READ] = {OUT_LEN, 0, 0},
-    [RATIO_WRITE] = {IN_LEN, 0, 0},
-    [RATIO_ACCEPT] = {NO_DATA, 0, 0},
-    [RATIO_CONNECT] = {IN_PEER, 0, 0},
-    [RATIO_RECV] = {OUT_LEN, 0, 0},
-    [RATIO_SEND] = {IN_LEN, 0, 0},
-    [RATIO_CLOSE] = {NO_DATA, 1, 0},
-    [RATIO_TIMEOUT] = {IN_TIME, 0, 0},
-    [RATIO_CANCEL] = {KEY, 0, 0},
-    [RATIO_READABLE] = {NO_DATA, 0, 0},
-    [RATIO_SENDTO] = {IN_MSG, 0, 0},
-    [RATIO_RECVFROM] = {OUT_MSG, 0, 1},
-    [RATIO_SEND_ZC] = {IN_LEN, 0, 1},
-    [RATIO_RECV_DGRAM] = {OUT_LEN, 0, 1},
+    [RATIO_NOP] = {NO_DATA, 0, 0, 0},
+    [RATIO_READ] = {OUT_LEN, 0, 0, 0},
+    [RATIO_WRITE] = {IN_LEN, 0, 0, 0},
+    [RATIO_ACCEPT] = {NO_DATA, 0, 0, 0},
+    [RATIO_CONNECT] = {IN_PEER, 0, 0, 0},
+    [RATIO_RECV] = {OUT_LEN, 0, 0, 0},
+    [RATIO_SEND] = {IN_LEN, 0, 0, 0},
+    [RATIO_CLOSE] = {NO_DATA, 1, 0, 0},
+    [RATIO_TIMEOUT] = {IN_TIME, 0, 0, 0},
+    [RATIO_CANCEL] = {KEY, 0, 0, 0},
+    [RATIO_READABLE] = {NO_DATA, 0, 0, 0},
+    [RATIO_SENDTO] = {IN_MSG, 0, 0, sizeof(struct head)},
+    [RATIO_RECVFROM] = {OUT_MSG, 0, sizeof(struct ratio_msg), sizeof(struct head)},
+    [RATIO_SEND_ZC] = {IN_LEN, 0, sizeof(struct ratio_msg), 0},
+    [RATIO_RECV_DGRAM] = {OUT_LEN, 0, sizeof(struct ratio_msg), 0},
+    [RATIO_SENDMSG] = {IN_META, 0, 0, sizeof(struct mhead)},
+    [RATIO_RECVMSG] = {OUT_META, 0, sizeof(struct ratio_dgram), sizeof(struct mhead)},
 };
 
 _Static_assert((size_t)1 << (MIN_SHIFT + CLASSES - 1) == RATIO_MAX_DATA, "the last class fits the largest op");
+// take_msg writes a RECVMSG's ratio_dgram as it writes a ratio_msg, in its first 128 bytes.
+_Static_assert(offsetof(struct ratio_dgram, flags) == offsetof(struct ratio_msg, flags) && sizeof(struct ratio_dgram) == 256,
+               "a ratio_dgram begins as a ratio_msg");
 
 // The class whose buffers fit `len` bytes.
 static unsigned class_of(size_t len) {
@@ -278,7 +284,7 @@ static struct lent *lend(struct shared *d, uint8_t *bytes, size_t size, uint64_t
 // (LENT), the driver's own to the pool.
 static void release(struct shared *d, struct held *held) {
     if (held->lent) d->lent[held->lent - 1].phase = LENT;
-    else unpool(d, held->bytes, class_of(held->len + (held->msg ? sizeof(struct head) : 0)));
+    else unpool(d, held->bytes, class_of(held->len + held->msg));
     *held = (struct held){0};
 }
 
@@ -306,20 +312,31 @@ static int push(struct shared *d, const struct ratio_op *op, const uint8_t *data
     enum data kind = OPCODES[op->opcode].data;
     // A lent buffer carries plain bytes only: no address, no time.
     if (id && kind != IN_LEN && kind != OUT_LEN) return -RATIO_EINVAL;
-    int input = kind == IN_LEN || kind == IN_PEER || kind == IN_MSG || kind == IN_TIME;
-    int output = kind == OUT_LEN || kind == OUT_MSG;
-    int msg = kind == IN_MSG || kind == OUT_MSG;
-    // The payload's length: a SENDTO's data less its address, which ends it.
-    size_t len = id ? data_len : !input ? (output ? op->len : 0) : kind == IN_MSG && data_len >= sizeof(struct ratio_addr) ? data_len - sizeof(struct ratio_addr) : data_len;
-    if (len > (msg ? RATIO_MAX_DATAGRAM : RATIO_MAX_DATA) || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -RATIO_EINVAL;
-    if ((kind == IN_PEER && len != sizeof(struct ratio_addr)) || (kind == IN_MSG && data_len < sizeof(struct ratio_addr))) return -RATIO_EINVAL;
+    int input = kind == IN_LEN || kind == IN_PEER || kind == IN_MSG || kind == IN_META || kind == IN_TIME;
+    int output = kind == OUT_LEN || kind == OUT_MSG || kind == OUT_META;
+    uint32_t msg = OPCODES[op->opcode].head;
+    // What ends a SENDTO's or SENDMSG's data after its payload: an address, or a ratio_dgram.
+    size_t tail = kind == IN_MSG ? sizeof(struct ratio_addr) : kind == IN_META ? sizeof(struct ratio_dgram) : 0;
+    size_t len = id ? data_len : !input ? (output ? op->len : 0) : data_len >= tail ? data_len - tail : data_len;
+    if (len > RATIO_MAX_DATA - msg || (kind == IN_TIME && len != 2 * sizeof(int64_t))) return -RATIO_EINVAL;
+    if ((kind == IN_PEER && len != sizeof(struct ratio_addr)) || data_len < tail) return -RATIO_EINVAL;
     if (!id && input && data_len && !data) return -RATIO_EINVAL;
     if (op->user == NOTIFY_USER || TAGGED(op->user)) return -RATIO_EINVAL;
-    // An address becomes the OS's sockaddr here, so a bad one refuses the push.
-    struct head head;
-    head.addr_len = sizeof head.addr;
-    if (kind == IN_PEER || kind == IN_MSG) {
-        int bad = to_sockaddr(data + (kind == IN_MSG ? len : 0), sizeof(struct ratio_addr), head.addr, &head.addr_len);
+    // An address becomes the OS's sockaddr here, so a bad one refuses the push; and SENDMSG's
+    // metadata the OS's control messages. A SENDMSG to family NONE names no destination.
+    struct mhead m;
+    struct head *head = &m.head;
+    head->addr_len = sizeof head->addr;
+    m.control_len = CONTROL;
+    struct ratio_dgram dgram;
+    if (kind == IN_META) memcpy(&dgram, data + len, sizeof dgram);
+    if (kind == IN_META && dgram.peer.family == RATIO_AF_NONE) head->addr_len = 0;
+    if (kind == IN_PEER || kind == IN_MSG || (kind == IN_META && head->addr_len)) {
+        int bad = to_sockaddr(kind == IN_META ? (const uint8_t *)&dgram.peer : data + (kind == IN_MSG ? len : 0), sizeof(struct ratio_addr), head->addr, &head->addr_len);
+        if (bad) return bad;
+    }
+    if (kind == IN_META) {
+        int bad = to_control(&dgram, len, m.control, &m.control_len);
         if (bad) return bad;
     }
 
@@ -338,18 +355,24 @@ static int push(struct shared *d, const struct ratio_op *op, const uint8_t *data
     if (room < 0) return room;
     if (held) {
         // CONNECT holds its sockaddr alone; a datagram op its head, then its payload.
-        size_t size = kind == IN_PEER ? (size_t)head.addr_len : len + (msg ? sizeof head : 0);
+        size_t size = kind == IN_PEER ? (size_t)head->addr_len : len + msg;
         uint8_t *bytes = lent ? lent->bytes : pooled(d, class_of(size));
         if (!bytes) return -RATIO_ENOMEM;
-        if (kind == IN_PEER) memcpy(bytes, head.addr, size);
+        if (kind == IN_PEER) memcpy(bytes, head->addr, size);
         if (msg) {
             struct head *h = (struct head *)bytes;
             // A RECVFROM's sockaddr names no family until the OS writes one.
-            if (kind == IN_MSG) memcpy(h->addr, head.addr, (size_t)head.addr_len);
+            if (input) memcpy(h->addr, head->addr, (size_t)head->addr_len);
             else memset(h->addr, 0, 2);
-            h->addr_len = head.addr_len;
+            h->addr_len = head->addr_len;
         }
-        if (!lent && input && kind != IN_PEER && len) memcpy(bytes + (msg ? sizeof head : 0), data, len);
+        // SENDMSG's control messages; a RECVMSG's room for the OS's.
+        if (msg == sizeof m) {
+            struct mhead *mh = (struct mhead *)bytes;
+            mh->control_len = m.control_len;
+            if (input) memcpy(mh->control, m.control, m.control_len);
+        }
+        if (!lent && input && kind != IN_PEER && len) memcpy(bytes + msg, data, len);
         *held = (struct held){.user = op->user, .bytes = bytes, .len = kind == IN_PEER ? size : len, .output = output, .msg = msg,
                               .lent = lent ? (uint32_t)(lent - d->lent) + 1 : 0, .opcode = op->opcode};
         if (lent) {
@@ -388,14 +411,19 @@ int ratio_driver_take(int64_t handle, uint64_t user, uint8_t *out, size_t out_le
 
 // Writes op `held`'s struct ratio_msg to `msg`, if it has room and the op reports one.
 static void write_msg(const struct held *held, void *msg, size_t msg_len) {
-    if (!msg || msg_len < sizeof(struct ratio_msg) || !OPCODES[held->opcode].reports) return;
+    uint32_t size = OPCODES[held->opcode].reports;
+    if (!msg || !size || msg_len < size) return;
     // Only of an op that succeeded: a reused head holds another op's sender. Only a RECVFROM
-    // has a head, and names one.
+    // and a RECVMSG have a head, and name one; only a RECVMSG has control messages.
     struct head *head = held->msg ? (struct head *)held->bytes : NULL;
-    struct ratio_msg m = {0};
-    if (held->result >= 0 && head) from_sockaddr(head->addr, head->addr_len, &m.from);
+    struct ratio_dgram m = {0};
+    if (held->result >= 0 && head) from_sockaddr(head->addr, head->addr_len, &m.peer);
     if (held->result >= 0) m.flags = held->flags & (RATIO_MSG_TRUNC | RATIO_MSG_COPIED);
-    memcpy(msg, &m, sizeof m);
+    if (held->result >= 0 && held->msg == sizeof(struct mhead)) {
+        const struct mhead *mh = (const struct mhead *)held->bytes;
+        from_control(mh->control, mh->control_len, &m);
+    }
+    memcpy(msg, &m, size);
 }
 
 int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len) {
@@ -405,7 +433,7 @@ int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t ou
     if (!held) return -RATIO_ENOENT;
     if (held->phase != FREED) return -RATIO_EBUSY;
     size_t n = out_len < arrived(held) ? out_len : arrived(held);
-    if (n && out) memcpy(out, held->bytes + (held->msg ? sizeof(struct head) : 0), n);
+    if (n && out) memcpy(out, held->bytes + held->msg, n);
     write_msg(held, msg, msg_len);
     release(d, held);
     return out ? (int)n : 0;

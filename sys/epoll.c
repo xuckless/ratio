@@ -52,7 +52,15 @@ static const enum waits WAITS[RATIO_OPCODES] = {
     [RATIO_RECVFROM] = READING,
     [RATIO_SEND_ZC] = WRITING,
     [RATIO_RECV_DGRAM] = READING,
+    [RATIO_SENDMSG] = WRITING,
+    [RATIO_RECVMSG] = READING,
 };
+// Datagram ops, whose neighbours on one fd and side go to the kernel together: consecutive
+// sends in one sendmmsg, receives in one recvmmsg, up to BATCH (CONTRACT.md §14, "epoll").
+static const int MMSG[RATIO_OPCODES] = {
+    [RATIO_SENDTO] = 1, [RATIO_RECVFROM] = 1, [RATIO_RECV_DGRAM] = 1, [RATIO_SENDMSG] = 1, [RATIO_RECVMSG] = 1,
+};
+#define BATCH 64
 // The events that wake each list of an fd, readers [0] and writers [1]: an error or a
 // hang-up wakes both, so their ops see it.
 static const uint32_t WAKES[2] = {EPOLLIN | EPOLLERR | EPOLLHUP, EPOLLOUT | EPOLLERR | EPOLLHUP};
@@ -88,7 +96,7 @@ struct op {
     uint32_t opcode;
     uint32_t next;      // the next op in its fd's list, or in the free list
     uint32_t slot;      // TIMING: its place in the driver's timing list
-    uint32_t msg_flags; // RECVFROM, RECV_DGRAM: RATIO_MSG_TRUNC; SEND_ZC: RATIO_MSG_COPIED
+    uint32_t msg_flags; // RECVFROM, RECV_DGRAM, RECVMSG: RATIO_MSG_TRUNC; SEND_ZC: RATIO_MSG_COPIED
     enum phase phase;
 };
 
@@ -245,6 +253,27 @@ static int32_t result(ssize_t n) {
     return n >= 0 ? (int32_t)n : errno == EAGAIN ? WAIT : error_of(errno);
 }
 
+// The msghdr of datagram op o over its held bytes: its head's sockaddr (none for a RECV_DGRAM,
+// or a SENDMSG to the connected peer), its payload, and a SENDMSG's or RECVMSG's control messages.
+static void msghdr_of(struct op *o, struct msghdr *m, struct iovec *iov) {
+    uint32_t head = OPCODES[o->opcode].head;
+    struct head *h = head ? (struct head *)o->bytes : NULL;
+    struct mhead *mh = head == sizeof *mh ? (struct mhead *)o->bytes : NULL;
+    *iov = (struct iovec){o->bytes + head, o->len};
+    *m = (struct msghdr){.msg_name = h && h->addr_len ? h->addr : NULL, .msg_namelen = h ? (socklen_t)h->addr_len : 0, .msg_iov = iov, .msg_iovlen = 1,
+                         .msg_control = mh && mh->control_len ? mh->control : NULL, .msg_controllen = mh ? mh->control_len : 0};
+}
+
+// What a datagram op's call wrote back once it moved `n` >= 0 bytes, kept for reap and take_msg:
+// the sender's length and the control messages in its head, the truncation with the op. A send's
+// msghdr comes back as it went.
+static void received(struct op *o, const struct msghdr *m) {
+    uint32_t head = OPCODES[o->opcode].head;
+    o->msg_flags = m->msg_flags & MSG_TRUNC ? RATIO_MSG_TRUNC : 0;
+    if (head) ((struct head *)o->bytes)->addr_len = (int32_t)m->msg_namelen;
+    if (head == sizeof(struct mhead)) ((struct mhead *)o->bytes)->control_len = (uint32_t)m->msg_controllen;
+}
+
 // Tries op i: its first try at start (events 0), or again once its fd fired with `events`
 // or its deadline passed (EPOLLOUT). Gives its result, or WAIT. One arm per opcode.
 static int32_t attempt(struct ratio_driver *d, uint32_t i, uint32_t events) {
@@ -301,23 +330,23 @@ static int32_t attempt(struct ratio_driver *d, uint32_t i, uint32_t events) {
         return result(send(o->fd, o->bytes, o->len, MSG_DONTWAIT | MSG_NOSIGNAL));
     case RATIO_SEND:
         return result(send(o->fd, o->bytes, o->len, MSG_DONTWAIT | MSG_NOSIGNAL));
-    case RATIO_SENDTO: {
-        struct head *h = (struct head *)o->bytes;
-        struct iovec iov = {o->bytes + sizeof *h, o->len};
-        struct msghdr m = {.msg_name = h->addr, .msg_namelen = (socklen_t)h->addr_len, .msg_iov = &iov, .msg_iovlen = 1};
+    case RATIO_SENDTO:
+    case RATIO_SENDMSG: {
+        struct msghdr m;
+        struct iovec iov;
+        msghdr_of(o, &m, &iov);
         return result(sendmsg(o->fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL));
     }
-    // One datagram: a RECVFROM's sender goes to its head and either's truncation to the op at
-    // once, since the call is done here. A RECV_DGRAM asks for no sender.
+    // One datagram: a RECVFROM's sender, a RECVMSG's control messages and either's truncation go
+    // to the op at once, since the call is done here. A RECV_DGRAM asks for no sender.
     case RATIO_RECVFROM:
-    case RATIO_RECV_DGRAM: {
-        int from = o->opcode == RATIO_RECVFROM;
-        struct head *h = from ? (struct head *)o->bytes : NULL;
-        struct iovec iov = {o->bytes + (from ? sizeof *h : 0), o->len};
-        struct msghdr m = {.msg_name = from ? h->addr : NULL, .msg_namelen = from ? sizeof h->addr : 0, .msg_iov = &iov, .msg_iovlen = 1};
+    case RATIO_RECV_DGRAM:
+    case RATIO_RECVMSG: {
+        struct msghdr m;
+        struct iovec iov;
+        msghdr_of(o, &m, &iov);
         ssize_t n = recvmsg(o->fd, &m, MSG_DONTWAIT);
-        if (from) h->addr_len = n < 0 ? 0 : (int32_t)m.msg_namelen;
-        o->msg_flags = n >= 0 && (m.msg_flags & MSG_TRUNC) ? RATIO_MSG_TRUNC : 0;
+        if (n >= 0) received(o, &m);
         return result(n);
     }
     case RATIO_CLOSE: {
@@ -367,6 +396,31 @@ static int32_t attempt(struct ratio_driver *d, uint32_t i, uint32_t events) {
     return -RATIO_EINVAL;
 }
 
+// Tries ops run[0..n), one op or up to BATCH datagram ops of one fd and side, with `events` as
+// attempt has them, into results[]: attempt's for one; else one sendmmsg or recvmmsg. Of the ops
+// it didn't reach, the first gets its error if it moved none, or else a send is tried alone (to
+// give the error that stopped it), and the rest wait: the socket is full, or has no more.
+static void attempt_run(struct ratio_driver *d, const uint32_t *run, uint32_t n, uint32_t events, int32_t *results) {
+    if (n == 1) {
+        results[0] = attempt(d, run[0], events);
+        return;
+    }
+    struct mmsghdr v[BATCH];
+    struct iovec iov[BATCH];
+    for (uint32_t k = 0; k < n; k++) {
+        msghdr_of(&d->ops[run[k]], &v[k].msg_hdr, &iov[k]);
+        v[k].msg_len = 0;
+    }
+    int sends = WAITS[d->ops[run[0]].opcode] == WRITING, fd = d->ops[run[0]].fd;
+    int done = sends ? sendmmsg(fd, v, n, MSG_DONTWAIT | MSG_NOSIGNAL) : recvmmsg(fd, v, n, MSG_DONTWAIT, NULL);
+    int32_t failed = done < 0 ? result(-1) : WAIT;
+    uint32_t stop = done < 0 ? 0 : (uint32_t)done;
+    for (uint32_t k = 0; k < n; k++) {
+        if (k < stop && !sends) received(&d->ops[run[k]], &v[k].msg_hdr);
+        results[k] = k < stop ? (int32_t)v[k].msg_len : k > stop ? WAIT : done < 0 ? failed : sends ? attempt(d, run[k], events) : WAIT;
+    }
+}
+
 // CANCEL: the op with data under `user` if one holds it, else the first in flight with
 // `user`, as io_uring finds its target (CONTRACT.md §10). Nothing here is ever running,
 // so the result is 0 or -ENOENT, never -EALREADY.
@@ -398,13 +452,19 @@ static void ready(struct ratio_driver *d, uint32_t fd, uint32_t events, int32_t 
     for (int side = 0; side < 2; side++) {
         if (!failed && !(events & WAKES[side])) continue;
         struct watch *w = &f->side[side];
+        // Each round, one op, or a run of datagram ops that go to the kernel together.
         for (uint32_t i = w->head, next; i != NONE; i = next) {
-            next = d->ops[i].next;
-            int32_t r = events ? attempt(d, i, events) : WAIT;
-            if (r == WAIT && failed) r = failed;
-            if (r == WAIT) continue;
-            drop(d, w, i);
-            finish(d, i, r);
+            uint32_t run[BATCH], n = 0;
+            int32_t results[BATCH];
+            for (next = i; next != NONE && n < BATCH && (n == 0 || (MMSG[d->ops[i].opcode] && MMSG[d->ops[next].opcode])); next = d->ops[next].next) run[n++] = next;
+            if (events) attempt_run(d, run, n, events, results);
+            for (uint32_t k = 0; k < n; k++) {
+                int32_t r = events ? results[k] : WAIT;
+                if (r == WAIT && failed) r = failed;
+                if (r == WAIT) continue;
+                drop(d, w, run[k]);
+                finish(d, run[k], r);
+            }
         }
     }
     arm(d, fd);
@@ -515,12 +575,21 @@ static int ep_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec,
     struct ratio_driver *d = (struct ratio_driver *)owned(handle);
     if (!d) return -RATIO_EBADF;
     uint32_t started = d->queued;
-    for (uint32_t k = 0; k < started; k++) {
-        uint32_t i = d->queue[k];
-        int32_t r = attempt(d, i, 0);
-        if (r != WAIT) finish(d, i, r);
-        else if (d->ops[i].deadline) time_op(d, i);
-        else watch(d, i);
+    // In push order: each op, or a run of datagram ops of one fd and side, together.
+    for (uint32_t k = 0, n; k < started; k += n) {
+        const struct op *first = &d->ops[d->queue[k]];
+        for (n = 1; n < BATCH && k + n < started; n++) {
+            const struct op *o = &d->ops[d->queue[k + n]];
+            if (!MMSG[first->opcode] || !MMSG[o->opcode] || o->fd != first->fd || WAITS[o->opcode] != WAITS[first->opcode]) break;
+        }
+        int32_t results[BATCH];
+        attempt_run(d, &d->queue[k], n, 0, results);
+        for (uint32_t j = 0; j < n; j++) {
+            uint32_t i = d->queue[k + j];
+            if (results[j] != WAIT) finish(d, i, results[j]);
+            else if (d->ops[i].deadline) time_op(d, i);
+            else watch(d, i);
+        }
     }
     d->queued = 0;
     // Block only while fewer than min_complete completions, a wake counting as one, are ready;
@@ -616,6 +685,14 @@ static const struct {
 // Written under `table_lock`, once; read by owners after their own open, and by any thread
 // that calls wait or reap (owned() then refuses a handle that isn't its own).
 static enum backend chosen;
+
+#ifdef RATIO_TEST_HOOKS
+// Test builds only (sys/Makefile's driver_test): forgets the choice, so the next open makes it
+// again, in a child process whose parent chose already.
+void ratio_test_unchoose(void) {
+    __atomic_store_n(&chosen, UNCHOSEN, __ATOMIC_RELEASE);
+}
+#endif
 
 static enum backend backend(void) {
     return __atomic_load_n(&chosen, __ATOMIC_ACQUIRE);

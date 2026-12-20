@@ -282,12 +282,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             int64_t when[2] = {0, (int64_t)(next(&in, 2) * 16)};
             memcpy(big, when, sizeof when);
             // An address: CONNECT's whole data, the end of SENDTO's, unless the input says not.
-            int with_addr = (opcode == RATIO_CONNECT || opcode == RATIO_SENDTO) && next(&in, 1) % 4;
+            int with_addr = (opcode == RATIO_CONNECT || opcode == RATIO_SENDTO || opcode == RATIO_SENDMSG) && next(&in, 1) % 4;
             size_t a = (size_t)next(&in, 1) % NADDRS;
+            // SENDMSG's metadata: the address as its destination, a GSO segment and an ECN mark
+            // now and then, which an OS without them refuses (-EOPNOTSUPP).
+            struct ratio_dgram meta = {.peer = ADDRS[a].addr, .segment = next(&in, 1) % 4 ? 0 : (uint32_t)next(&in, 1) % 32,
+                                       .tos = next(&in, 1) % 4 ? 0 : (uint32_t)next(&in, 1) % 4};
             if (with_addr) {
                 size_t payload = opcode == RATIO_CONNECT ? 0 : (size_t)next(&in, 1) % 65;
-                data_len = payload + sizeof(struct ratio_addr);
-                memcpy(big + payload, &ADDRS[a].addr, sizeof ADDRS[a].addr);
+                data_len = payload + (opcode == RATIO_SENDMSG ? sizeof meta : sizeof(struct ratio_addr));
+                if (opcode == RATIO_SENDMSG) memcpy(big + payload, &meta, sizeof meta);
+                else memcpy(big + payload, &ADDRS[a].addr, sizeof ADDRS[a].addr);
             }
             // CLOSE closes only a copy of the pipe's read end, or tries a bad fd or a driver's.
             int spare = -1;
@@ -296,29 +301,36 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             int r = ratio_driver_push(d, &op, bytes, data_len);
             if (r != 0 && spare >= 0) t_close(spare);
             int input = opcode == RATIO_WRITE || opcode == RATIO_CONNECT || opcode == RATIO_SEND || opcode == RATIO_TIMEOUT ||
-                        opcode == RATIO_SENDTO || opcode == RATIO_SEND_ZC;
-            int output = opcode == RATIO_READ || opcode == RATIO_RECV || opcode == RATIO_RECVFROM || opcode == RATIO_RECV_DGRAM;
+                        opcode == RATIO_SENDTO || opcode == RATIO_SEND_ZC || opcode == RATIO_SENDMSG;
+            int output = opcode == RATIO_READ || opcode == RATIO_RECV || opcode == RATIO_RECVFROM || opcode == RATIO_RECV_DGRAM || opcode == RATIO_RECVMSG;
+            int meta_op = opcode == RATIO_SENDMSG || opcode == RATIO_RECVMSG;
             int msg = opcode == RATIO_SENDTO || opcode == RATIO_RECVFROM;
-            size_t addr = sizeof(struct ratio_addr), payload = opcode == RATIO_SENDTO && data_len >= addr ? data_len - addr : data_len;
+            uint64_t most = meta_op ? RATIO_MAX_DATAGRAM_MSG : msg ? RATIO_MAX_DATAGRAM : RATIO_MAX_DATA;
+            size_t addr = sizeof(struct ratio_addr), tail = opcode == RATIO_SENDTO ? addr : opcode == RATIO_SENDMSG ? sizeof meta : 0;
+            size_t payload = data_len >= tail ? data_len - tail : data_len;
             // In push's order: what it refuses before reading the address, the address, then the rest.
             int early = opcode >= RATIO_OPCODES || USERS[u].takes == NOTHING ||
-                        (input && (payload > (msg ? RATIO_MAX_DATAGRAM : RATIO_MAX_DATA) || (data_len && !bytes))) ||
-                        (opcode == RATIO_TIMEOUT && data_len != 16) || (output && op.len > (msg ? RATIO_MAX_DATAGRAM : RATIO_MAX_DATA)) ||
-                        (opcode == RATIO_CONNECT && data_len != addr) || (opcode == RATIO_SENDTO && data_len < addr);
-            int addressed = !early && (opcode == RATIO_CONNECT || opcode == RATIO_SENDTO);
+                        (input && (payload > most || (data_len && !bytes))) ||
+                        (opcode == RATIO_TIMEOUT && data_len != 16) || (output && op.len > most) ||
+                        (opcode == RATIO_CONNECT && data_len != addr) || data_len < tail;
+            int addressed = !early && (opcode == RATIO_CONNECT || opcode == RATIO_SENDTO || opcode == RATIO_SENDMSG);
             struct ratio_addr sent;
-            if (addressed) memcpy(&sent, bytes + (opcode == RATIO_SENDTO ? payload : 0), sizeof sent);
-            int addr_error = !addressed ? 0 : sent.family == RATIO_AF_NONE || sent.family > RATIO_AF_UNIX ? -RATIO_EAFNOSUPPORT
+            if (addressed) memcpy(&sent, bytes + (opcode == RATIO_CONNECT ? 0 : payload), sizeof sent);
+            // A SENDMSG to family NONE is to the connected peer.
+            int unnamed = opcode == RATIO_SENDMSG && sent.family == RATIO_AF_NONE;
+            int addr_error = !addressed || unnamed ? 0 : sent.family == RATIO_AF_NONE || sent.family > RATIO_AF_UNIX ? -RATIO_EAFNOSUPPORT
                                             : sent.family == RATIO_AF_UNIX && sent.len > 104 ? -RATIO_EINVAL : 0;
             // A Unix path of 105 to 108 bytes is too long on the BSDs alone: the fuzzer's are 5 or 200.
             int want = early ? -RATIO_EINVAL : addr_error ? addr_error : (input || output) && USERS[u].takes == DATALESS ? -RATIO_EINVAL : 0;
             int own = op.fd == fds[8] || op.fd == fds[9] ||
                       (opcode == RATIO_CLOSE && (op.fd == fds[10] || op.fd == fds[11]));
             EXPECT((r == -RATIO_EBADF) == own);
-            EXPECT(own || (r == -RATIO_EINVAL) == (want == -RATIO_EINVAL));
+            // What the OS can't send is refused after the address, before the users' rules.
+            EXPECT(r != -RATIO_EOPNOTSUPP || (!early && !addr_error));
+            EXPECT(own || r == -RATIO_EOPNOTSUPP || (r == -RATIO_EINVAL) == (want == -RATIO_EINVAL));
             EXPECT(own || (r == -RATIO_EAFNOSUPPORT) == (want == -RATIO_EAFNOSUPPORT));
             EXPECT(r == 0 || r == -RATIO_EBUSY || r == -RATIO_EEXIST || r == -RATIO_EINVAL || r == -RATIO_EBADF ||
-                   r == -RATIO_EAFNOSUPPORT);
+                   r == -RATIO_EAFNOSUPPORT || (r == -RATIO_EOPNOTSUPP && opcode == RATIO_SENDMSG));
             if (r == 0) {
                 model[u].in_flight++;
                 if (input || output) {

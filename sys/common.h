@@ -17,19 +17,23 @@ enum data {
                // takes apart from the buffer (CONNECT)
     IN_MSG,    // input: the payload, then a ratio_addr; held as a head, then the payload (SENDTO)
     OUT_MSG,   // output: a head, then a buffer of op->len bytes (RECVFROM)
+    IN_META,   // input: the payload, then a ratio_dgram; held as a struct mhead, then the payload (SENDMSG)
+    OUT_META,  // output: a struct mhead, then a buffer of op->len bytes (RECVMSG)
     IN_TIME,   // exactly 16 input bytes: int64_t seconds, nanoseconds (TIMEOUT)
     OUT_LEN,   // output: a buffer of op->len bytes
     KEY,       // op->addr is a user value (CANCEL's target)
 };
 
 // What the contract says of each opcode, whatever the backend: where its bytes go, whether
-// it closes op->fd, and whether take_msg reports it in a ratio_msg (the flags; RECVFROM's
-// sender too). A new opcode is one row here, one in driver.h and one in each backend's own
-// table.
+// it closes op->fd, how many bytes take_msg reports of it (a ratio_msg: the flags, RECVFROM's
+// sender too; a ratio_dgram; 0: none), and how many bytes of head its held data begins with,
+// before the payload. A new opcode is one row here, one in driver.h and one in each backend's
+// own table.
 extern const struct opcode {
     enum data data;
     int closes;
-    int reports;
+    uint32_t reports;
+    uint32_t head;
 } OPCODES[RATIO_OPCODES];
 
 // The user value the driver keeps for its own wake. reap never returns it, and push
@@ -56,6 +60,26 @@ struct head {
 };
 _Static_assert(sizeof(struct head) == RATIO_MAX_DATA - RATIO_MAX_DATAGRAM, "a head is what a datagram op gives up");
 
+// The held head of SENDMSG and RECVMSG: a head, and the control messages (cmsgs) that carry a
+// datagram's metadata, in the OS's layout. SENDMSG's are built at push (to_control); a RECVMSG's
+// room is CONTROL bytes, and backends write what the OS filled in back into `control_len` by the
+// time its completion is reaped, for take_msg (from_control).
+#define CONTROL 240
+struct mhead {
+    struct head head;
+    uint32_t control_len;
+    _Alignas(16) uint8_t control[CONTROL];
+};
+_Static_assert(sizeof(struct mhead) == RATIO_MAX_DATA - RATIO_MAX_DATAGRAM_MSG, "an mhead is what SENDMSG gives up");
+
+// SENDMSG's metadata as the OS's control messages, in `control` (CONTROL bytes) with their length
+// in *len, for `payload` bytes: 0, -RATIO_EOPNOTSUPP (what the OS can't send: GSO, a TOS or a
+// source), -RATIO_EINVAL (a segment above 65535, a source of another family than INET or INET6).
+// And back: a RECVMSG's control messages of `len` bytes into `dgram`'s segment, tos, local and
+// ifindex. socket.c, for every backend.
+int to_control(const struct ratio_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len);
+void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgram);
+
 // `ratio`, a struct ratio_addr of `ratio_len` bytes, as the OS's sockaddr in `addr` (128
 // bytes) with its length in *len: 0, -RATIO_EAFNOSUPPORT or -RATIO_EINVAL. And back, for a
 // sockaddr of `len` bytes, into a whole struct ratio_addr. socket.c, for every backend.
@@ -81,7 +105,8 @@ struct held {
     uint8_t *bytes; // NULL: the slot is free
     size_t len;
     int output;     // take copies bytes out
-    int msg;        // the bytes begin with a struct head (SENDTO, RECVFROM)
+    uint32_t msg;   // the bytes begin with a head of this many bytes: struct head (SENDTO, RECVFROM),
+                    // struct mhead (SENDMSG, RECVMSG), or 0
     enum hold phase; // axiom: take frees only once the OS is done (FREED)
     int32_t result; // the op's result, once reaped: an output op's count of arrived bytes
     uint32_t op;    // the backend's own name for the op holding the bytes, if it needs one

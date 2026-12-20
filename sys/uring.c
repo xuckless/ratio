@@ -58,6 +58,10 @@ static const struct {
     // MSG_TRUNC: the result is the datagram's whole length, which reap cuts and flags. On a
     // TCP socket it would drop the bytes it counts (tcp(7)), so RECV_DGRAM is for datagrams.
     [RATIO_RECV_DGRAM] = {IORING_OP_RECV, MSG_TRUNC, 0, 0},
+    // A msghdr with control messages: UDP_SEGMENT, IP_TOS, IP_PKTINFO out; UDP_GRO, the TOS and
+    // the packet info back in.
+    [RATIO_SENDMSG] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
+    [RATIO_RECVMSG] = {IORING_OP_RECVMSG, 0, 0, 0},
 };
 
 // A datagram op's msghdr and iovec, in its head's `os`, where they stay while the kernel
@@ -123,8 +127,12 @@ static int sys_enter(int fd, uint32_t submit, uint32_t min_complete, uint32_t fl
 // kernel without min_wait_usec.
 int ratio_test_no_min_wait = 0;
 #define NO_MIN_WAIT() __atomic_load_n(&ratio_test_no_min_wait, __ATOMIC_RELAXED)
+// And 1 makes the opcode probe at open find one missing, as on a kernel older than 6.10.
+int ratio_test_probe_fails = 0;
+#define PROBE_FAILS() __atomic_load_n(&ratio_test_probe_fails, __ATOMIC_RELAXED)
 #else
 #define NO_MIN_WAIT() 0
+#define PROBE_FAILS() 0
 #endif
 // Unmaps and closes what open made.
 void backend_close(struct shared *shared) {
@@ -149,7 +157,14 @@ struct shared *backend_open(uint32_t entries, int *err) {
         *err = fd;
         return NULL;
     }
-    if (!(params.features & IORING_FEAT_SINGLE_MMAP)) {
+    // Every opcode of OPS, and ACCEPT's IORING_ACCEPT_DONTWAIT, which came in 6.10 with
+    // IORING_FEAT_RECVSEND_BUNDLE: a kernel short of any gives -ENOSYS, so Linux falls back to
+    // epoll (CONTRACT.md §9) instead of failing those ops later.
+    _Alignas(8) uint8_t probed[sizeof(struct io_uring_probe) + 256 * sizeof(struct io_uring_probe_op)] = {0};
+    struct io_uring_probe *probe = (struct io_uring_probe *)probed;
+    int has = !PROBE_FAILS() && syscall(__NR_io_uring_register, fd, IORING_REGISTER_PROBE, probe, 256) >= 0 && (params.features & IORING_FEAT_RECVSEND_BUNDLE);
+    for (size_t k = 0; k < RATIO_OPCODES && has; k++) has = OPS[k].op <= probe->last_op && (probe->ops[OPS[k].op].flags & IO_URING_OP_SUPPORTED);
+    if (!has || !(params.features & IORING_FEAT_SINGLE_MMAP)) {
         close(fd);
         *err = -RATIO_ENOSYS;
         return NULL;
@@ -247,11 +262,14 @@ void backend_queue(struct shared *shared, const struct ratio_op *op, struct held
     case IN_LEN: case OUT_LEN: sqe->len = len; break;
     case IN_PEER: sqe->off = len; break;
     // The head's msghdr names its sockaddr and the payload after it.
-    case IN_MSG: case OUT_MSG: {
+    // SENDMSG's and RECVMSG's name their control messages too.
+    case IN_MSG: case OUT_MSG: case IN_META: case OUT_META: {
         struct head *head = (struct head *)held->bytes;
         struct msg *m = (struct msg *)head->os;
-        m->iov = (struct iovec){held->bytes + sizeof *head, held->len};
-        m->hdr = (struct msghdr){.msg_name = head->addr, .msg_namelen = (socklen_t)head->addr_len, .msg_iov = &m->iov, .msg_iovlen = 1};
+        struct mhead *mh = held->msg == sizeof *mh ? (struct mhead *)held->bytes : NULL;
+        m->iov = (struct iovec){held->bytes + held->msg, held->len};
+        m->hdr = (struct msghdr){.msg_name = head->addr_len ? head->addr : NULL, .msg_namelen = (socklen_t)head->addr_len, .msg_iov = &m->iov, .msg_iovlen = 1,
+                                 .msg_control = mh && mh->control_len ? mh->control : NULL, .msg_controllen = mh ? mh->control_len : 0};
         sqe->addr = (uint64_t)(uintptr_t)&m->hdr;
         sqe->len = 1;
         break;
@@ -361,12 +379,14 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
         // same bytes, once: its completion is that SEND's, flagged as copied.
         if (held && held->opcode == RATIO_SEND_ZC && result == -RATIO_ENOMEM && !(held->flags & RATIO_MSG_COPIED) && resend(d, user, held)) continue;
         if (held && held->opcode == RATIO_SEND_ZC) flags = held->flags & RATIO_MSG_COPIED;
-        // A RECVFROM's sender and truncation, from the msghdr the kernel wrote back.
-        if (held && held->opcode == RATIO_RECVFROM) {
+        // A RECVFROM's or RECVMSG's sender and truncation, and a RECVMSG's control messages, from
+        // the msghdr the kernel wrote back.
+        if (held && (held->opcode == RATIO_RECVFROM || held->opcode == RATIO_RECVMSG)) {
             struct head *h = (struct head *)held->bytes;
             struct msg *m = (struct msg *)h->os;
             h->addr_len = (int32_t)m->hdr.msg_namelen;
             flags = m->hdr.msg_flags & MSG_TRUNC ? RATIO_MSG_TRUNC : 0;
+            if (held->opcode == RATIO_RECVMSG) ((struct mhead *)held->bytes)->control_len = (uint32_t)m->hdr.msg_controllen;
         }
         // MSG_TRUNC made a RECV_DGRAM's result the datagram's whole length: cut to the buffer,
         // and flagged.

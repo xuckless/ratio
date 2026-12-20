@@ -2,6 +2,14 @@
 // from the OS's sockaddr (common.h), and driver.h's ratio_listen, ratio_socket and the
 // rest. The OS's differences are the table and the few lines under _WIN32.
 
+// in6_pktinfo: glibc gives it with _GNU_SOURCE, macOS with RFC 3542's names.
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
+#ifdef __APPLE__
+#define __APPLE_USE_RFC_3542
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -15,6 +23,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/udp.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -37,6 +46,14 @@ typedef int socklen_t;
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
+// The OS's option names, -1 where it has none (ratio_set_option, to_control).
+#define UDP_GRO_OPT -1
+#define RECVTOS4 -1
+#define RECVTOS6 -1
+#define PKTINFO4 -1
+#define PKTINFO6 -1
+#define TOS4 -1
+#define TOS6 -1
 #else
 typedef int sock;
 #define BAD_SOCKET (-1)
@@ -46,6 +63,33 @@ typedef int sock;
 int sockets_ready(void) {
     return 1;
 }
+
+// UDP's GSO and GRO, Linux's alone; glibc before 2.28 lacks the names.
+#ifdef __linux__
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+#define UDP_GRO_OPT UDP_GRO
+#else
+#define UDP_GRO_OPT -1
+#endif
+#define RECVTOS4 IP_RECVTOS
+#define RECVTOS6 IPV6_RECVTCLASS
+// IPv4's packet info: IP_PKTINFO on Linux, IP_RECVPKTINFO on macOS, the destination alone
+// (IP_RECVDSTADDR) on FreeBSD.
+#if defined(IP_RECVPKTINFO)
+#define PKTINFO4 IP_RECVPKTINFO
+#elif defined(IP_PKTINFO)
+#define PKTINFO4 IP_PKTINFO
+#else
+#define PKTINFO4 IP_RECVDSTADDR
+#endif
+#define PKTINFO6 IPV6_RECVPKTINFO
+#define TOS4 IP_TOS
+#define TOS6 IPV6_TCLASS
 #endif
 
 // RATIO_AF_* -> the OS's family, and how a ratio_addr's bytes fill its sockaddr.
@@ -269,3 +313,170 @@ int ratio_local_port(int32_t fd) {
     int r = ratio_local_addr(fd, &a, sizeof a);
     return r < 0 ? r : a.port;
 }
+
+// RATIO_OPT_* -> the OS's option for an IPv4 socket (or any other family's), and for an IPv6
+// one: level and name, the name -1 where the OS has none.
+static const struct {
+    int level4, name4, level6, name6;
+} OPTIONS[] = {
+    [RATIO_OPT_GRO] = {IPPROTO_UDP, UDP_GRO_OPT, IPPROTO_UDP, UDP_GRO_OPT},
+    [RATIO_OPT_RECV_TOS] = {IPPROTO_IP, RECVTOS4, IPPROTO_IPV6, RECVTOS6},
+    [RATIO_OPT_PKTINFO] = {IPPROTO_IP, PKTINFO4, IPPROTO_IPV6, PKTINFO6},
+    [RATIO_OPT_TOS] = {IPPROTO_IP, TOS4, IPPROTO_IPV6, TOS6},
+    [RATIO_OPT_RCVBUF] = {SOL_SOCKET, SO_RCVBUF, SOL_SOCKET, SO_RCVBUF},
+    [RATIO_OPT_SNDBUF] = {SOL_SOCKET, SO_SNDBUF, SOL_SOCKET, SO_SNDBUF},
+};
+#define NOPTIONS (sizeof OPTIONS / sizeof *OPTIONS)
+
+int ratio_set_option(int32_t fd, uint32_t option, int32_t value) {
+    if (!sockets_ready()) return -RATIO_ENOSYS;
+    if (option == 0 || option >= NOPTIONS) return -RATIO_EINVAL;
+    struct sockaddr_storage s;
+    socklen_t len = sizeof s;
+    if (getsockname((sock)fd, (struct sockaddr *)&s, &len) != 0) return LAST_ERROR();
+    int v6 = s.ss_family == AF_INET6;
+    int level = v6 ? OPTIONS[option].level6 : OPTIONS[option].level4, name = v6 ? OPTIONS[option].name6 : OPTIONS[option].name4;
+    if (name < 0) return -RATIO_EOPNOTSUPP;
+    return setsockopt((sock)fd, level, name, (const char *)&value, sizeof value) != 0 ? LAST_ERROR() : 0;
+}
+
+#ifdef _WIN32
+// Windows sends and receives datagrams with WSASendTo and WSARecvFrom, which carry no control
+// messages: one datagram, its sender, and nothing else (CONTRACT.md §14, "IOCP").
+int to_control(const struct ratio_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len) {
+    (void)control;
+    *len = 0;
+    int gso = dgram->segment && dgram->segment < payload;
+    return gso || dgram->tos || dgram->local.family != RATIO_AF_NONE || dgram->ifindex ? -RATIO_EOPNOTSUPP : 0;
+}
+
+void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgram) {
+    (void)control, (void)len, (void)dgram;
+}
+#else
+// One control message at `control + *used`, `n` bytes of `data`, and *used past it.
+static void add_control(uint8_t *control, uint32_t *used, int level, int type, const void *data, size_t n) {
+    struct cmsghdr c = {.cmsg_len = CMSG_LEN(n), .cmsg_level = level, .cmsg_type = type};
+    memcpy(control + *used, &c, sizeof c);
+    memcpy(CMSG_DATA((struct cmsghdr *)(control + *used)), data, n);
+    *used += (uint32_t)CMSG_SPACE(n);
+}
+
+// FreeBSD reads IP_TOS's control message as one byte; Linux and macOS take an int.
+#ifdef __FreeBSD__
+typedef uint8_t tos4;
+#else
+typedef int tos4;
+#endif
+
+int to_control(const struct ratio_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len) {
+    *len = 0;
+    if (dgram->segment && dgram->segment < payload) {
+#ifdef UDP_SEGMENT
+        if (dgram->segment > UINT16_MAX) return -RATIO_EINVAL;
+        uint16_t segment = (uint16_t)dgram->segment;
+        add_control(control, len, IPPROTO_UDP, UDP_SEGMENT, &segment, sizeof segment);
+#else
+        return -RATIO_EOPNOTSUPP;
+#endif
+    }
+    // The TOS both ways: the OS reads the one of its socket's family and skips the other.
+    if (dgram->tos > UINT8_MAX) return -RATIO_EINVAL;
+    tos4 tos = (tos4)dgram->tos;
+    int tclass = (int)dgram->tos;
+    if (dgram->tos) add_control(control, len, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+    if (dgram->tos) add_control(control, len, IPPROTO_IPV6, IPV6_TCLASS, &tclass, sizeof tclass);
+    // The source, and the interface: of the source's family, or else the destination's.
+    uint16_t family = dgram->local.family ? dgram->local.family : dgram->peer.family;
+    if (dgram->local.family == RATIO_AF_NONE && !dgram->ifindex) return 0;
+    switch (family) {
+    case RATIO_AF_INET: {
+#ifdef IP_PKTINFO
+        struct in_pktinfo info = {.ipi_ifindex = (int)dgram->ifindex};
+        memcpy(&info.ipi_spec_dst, dgram->local.bytes, 4);
+        add_control(control, len, IPPROTO_IP, IP_PKTINFO, &info, sizeof info);
+#else
+        if (dgram->ifindex) return -RATIO_EOPNOTSUPP;
+        struct in_addr source;
+        memcpy(&source, dgram->local.bytes, 4);
+        add_control(control, len, IPPROTO_IP, IP_SENDSRCADDR, &source, sizeof source);
+#endif
+        return 0;
+    }
+    case RATIO_AF_INET6: {
+        struct in6_pktinfo info = {.ipi6_ifindex = dgram->ifindex};
+        memcpy(&info.ipi6_addr, dgram->local.bytes, 16);
+        add_control(control, len, IPPROTO_IPV6, IPV6_PKTINFO, &info, sizeof info);
+        return 0;
+    }
+    }
+    return -RATIO_EINVAL;
+}
+
+// The control messages RECVMSG reads, by level and type: what each fills in.
+enum field { SEGMENT, TOS, INFO4, DST4, INFO6 };
+static const struct {
+    int level, type;
+    enum field field;
+} CONTROLS[] = {
+#ifdef UDP_GRO
+    {IPPROTO_UDP, UDP_GRO, SEGMENT},
+#endif
+    // Linux names a received TOS IP_TOS, the BSDs IP_RECVTOS.
+    {IPPROTO_IP, IP_TOS, TOS},
+    {IPPROTO_IP, IP_RECVTOS, TOS},
+    {IPPROTO_IPV6, IPV6_TCLASS, TOS},
+#ifdef IP_PKTINFO
+    {IPPROTO_IP, IP_PKTINFO, INFO4},
+#endif
+#ifdef IP_RECVDSTADDR
+    {IPPROTO_IP, IP_RECVDSTADDR, DST4},
+#endif
+    {IPPROTO_IPV6, IPV6_PKTINFO, INFO6},
+};
+
+void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgram) {
+    struct msghdr m = {.msg_control = (void *)control, .msg_controllen = len < CONTROL ? len : CONTROL};
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+        size_t n = c->cmsg_len >= CMSG_LEN(0) ? c->cmsg_len - CMSG_LEN(0) : 0;
+        const uint8_t *data = CMSG_DATA(c);
+        // A number is an int, or on some OSes for some types (IP_TOS) one byte.
+        int number = 0;
+        if (n >= sizeof number) memcpy(&number, data, sizeof number);
+        else if (n == 1) number = data[0];
+        for (size_t k = 0; k < sizeof CONTROLS / sizeof *CONTROLS; k++) {
+            if (CONTROLS[k].level != c->cmsg_level || CONTROLS[k].type != c->cmsg_type) continue;
+            switch (CONTROLS[k].field) {
+            case SEGMENT: dgram->segment = (uint32_t)number; break;
+            case TOS: dgram->tos = (uint32_t)number & 0xff; break;
+#ifdef IP_PKTINFO
+            case INFO4: {
+                struct in_pktinfo info;
+                if (n < sizeof info) break;
+                memcpy(&info, data, sizeof info);
+                dgram->local = (struct ratio_addr){.family = RATIO_AF_INET};
+                memcpy(dgram->local.bytes, &info.ipi_addr, 4);
+                dgram->ifindex = (uint32_t)info.ipi_ifindex;
+                break;
+            }
+#endif
+            case DST4:
+                if (n < 4) break;
+                dgram->local = (struct ratio_addr){.family = RATIO_AF_INET};
+                memcpy(dgram->local.bytes, data, 4);
+                break;
+            case INFO6: {
+                struct in6_pktinfo info;
+                if (n < sizeof info) break;
+                memcpy(&info, data, sizeof info);
+                dgram->local = (struct ratio_addr){.family = RATIO_AF_INET6};
+                memcpy(dgram->local.bytes, &info.ipi6_addr, 16);
+                dgram->ifindex = info.ipi6_ifindex;
+                break;
+            }
+            default: break;
+            }
+        }
+    }
+}
+#endif

@@ -93,6 +93,54 @@ The driver's epoll backend (`sys/epoll.c`: completions emulated on readiness, th
 - **The emulation costs user time and saves the kernel about as much.** The driver echo's user cycles per MB double on epoll (22 → 46k, 28 → 56k): the driver's own lists, a try that would block, then an `epoll_ctl` to arm the fd (THROUGHPUT_NERFS.md, 28). io_uring's per-op kernel path costs about the same, so the totals meet.
 - **Both stay 20–30% above `epoll-r4`**, an epoll loop with the same fairness that reads a ready socket at once and never arms anything: the price of a completion API here is the driver's bookkeeping and the runtime's per-op work, on either backend.
 
+## QUIC-sized datagrams (driver 2.3, one session)
+
+1200-byte datagrams on loopback through `RATIO_SENDMSG` and `RATIO_RECVMSG` (`bench/driver_quic.c`, run by
+`bench/quic.sh`; raw rows in `results-quic.csv`). One process on CPU 2 (a P-core) sends or receives for 4 s and
+reports datagrams per second and its own CPU (user and system, from `getrusage`, the loopback's softirq work charged to
+it included) per MB, over the window from 1 s on. A helper on the E-cores 16–27 takes or makes the traffic with plain
+syscalls: two threads draining with GRO, or two sending 48 KB GSO bursts. 40 s of every CPU spinning first, then 5
+rounds of the 12 points, the order rotated by one each round. Median [min–max].
+
+| backend | side | mode | datagrams/s (k) | MB/s | CPU ms per MB |
+|---|---|---|---:|---:|---:|
+| io_uring | send | single: 1 SENDMSG in flight | 419 [395–443] | 503 | 0.970 [0.911–1.019] |
+| io_uring | send | batch: 64 in flight | 405 [391–469] | 486 | 0.915 [0.824–0.959] |
+| io_uring | send | GSO: 8 in flight, 40 × 1200 each | **6598** [5119–7246] | 7917 | **0.092** [0.083–0.119] |
+| io_uring | recv | single | 1811 [1755–2285] | 2173 | 0.459 [0.364–0.474] |
+| io_uring | recv | batch | 2501 [2042–3277] | 3001 | 0.332 [0.254–0.407] |
+| io_uring | recv | GRO: 8 RECVMSG of 64 KB | **6992** [5990–8167] | 8390 | **0.089** [0.077–0.105] |
+| epoll | send | single | 404 [354–445] | 485 | 1.013 [0.911–1.127] |
+| epoll | send | batch | 430 [413–505] | 516 | 0.832 [0.715–0.865] |
+| epoll | send | GSO | **5363** [5162–7233] | 6435 | **0.113** [0.083–0.118] |
+| epoll | recv | single | 1757 [1686–2237] | 2108 | 0.473 [0.372–0.492] |
+| epoll | recv | batch | 2089 [1870–2831] | 2506 | 0.346 [0.272–0.378] |
+| epoll | recv | GRO | **7209** [6271–8450] | 8651 | **0.086** [0.074–0.101] |
+
+- **GSO and GRO are the win, on both backends.** A send of 40 datagrams costs about what one of 1 does, so GSO sends
+  13–16× the datagrams at a tenth of the CPU per MB. GRO hands over up to 64 KB of one flow's datagrams per receive:
+  3.9× single, 2.8× batch on io_uring, at a fifth of the CPU per MB. A QUIC stack should send in GSO bursts and keep a
+  socket with GRO on; GRO needs the sender to be GSO-shaped or busy enough for the kernel to coalesce.
+- **Batching alone barely moves the sender.** 64 sends in flight instead of 1 send at the same rate, for 6% (io_uring)
+  and 18% (epoll) less CPU per MB: the kernel's per-datagram UDP path is the cost, not the syscall. Receiving, 64
+  in flight help more (+38% and +19% datagrams/s), since the receiver otherwise idles between the sender's datagrams.
+- **io_uring and epoll are even.** Within each other's ranges at every point, as for TCP ("The driver's epoll backend").
+- **epoll's `sendmmsg` and `recvmmsg` (2.3).** The epoll backend gives neighbouring datagram ops on one fd to the
+  kernel in one call. Against the same backend making one call per op (the `MMSG` table emptied), batch mode, 5
+  interleaved rounds: send 420k against 421k datagrams/s, 0.863 [0.742–0.883] against 0.918 [0.811–0.987] CPU ms per
+  MB (−6%); receive 1909k [1830–2832] against 2148k [2036–2389], 0.375 against 0.387 (−3%). Within noise on rate,
+  a small CPU gain; kept, since it is the epoll analogue of what one io_uring enter for N SQEs gives.
+- **No batch opcode.** The ABI already batches (push N, wait once), and io_uring has no multi-message op: one
+  `io_uring_enter` submitting N SENDMSG SQEs is all a sendmmsg-style opcode would be.
+- **Copies.** SENDMSG and RECVMSG copy their payload into and out of the driver, and carry a 512-byte head (address,
+  `msghdr`, control messages) before it; lent buffers don't carry metadata yet
+  ([THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md), 29). At 8 GB/s the copy is part of the 0.09 ms per MB.
+
+```sh
+make -C sys && cc -O2 -Isys -o build/driver_quic bench/driver_quic.c sys/build/libratio_driver.a -lpthread
+sh bench/quic.sh build/driver_quic > bench/results-quic.csv
+```
+
 ## Superseded: comparison at 3f694ba
 
 Superseded by the table above (before cap-4 run-again, the `poll_io` fix and leases); data in `results-compare-3f694ba.csv`.
