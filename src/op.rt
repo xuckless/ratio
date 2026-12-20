@@ -244,7 +244,7 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
                 driver.take(it.key, &mut data[..arrived], msg);
                 None
             }
-            Carrier::Lent => driver.take_lease(it.key, &mut it.bytes, it.worker).1,
+            Carrier::Lent => driver.take_lease(it.key, &mut it.bytes).1,
         };
         it.reap(turn, got, lease)
     });

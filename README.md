@@ -51,7 +51,7 @@ The whole server, with a zero-copy variant over a `Lease`, is [examples/echo](ex
   [contract](sys/CONTRACT.md). On Linux, where io_uring is refused (Docker's default seccomp profile,
   `kernel.io_uring_disabled`), the same library falls back to epoll; `RATIO_BACKEND=epoll` forces it.
 - **Zero copy when you want it.** A `Lease` is a buffer the driver lent: reads land in it and writes go from it, on
-  two narrow axioms ([stage 6](docs/VERIFICATION.md)).
+  narrow axioms ([stage 6](docs/VERIFICATION.md)). It frees itself on whatever thread drops it (driver 2.4).
 - **TCP, UDP and Unix sockets** over IPv4, IPv6 or a path, and `sleep` and `timeout` on a timing wheel per worker.
 - **Datagrams for QUIC.** The driver (2.3) sends many datagrams in one GSO call and receives GRO's coalesced
   buffers, carries the ECN bits and each datagram's local address both ways, and on epoll hands neighbouring datagram
@@ -69,7 +69,7 @@ Written in the [caveman-code](https://github.com/xuckless/caveman-code) style: b
 
 | Layer | File | What it does |
 |---|---|---|
-| Driver API | `sys/driver.h` | Completion-based: `push` an op with its input bytes, `wait`, `reap` completions, `take` an op's output, `notify` from any thread. The driver owns all memory the kernel touches, drivers are integer handles, and every call is safe at any arguments on any thread, so Rattle can take these functions as true axioms. Specified in [sys/CONTRACT.md](sys/CONTRACT.md); version 2.3. |
+| Driver API | `sys/driver.h` | Completion-based: `push` an op with its input bytes, `wait`, `reap` completions, `take` an op's output, `notify` from any thread. The driver owns all memory the kernel touches, drivers are integer handles, and every call is safe at any arguments on any thread, so Rattle can take these functions as true axioms. Specified in [sys/CONTRACT.md](sys/CONTRACT.md); version 2.4. |
 | io_uring | `sys/uring.c` | Raw syscalls, no liburing. Opcodes map by table. An eventfd read in the ring lets other threads wake a parked worker. |
 | kqueue | `sys/kqueue.c` | macOS and FreeBSD. Completions emulated on readiness: each op tries its syscall at once and, if it would block, again when its fd's filter fires. |
 | IOCP | `sys/iocp.c` | Windows. One completion port for the process; a router thread reposts each completion to its driver's port. |
@@ -92,8 +92,8 @@ in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 | | What |
 |---|---|
 | **Proved** | The task lifecycle: no lost wakeup, Done is final, one poller per queue entry. The op lifecycle: only the kernel's completion releases an op's memory, and a dropped op waits for it. The steal arithmetic and the slab's keys. A worker's ring at shutdown: it drains before it closes, and is Closed (so freed) only once its slab holds no op and the driver's drain left nothing held, else Leaked. The whole crate free of undefined behaviour, every stated clause holding. What the futures give: `read` and `write` give back a buffer of the length they took and a count at most that; `write_all` gives its buffer back whole and ends a zero write with an error; a datagram's sender and local address are valid, and `recv_msg` and `send_msg` give back their buffer whole with a count at most its length; `timeout` gives only its own future's output. Leases: their lengths, and that the kernel never holds a lease the program can touch. |
-| **Proved never to panic** | Task and op transitions (whoever acts holds a ghost turn that shows the state), the slab, the queues, the thread local, `submit`, `cancel`, `schedule` and so a task's `wake_by_ref`, `lease`, `release` and a `Lease`'s drop, the timer wheel's `arm` and `disarm`, and the driver wrappers. `run` gets the root's output by construction. |
-| **Assumed** | The C driver's imports are safe at any arguments on any thread and touch only what they're given, during the call; C code can't raise a Rattle panic; a lent buffer's bytes are valid while its `Lease` is borrowed. `sys/driver.h` is written to make these true, `driver_test.c` checks them under ASan, UBSan and TSan, and `driver_fuzz.c` at random. Proving the driver itself with Frama-C is under way ([docs/VERIFICATION.md](docs/VERIFICATION.md)). |
+| **Proved never to panic** | Task and op transitions (whoever acts holds a ghost turn that shows the state), the slab, the queues, the thread local, `submit`, `cancel`, `schedule` and so a task's `wake_by_ref`, `lease` and a `Lease`'s drop, the timer wheel's `arm` and `disarm`, and the driver wrappers. `run` gets the root's output by construction. |
+| **Assumed** | The C driver's imports are safe at any arguments on any thread and touch only what they're given, during the call; C code can't raise a Rattle panic; a lent buffer's bytes are valid while its `Lease` is borrowed, and giving one back spends its id. `sys/driver.h` is written to make these true, `driver_test.c` checks them under ASan, UBSan and TSan, and `driver_fuzz.c` at random. Proving the driver itself with Frama-C is under way ([docs/VERIFICATION.md](docs/VERIFICATION.md)). |
 | **Blocked on Rattle** | That the worker loop and the ops' polls never panic: a `Waker`'s wake, clone and drop carry no contract a caller can see ([ISSUES.md](ISSUES.md), 13). What a `JoinHandle` gives: its clause can't name the future it was spawned with (14). Liveness, such as "a wake leads to a poll", can't be stated yet. |
 
 The Rattle problems met along the way, with repros and workarounds, are in [ISSUES.md](ISSUES.md). One problem was
@@ -193,7 +193,8 @@ Experimental, no releases. All tests pass at 1, 2 and 8 workers. The echo server
 bytes, each checked against its sender. The datagram metadata of driver 2.3 (GSO, GRO, ECN, local addresses) has a
 Rattle API with proved length and address clauses, tested on io_uring and epoll. When `run`'s root future is done, each worker cancels its ops in flight and reaps them, so their memory and the
 driver's comes back before its ring closes (`ratio_driver_drain` last); only a kernel that hasn't completed them
-within a second leaves the ring Leaked, which keeps that memory rather than free it under the kernel. A lease user
-code still holds then stays valid and leaks, as close leaves LENT buffers.
+within a second leaves the ring Leaked, which keeps that memory rather than free it under the kernel. A lease dropped
+on any thread while its driver is open goes straight back to it. One that user code still holds after its driver
+closes stays valid and leaks, as close leaves LENT buffers.
 
 Copyright 2026 xuckless. Code under Apache-2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).

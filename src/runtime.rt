@@ -163,8 +163,8 @@ impl<T: Drop> Queue<T> {
 #[derive(Drop)]
 struct Remote {
     queue: Queue<Queued>,
-    /// What must go to this worker's driver but was asked for elsewhere.
-    submissions: Queue<Errand>,
+    /// Cancels for this worker's driver, asked for elsewhere: only its own thread may push.
+    submissions: Queue<sys::Op>,
     notifier: OnceLock<Notifier>,
     /// `LOOKING` or `POLLING`.
     activity: AtomicU8,
@@ -178,16 +178,6 @@ impl Remote {
         let len = self.queue.len();
         len - steal::kept(len, self.activity.load(Ordering::Acquire) == POLLING)
     }
-}
-
-/// One thing for a worker's driver from elsewhere: only its own thread may use it.
-#[derive(Drop)]
-enum Errand {
-    /// Push this op: a cancel of one of its ops.
-    Push(sys::Op),
-    /// Free this lent buffer: a `Lease` of its dropped on another thread, or while the driver
-    /// was busy.
-    Free(u64),
 }
 
 #[derive(Drop)]
@@ -434,13 +424,8 @@ impl Local {
         let Ok(mut driver) = self.driver.try_borrow_mut() else { return 0 };
         let Ok(mut done) = self.done.try_borrow_mut() else { return 0 };
         let Ok(mut wheel) = self.wheel.try_borrow_mut() else { return 0 };
-        for errand in self.own.submissions.drain() {
-            match errand {
-                Errand::Push(op) => {
-                    driver.push(&op, &[]);
-                }
-                Errand::Free(id) => driver.free(id),
-            }
+        for op in self.own.submissions.drain() {
+            driver.push(&op, &[]);
         }
         // The wheel's next slot bounds the wait, so its timers fire on time. The clock is read
         // only while there are timers.
@@ -646,8 +631,8 @@ where
     };
     // Draining: cancel every op the kernel holds, and reap until the slab and the driver hold
     // nothing, so the close frees all their memory. Each completion releases its op as any
-    // does, and an abandoned op's lease goes home through the errands, so those are waited for
-    // too. A timer in the wheel bounds each wait; past it the ring is Leaked.
+    // does; a lease given back from another worker is freed at the driver's next call, the
+    // close's at the latest. A timer in the wheel bounds each wait; past it the ring is Leaked.
     let mut phase = lifecycle::ring_next(RingPhase::Serving, RingEvent::Stop).unwrap_or(RingPhase::Leaked);
     if let (Ok(ops), Ok(mut driver)) = (local.ops.try_borrow(), local.driver.try_borrow_mut()) {
         for key in ops.keys() {
@@ -780,7 +765,7 @@ pub fn lease(size: usize) -> Result<sys::Lease, i32>
     let current = try_current();
     let Some(local) = &current.0 else { return Err(-sys::EPERM) };
     let Ok(mut driver) = local.driver.try_borrow_mut() else { return Err(-sys::EBUSY) };
-    driver.lease(size, local.index)
+    driver.lease(size)
 }
 
 pub fn spawn<T, F>(future: F) -> JoinHandle<T>
@@ -800,7 +785,7 @@ where
 ///
 /// Another worker's lease (its task moved here) can't go to this ring: the op takes a copy
 /// of its bytes instead, or room for `op.len` (`push` ignores `data` for output), and the
-/// lease goes back to its own driver. The op's completion is then a lease of this one's.
+/// lease's drop gives it back to its own driver. The op's completion is then a lease of this one's.
 pub fn submit(mut op: sys::Op, data: &[u8], lease: Option<sys::Lease>, entry: op::Submitted) -> Result<(usize, u64), (i32, op::Submitted, Option<sys::Lease>)>
     ensures { elim result [ Ok _ ↦ ⊤ | Err it ↦ it.1 ≡ entry ] }
     panics_only_if { ⊥ }
@@ -859,29 +844,12 @@ pub fn disarm(worker: usize, key: u64, cell: &wheel::Cell)
     }
 }
 
-/// Gives lent buffer `id` back to the driver of `worker`, which lent it: at once on that
-/// worker's thread while its driver is free, else through its errands. Off a worker it does
-/// nothing, and the buffer leaks.
-pub fn release(worker: usize, id: u64)
-    panics_only_if { ⊥ }
-{
-    let current = try_current();
-    let Some(local) = &current.0 else { return };
-    if local.index == worker {
-        if let Ok(mut driver) = local.driver.try_borrow_mut() {
-            driver.free(id);
-            return;
-        }
-    }
-    errand(local, worker, Errand::Free(id));
-}
-
-/// Queues `errand` for `worker`'s driver and wakes it.
-fn errand(local: &Local, worker: usize, errand: Errand)
+/// Queues cancel `op` for `worker`'s driver and wakes it.
+fn errand(local: &Local, worker: usize, op: sys::Op)
     panics_only_if { ⊥ }
 {
     let Some(remote) = local.shared.workers.get(worker) else { return };
-    remote.submissions.push(errand);
+    remote.submissions.push(op);
     if let Some(notifier) = remote.notifier.get() {
         notifier.notify();
     }
@@ -903,5 +871,5 @@ pub fn cancel(worker: usize, op: sys::Op)
             return;
         }
     }
-    errand(local, worker, Errand::Push(op));
+    errand(local, worker, op);
 }

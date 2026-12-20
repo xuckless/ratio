@@ -549,6 +549,65 @@ fn a_lease_dropped_in_flight_stays_the_drivers_until_its_completion() {
     }
 }
 
+/// Where a lease is dropped, away from the worker that lent it.
+#[derive(Clone, Copy, Debug, Drop)]
+enum Away {
+    /// A task that another worker took.
+    Worker,
+    /// A thread that is no worker.
+    Thread,
+}
+
+/// The worker this task runs on now: the one whose wheel takes a timer.
+fn worker_now() -> usize {
+    let cell: wheel::Cell = Arc::new(Mutex::new(Timer { phase: TimerPhase::Armed, waker: None }));
+    match crate::runtime::arm(u64::MAX, cell.clone()) {
+        Ok((worker, key)) => {
+            crate::runtime::disarm(worker, key, &cell);
+            worker
+        }
+        Err(_) => panic!("off a worker"),
+    }
+}
+
+#[test]
+fn a_lease_dropped_away_from_its_worker_goes_home_at_once() {
+    // A lease dropped on another worker or off every worker gives its buffer straight back to
+    // the driver that lent it: that worker's next lease of the size is the same buffer. 3000
+    // bytes is a size class nothing else here uses. A task runs on another worker only once
+    // one steals it, so the root spins for a moment after the spawn, and tries again until a
+    // drop happened away while the root stayed home.
+    for (away, workers) in [(Away::Thread, 1), (Away::Thread, 2), (Away::Worker, 2), (Away::Worker, 8)] {
+        let tries = run(workers, async move {
+            for tries in 1..=1000 {
+                let home = worker_now();
+                let mut lease = Lease::new(3000).expect("lease");
+                let at = lease.buffer().as_ptr() as usize;
+                let kept = match away {
+                    Away::Thread => {
+                        std::thread::spawn(move || drop(lease)).join();
+                        None
+                    }
+                    Away::Worker => {
+                        let task = spawn(async move { if worker_now() != home { drop(lease); None } else { Some(lease) } });
+                        let started = Instant::now();
+                        while started.elapsed() < Duration::from_micros(500) {}
+                        task.await
+                    }
+                };
+                if kept.is_some() || worker_now() != home {
+                    continue;
+                }
+                let mut again = Lease::new(3000).expect("lease");
+                assert_eq!(again.buffer().as_ptr() as usize, at, "{:?} workers {}", away, workers);
+                return tries;
+            }
+            0
+        });
+        assert!(tries > 0, "{:?} workers {}: never dropped away", away, workers);
+    }
+}
+
 #[test]
 fn a_lease_needs_a_worker_and_holds_at_most_its_capacity() {
     assert_eq!(Lease::new(8).err().and_then(|error| error.raw_os_error()), Some(crate::sys::EPERM));
