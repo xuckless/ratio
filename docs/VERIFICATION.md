@@ -10,6 +10,10 @@ Here is the order for proving ratio, cheapest first, and where each stage stands
 - **`Arc::from_raw` of an integer from `user_data` can't be proved.** Use a slab index plus a generation instead.
 - **Mixing works:** `unproved = [modules]` leaves modules out of the proof, and a binary over C lists `axioms = ["ratio::sys::*"]`. A verdict needs every module proved.
 
+## Checked in CI
+
+The [rattle workflow](../.github/workflows/rattle.yml) runs `bazel run //:ratio.dev`, `bazel build //:ratio`, `ratio_test` under io_uring and under epoll, and the examples' tests on every change to the Rattle side or `sys/`. It runs on Ubuntu 26.04, whose kernel headers have the io_uring names of 6.10 that `sys/uring.c` uses. It needs the compiler that [rattle-toolchain](../.github/workflows/rattle-toolchain.yml) bootstraps from the Rattle commit pinned in `.github/rattle.sh` and keeps in GitHub's cache. On a free 4-core, 16 GB runner the bootstrap took 4 h 3 min in one job (stage 0, Cargo: 13 min; stage 1, antt: 3 h 3 min; stage 2: 34 min; stages 3 to 5: 13 min). That build was byte for byte the compiler built locally (sha256 `f33002fb…`). If a bootstrap outlasts a job's 6 hours, it goes on in up to three more parts. GitHub evicts a cache entry that nothing has read for 7 days, so the rattle workflow also runs twice a week, which reads the cache. Once the cache is gone, the next change waits for a new 4-hour bootstrap. With the compiler restored, `ratio.dev` took 2 min 42 s, and the `//:ratio` build took 8 min 20 s with a cold Bazel cache.
+
 ## Stages
 
 1. **Pure transitions. Done.** Everything here is proved by the default tactic, with no proof by hand, and `bazel build` refuses a mutation of each arm the clauses cover.

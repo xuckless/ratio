@@ -22,8 +22,8 @@ on:
   pull_request:
     paths: *paths
   workflow_dispatch:
-  # Once the toolchain is built; and twice a week, which also keeps its cache, as GitHub drops a
-  # cache that no run has read for 7 days.
+  # Once the toolchain is built; and twice a week, which reads its cache and so keeps it: GitHub
+  # evicts an entry that no run has read for 7 days, and then the 4-hour bootstrap runs again.
   workflow_run:
     workflows: [rattle-toolchain]
     types: [completed]
@@ -54,7 +54,7 @@ jobs:
   test:
     needs: toolchain
     if: needs.toolchain.outputs.cached == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04 # its kernel headers have the io_uring names uring.c uses (6.10+)
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
@@ -68,6 +68,8 @@ jobs:
           .github/rattle.sh room
           .github/rattle.sh fetch
           ln -s ~/rattle/rattle .rattle
+          command -v bazel || { sudo curl -fsSL -o /usr/local/bin/bazel \
+            https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64 && sudo chmod +x /usr/local/bin/bazel; }
           cat > ~/.bazelrc <<EOF
           common --repository_cache=$HOME/.cache/bazel-repo
           build --disk_cache=$HOME/.cache/bazel-disk
