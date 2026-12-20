@@ -184,7 +184,17 @@ before it gets there, and proves it (`encode_path`, a loop invariant over the by
 between tasks; `read_at` and `write_at` carry their offset, as `pread` does. `write_all_at` and `Stream::write_all`
 now share one proved loop. No lifecycle row was added: file ops are copied ops, and a `File` drops through the same
 unwatched-op path as a cancel. epoll and kqueue make the calls inline (nerf 31), which costs nothing with a warm cache;
-Windows gives -EOPNOTSUPP until IOCP has an OPENAT. A dropped `open` future leaks its fd, as a dropped `accept` does.
+Windows gives -EOPNOTSUPP until IOCP has an OPENAT. A dropped `open` future leaked its fd, as a dropped `accept` did.
+
+## Fds nobody owns
+
+An ACCEPT or OPENAT whose future is dropped still makes an fd if the kernel completes it before the cancel, and
+nobody owned it: a timeout around `accept` leaked one fd per lost race. One more output of the op lifecycle fixes it:
+`lifecycle::orphan` gives the fd to close on Abandoned × Reap and Completed × Discard (dropped after the completion
+but before the poll read it, a leak the same way), when `gives_fd`, the table of fd-making opcodes, says so and the
+result is an fd. The reap and the drop close it at once with `ratio_close`: nobody else knows the fd, so no op on the
+ring needs cutting off, and a CLOSE pushed during a drain could miss the ring's close. Proved: closed only there, and
+always there. Tested: the process's fd count after an accept or open dropped in flight, dropped unread, or awaited.
 
 ## In progress
 

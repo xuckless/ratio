@@ -154,33 +154,50 @@ impl Inner {
     }
 
     /// A completion, by the worker whose slab held the turn, once the output is copied out or
-    /// lent back as `lease`. Gives the waker to wake once unlocked.
-    fn reap(&mut self, mut turn: Half, got: i32, lease: Option<sys::Lease>) -> Option<Waker>
+    /// lent back as `lease`. Gives the waker to wake once unlocked, and the new fd to close if
+    /// the future that would own it is gone.
+    fn reap(&mut self, mut turn: Half, got: i32, lease: Option<sys::Lease>) -> (Option<Waker>, Option<i32>)
         requires { (turn.name ≡ self.old.kernel.name) × (specs.count turn ≡ 1) }
         ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) × (self.new.len ≡ self.old.len) }
+        // An abandoned op's new fd is closed, and no other.
+        ensures orphan {
+            elim result.1 [
+                | Some fd ↦ (fd ≡ got) × (self.old.phase ≡ types.Abandoned) × (pos 0 ≤ℤ got) × (self.old.op.opcode ≡ 3 ⊎ self.old.op.opcode ≡ 17)
+                | None ↦ self.old.phase ≡ types.Abandoned → (self.old.op.opcode ≡ 3 ⊎ self.old.op.opcode ≡ 17) → pos 0 ≤ℤ got → ⊥
+            ]
+        }
         panics_only_if { ⊥ }
     {
         turn.advance(&mut self.kernel);
         self.result = got;
+        let orphan = lifecycle::orphan(self.phase, OpEvent::Reap, lifecycle::gives_fd(self.op.opcode), got);
         self.phase = lifecycle::op_next(self.phase, OpEvent::Reap).expect("ratio: only a held op is reaped");
         self.lease = lease;
-        self.waker.take()
+        (self.waker.take(), orphan)
     }
 
-    /// The `Op`'s drop, with its turn. Gives the waker, to drop once unlocked, and the worker
+    /// The `Op`'s drop, with its turn. Gives the waker, to drop once unlocked; the worker
     /// and key to cancel if the kernel still has the op: its completion, ECANCELED or not,
-    /// frees the cell.
-    fn discard(&mut self, mut user: Half) -> (Option<Waker>, Option<(usize, u64)>)
+    /// frees the cell; and a new fd the output held, unread, to close.
+    fn discard(&mut self, mut user: Half) -> (Option<Waker>, Option<(usize, u64)>, Option<i32>)
         requires { (user.name ≡ self.old.user.name) × (specs.count user % 2 ≡ 0) }
         ensures key { (self.new.user.name ≡ self.old.user.name) × (self.new.kernel.name ≡ self.old.kernel.name) × (self.new.len ≡ self.old.len) }
+        // A completed op's new fd that the future never took is closed, and no other.
+        ensures orphan {
+            elim result.2 [
+                | Some fd ↦ (fd ≡ self.old.result) × (self.old.phase ≡ types.Completed) × (pos 0 ≤ℤ fd) × (self.old.op.opcode ≡ 3 ⊎ self.old.op.opcode ≡ 17)
+                | None ↦ self.old.phase ≡ types.Completed → (self.old.op.opcode ≡ 3 ⊎ self.old.op.opcode ≡ 17) → pos 0 ≤ℤ self.old.result → ⊥
+            ]
+        }
         panics_only_if { ⊥ }
     {
         user.advance(&mut self.user);
+        let orphan = lifecycle::orphan(self.phase, OpEvent::Discard, lifecycle::gives_fd(self.op.opcode), self.result);
         self.phase = lifecycle::op_next(self.phase, OpEvent::Discard).expect("ratio: an op is discarded once");
         let waker = self.waker.take();
         match self.phase {
-            OpPhase::Abandoned => (waker, Some((self.worker, self.key))),
-            _ => (waker, None),
+            OpPhase::Abandoned => (waker, Some((self.worker, self.key)), orphan),
+            _ => (waker, None, orphan),
         }
     }
 }
@@ -228,7 +245,7 @@ impl Op {
 /// and the worker's driver, which copies out the op's output and frees its data.
 pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
     let Submitted { cell, turn } = entry;
-    let waker = cell.with(move |it|
+    let (waker, orphan) = cell.with(move |it|
         requires { (turn.name ≡ it.old.kernel.name) × (specs.count turn ≡ 1) }
         ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
     {
@@ -248,6 +265,10 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
         };
         it.reap(turn, got, lease)
     });
+    // Nobody else knows the fd, so it has no op on the ring to cut off: closed at once.
+    if let Some(fd) = orphan {
+        sys::ratio_close(fd);
+    }
     // Wake after unlocking: the woken task may be polled on another thread at once.
     if let Some(waker) = waker {
         waker.wake();
@@ -302,11 +323,14 @@ impl<level l> Future<l> for Op logic l {
 impl Drop for Op {
     fn drop(&mut self) {
         let Some(user) = self.user.take() else { return };
-        let (waker, held) = self.cell.with(move |it|
+        let (waker, held, orphan) = self.cell.with(move |it|
             requires { (user.name ≡ it.old.user.name) × (specs.count user % 2 ≡ 0) }
             ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
         { it.discard(user) });
         drop(waker);
+        if let Some(fd) = orphan {
+            sys::ratio_close(fd);
+        }
         let Some((worker, key)) = held else { return };
         runtime::cancel(worker, sys::Op::cancel(key));
     }

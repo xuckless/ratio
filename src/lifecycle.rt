@@ -5,6 +5,8 @@
 //! timer's only through `timer_next`; `runtime::work` ends a worker's ring only through
 //! `ring_next`. So these contracts hold for every task, output, channel, op, timer and ring.
 
+use crate::sys;
+
 /// Where a task is.
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum State {
@@ -155,6 +157,44 @@ pub fn op_next(phase: OpPhase, event: OpEvent) -> Option<OpPhase>
         (OpPhase::Completed, OpEvent::Discard) => Some(OpPhase::Finished),
         (OpPhase::Finished, OpEvent::Discard) => Some(OpPhase::Finished),
         (OpPhase::Unsubmitted, OpEvent::Refuse) => Some(OpPhase::Finished),
+        _ => None,
+    }
+}
+
+/// Whether an op's success gives a new fd, which its future then owns. Every opcode that
+/// makes an fd is a row here.
+#[total]
+pub fn gives_fd(opcode: u32) -> bool
+    ensures table { result ≡ true ↔ (opcode ≡ 3 ⊎ opcode ≡ 17) }
+{
+    match opcode {
+        sys::ACCEPT => true,
+        sys::OPENAT => true,
+        _ => false,
+    }
+}
+
+/// The fd an op's transition leaves to close: a new one (`gives`, `got` ≥ 0) that its future
+/// will never take, because the future was dropped before the kernel gave it or after. Each
+/// op reaches at most one of the two rows, as Completed comes only from InFlight. Every duty
+/// a transition owes beyond its phase is a row here, never a branch in `op`.
+#[total]
+pub fn orphan(phase: OpPhase, event: OpEvent, gives: bool, got: i32) -> Option<i32>
+    // A new fd nobody will take is closed: dropped in flight, or dropped with its output unread.
+    ensures closes_orphans {
+        ((phase ≡ types.Abandoned × event ≡ types.Reap) ⊎ (phase ≡ types.Completed × event ≡ types.Discard)) →
+            gives ≡ true → pos 0 ≤ℤ got → result ≡ Some got
+    }
+    // Only those: an fd a live future will take, or an error, is never closed here.
+    ensures closes_only_orphans {
+        result ≢ None →
+            (result ≡ Some got) × (gives ≡ true) × (pos 0 ≤ℤ got)
+            × ((phase ≡ types.Abandoned × event ≡ types.Reap) ⊎ (phase ≡ types.Completed × event ≡ types.Discard))
+    }
+{
+    match (phase, event, gives && got >= 0) {
+        (OpPhase::Abandoned, OpEvent::Reap, true) => Some(got),
+        (OpPhase::Completed, OpEvent::Discard, true) => Some(got),
         _ => None,
     }
 }

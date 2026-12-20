@@ -5,6 +5,7 @@ use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io;
 use std::pin::Pin;
+use std::task::Poll;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1203,6 +1204,42 @@ fn every_op_transition_matches_its_row() {
 }
 
 #[test]
+fn only_an_fd_nobody_will_take_is_closed() {
+    use crate::lifecycle::{OpEvent, OpPhase, gives_fd, orphan};
+    use crate::sys::{ACCEPT, OPENAT};
+    use OpEvent::{Discard, Poll, Reap, Refuse};
+    use OpPhase::{Abandoned, Completed, Finished, InFlight, Unsubmitted};
+    // (name, phase, event, gives, got, closed): the two cells where a new fd's future is gone.
+    let rows: [(&str, OpPhase, OpEvent, bool, i32, Option<i32>); 8] = [
+        ("abandoned, reaped", Abandoned, Reap, true, 7, Some(7)),
+        ("abandoned, reaped fd 0", Abandoned, Reap, true, 0, Some(0)),
+        ("abandoned, reaped an error", Abandoned, Reap, true, -11, None),
+        ("abandoned, reaped no fd", Abandoned, Reap, false, 7, None),
+        ("completed, dropped unread", Completed, Discard, true, 7, Some(7)),
+        ("completed, dropped unread fd 0", Completed, Discard, true, 0, Some(0)),
+        ("completed, dropped an error", Completed, Discard, true, -11, None),
+        ("completed, dropped no fd", Completed, Discard, false, 7, None),
+    ];
+    for (name, phase, event, gives, got, closed) in rows {
+        assert_eq!(orphan(phase, event, gives, got), closed, "{}", name);
+    }
+    // Every other cell keeps the fd: a live future takes it, or the kernel gave none yet.
+    for phase in [Unsubmitted, InFlight, Completed, Abandoned, Finished] {
+        for event in [Poll, Reap, Discard, Refuse] {
+            let cell = (phase as u8, event as u8);
+            if cell == (Abandoned as u8, Reap as u8) || cell == (Completed as u8, Discard as u8) {
+                continue;
+            }
+            assert_eq!(orphan(phase, event, true, 7), None, "cell {:?}", cell);
+        }
+    }
+    for opcode in 0..=21u32 {
+        assert_eq!(gives_fd(opcode), opcode == ACCEPT || opcode == OPENAT, "opcode {}", opcode);
+    }
+    assert!(!gives_fd(u32::MAX));
+}
+
+#[test]
 fn every_join_transition_matches_its_row() {
     use crate::lifecycle::{JoinEvent, JoinPhase, join_next};
     use JoinEvent::{Abandon, Claim, Detach, Fill};
@@ -1874,3 +1911,95 @@ fn dropping_a_file_closes_it_on_a_worker_or_off_one() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// How many fds this process has open on sockets and files: not the rings', eventfds' and
+/// epolls' (anon inodes), which come and go as workers start and stop.
+fn open_fds() -> usize {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else { return 0 };
+    dir.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| !target.to_string_lossy().starts_with("anon_inode:"))
+        .count()
+}
+
+/// What a test does with an op that gives a new fd, once its first poll submitted it.
+#[derive(Clone, Copy, Debug, Drop)]
+enum Fate {
+    /// Dropped at once, so the op is Abandoned when its completion comes.
+    InFlight,
+    /// Dropped after its completion was reaped and before a poll took the fd.
+    Unread,
+    /// Awaited: the fd is its output's.
+    Awaited,
+}
+
+/// Polls `future` once, meets `fate`, and gives how many more fds are open than before, once
+/// its completion is reaped and the count reaches `want` or half a second passed, with the
+/// output (if any) still held.
+async fn fds_left<F: Future<Output: Drop> + Drop>(future: F, fate: Fate, want: usize) -> usize {
+    let before = open_fds();
+    let mut future = Box::pin(future);
+    let pending = core::future::poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_pending())).await;
+    assert!(pending, "{:?}: ready at its first poll", fate);
+    let output = match fate {
+        Fate::InFlight => {
+            drop(future);
+            None
+        }
+        Fate::Unread => {
+            sleep(ms(20)).await;
+            drop(future);
+            None
+        }
+        Fate::Awaited => Some(core::future::poll_fn(|context| future.as_mut().poll(context)).await),
+    };
+    // Time for the ring to reap a dropped op's completion, before the count could pass early.
+    sleep(ms(20)).await;
+    let mut left = open_fds().saturating_sub(before);
+    for _ in 0..100 {
+        if left == want {
+            break;
+        }
+        sleep(ms(5)).await;
+        left = open_fds().saturating_sub(before);
+    }
+    drop(output);
+    left
+}
+
+#[test]
+fn a_new_fd_whose_future_is_dropped_is_closed() {
+    // (name, accept or open, fate, fds left): the client connects before the accept, so the
+    // kernel gives the fd as soon as it has the op, and a dropped future's fd has no owner.
+    let rows: [(&str, bool, Fate, usize); 6] = [
+        ("an accept dropped in flight", true, Fate::InFlight, 0),
+        ("an accept dropped with its fd unread", true, Fate::Unread, 0),
+        ("an accept awaited keeps its fd", true, Fate::Awaited, 1),
+        ("an open dropped in flight", false, Fate::InFlight, 0),
+        ("an open dropped with its fd unread", false, Fate::Unread, 0),
+        ("an open awaited keeps its fd", false, Fate::Awaited, 1),
+    ];
+    let path = file_path("orphans");
+    std::fs::write(&path, b"x").expect("fixture");
+    for (name, accepts, fate, want) in rows {
+        for workers in WORKER_COUNTS {
+            let left = run(workers, {
+                let path = path.clone();
+                async move {
+                    let listener = TcpListener::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("bind");
+                    let port = listener.port().expect("port");
+                    let client = TcpStream::connect(&SocketAddr::V4(LOCALHOST, port)).await.expect("connect");
+                    let left = if accepts {
+                        fds_left(listener.accept(), fate, want).await
+                    } else {
+                        fds_left(File::open(path.as_bytes(), OpenOptions::new().read(true)), fate, want).await
+                    };
+                    drop(client);
+                    left
+                }
+            });
+            assert_eq!(left, want, "{} workers {}", name, workers);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
