@@ -1701,7 +1701,7 @@ static void close_races_router(void) {
 
 // Files (2.5): OPENAT, READ and WRITE at offsets, FSYNC, STATX, FTRUNCATE, CLOSE, one op a row in
 // order on the file the last OPENAT that succeeded opened. `on` names the path an OPENAT opens, or
-// the fd another op takes; `size` is what a STATX says. [iocp]: each completes with -EOPNOTSUPP.
+// the fd another op takes; `size` is what a STATX says. [iocp]: each file op completes with -EOPNOTSUPP.
 #define OPENED INT32_MAX
 static void files(int64_t d) {
     enum on { FILE_, MISSING, DIR_, LONG, BAD_FD };
@@ -1776,7 +1776,8 @@ static void files(int64_t d) {
         int32_t result, taken;
         run(d, &call, 1, &result, &taken);
 #ifdef _WIN32
-        CHECK(rows[i].name, result, -RATIO_EOPNOTSUPP);
+        // No OPENAT opened a file, so READ, WRITE and CLOSE meet fd -1.
+        CHECK(rows[i].name, result, rows[i].opcode >= RATIO_OPENAT ? -RATIO_EOPNOTSUPP : -RATIO_EBADF);
         continue;
 #endif
         CHECK(rows[i].name, rows[i].want == OPENED ? result >= 0 : result == rows[i].want, 1);
