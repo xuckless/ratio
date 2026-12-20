@@ -797,6 +797,16 @@ static void datagram_meta(int64_t d) {
     CHECK("an option on a pipe", ratio_set_option(pipe_fds[1], RATIO_OPT_RCVBUF, 1 << 16), -RATIO_ENOTSOCK);
 }
 
+// ACCEPT once the listener is readable, as CONTRACT.md §8 asks: ACCEPT never waits, and a
+// client's CONNECT can end before the listener holds the connection (FreeBSD's loopback
+// hands the client's last ACK to the listener later, so an ACCEPT at once gave -EAGAIN).
+static int accepted(int64_t d, int listener) {
+    struct call steps[2] = {{.op = {.opcode = RATIO_READABLE, .fd = listener}}, {.op = {.opcode = RATIO_ACCEPT, .fd = listener}}};
+    int32_t results[1], taken[1];
+    for (int k = 0; k < 2; k++) run(d, &steps[k], 1, results, taken);
+    return results[0];
+}
+
 // Stream sockets of each family: listen, CONNECT, ACCEPT, a round trip, and the addresses.
 static void streams(int64_t d) {
     static const struct {
@@ -817,9 +827,7 @@ static void streams(int64_t d) {
         int32_t results[2], taken[2];
         run(d, &connect, 1, results, taken);
         CHECK(name, results[0], 0);
-        struct call accept = {.op = {.opcode = RATIO_ACCEPT, .fd = listener}};
-        run(d, &accept, 1, results, taken);
-        int server = results[0];
+        int server = accepted(d, listener);
         CHECK(name, server >= 0, 1);
         char got[8] = {0};
         struct call io[2] = {
@@ -1063,12 +1071,11 @@ static void send_zc(int64_t d) {
     int listener = ratio_tcp_listen(0x7f000001, 0, 4), client = ratio_tcp_socket();
     struct ratio_addr at;
     CHECK("send_zc's listener", ratio_local_addr(listener, &at, sizeof at), 0);
-    struct call setup[2] = {{.op = {.opcode = RATIO_CONNECT, .fd = client}, .in = &at, .in_len = sizeof at},
-                            {.op = {.opcode = RATIO_ACCEPT, .fd = listener}}};
-    int32_t results[2], taken[2];
-    run(d, &setup[0], 1, results, taken);
-    run(d, &setup[1], 1, results, taken);
-    int server = results[0];
+    struct call connect = {.op = {.opcode = RATIO_CONNECT, .fd = client}, .in = &at, .in_len = sizeof at};
+    int32_t result, taken;
+    run(d, &connect, 1, &result, &taken);
+    CHECK("send_zc's connect", result, 0);
+    int server = accepted(d, listener);
     CHECK("send_zc's connection", server >= 0, 1);
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         const char *name = rows[i].name;
