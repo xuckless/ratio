@@ -45,6 +45,7 @@ Errors are negative `RATIO_E*` values from `driver.h`, the same numbers on every
 | 2.1 | Lent buffers ([§6](#lent-buffers)): `ratio_buf_alloc`, `ratio_buf_free`, `ratio_driver_push_buf`, `ratio_driver_take_buf`, zero copy without giving up the driver's ownership. `RATIO_SEND_ZC` ([§8](#8-opcodes-and-their-data)): a send the OS makes from the driver's buffer, whose data take frees only after the OS's notification. `ratio_driver_drain` ([§11](#11-close)): close without a leak. `RATIO_RECV_DGRAM` ([§8](#8-opcodes-and-their-data)): one datagram with its truncation flag and no sender, for a connected socket. `ratio_driver_take_buf_msg`: take_buf with take_msg's flags. `ratio_buf_bytes`: a binding's record of a lent buffer as a slice. A SEND_ZC the OS can't pin goes as a copy, flagged `RATIO_MSG_COPIED`. Close frees reaped data it held and leaves LENT buffers allocated. Nothing a 2.0 binding calls changes. |
 | 2.2 | `ratio_driver_wait_min`: a wait that gathers completions, for up to `min_usec` past the start once one is ready, bounded by `max_ns` ([§9](#9-functions)). `ratio_driver_wait` is `wait_min` with no times. `ratio_clock_ns`: the monotonic clock, for a runtime's own timers. Nothing a 2.1 binding calls changes. |
 | 2.3 | Datagrams for QUIC-grade work ([§8](#datagram-metadata)): `RATIO_SENDMSG` and `RATIO_RECVMSG` with a `struct ratio_dgram` of metadata: GSO (one send, many datagrams), GRO (one receive, many coalesced), the TOS and its ECN bits both ways, the local address and interface of each datagram both ways, for multi-homed servers. `ratio_set_option` ([§9](#socket-helpers)) and `enum ratio_option`: GRO, receiving the TOS and the packet info, the TOS sent, the buffer sizes. `RATIO_MAX_DATAGRAM_MSG`. The errors `RATIO_EDESTADDRREQ` and `RATIO_ENOPROTOOPT`. [epoll] neighbouring datagram ops go to the kernel in one `sendmmsg` or `recvmmsg`. Linux falls back to epoll at open when the kernel lacks an opcode the driver needs ([§9](#int64_t-ratio_driver_openuint32_t-entries)), rather than failing ACCEPT later. Nothing a 2.2 binding calls changes. |
+| 2.4 | `ratio_buf_return(id)` ([§6](#giving-back-from-any-thread)): `ratio_buf_free` from any thread, even racing close. The owner frees the buffer at its next call into the driver, so the lent table stays one thread's. A binding no longer has to send a buffer home to its owner's thread to free it. Nothing a 2.3 binding calls changes. |
 | 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). Errors are the `RATIO_E*` constants, Linux's numbers on every OS ([Errors](#errors)); on Linux nothing changes. |
 
 ## 3. Types
@@ -94,6 +95,7 @@ A driver handle is an `int64_t`. An address crosses the ABI as bytes with their 
 | `ratio_driver_open` | any thread; that thread becomes the driver's owner | - |
 | `push`, `wait`, `reap`, `take`, `close` | the owner only | -EBADF, and nothing changes |
 | `notify` | any thread, even racing `close` | 0 on a live handle; -EBADF once closed |
+| `ratio_buf_return` (2.4) | any thread, even racing `close` | 0: queued for the owner, who frees it at its next call; -EBADF once closed ([§6](#giving-back-from-any-thread)) |
 | `ratio_close` and the socket helpers | any thread | - |
 
 - A driver has one owner for its life. There is no hand-off: to move work between threads, open a driver on each.
@@ -164,9 +166,23 @@ Every transition, refused ones included (driver_test's `lent_buffers` walks them
 
 A lent buffer is held data like any op's while it is InFlight or Reaped: the held slot of its op's user is busy, and §7's rules on users apply unchanged.
 
+### Giving back from any thread
+
+Since 2.4, `ratio_buf_return(id)` is `ratio_buf_free` for any thread. A buffer's id names its driver's handle slot, so it takes no handle. On the owner's thread it frees at once, with `ratio_buf_free`'s results and states. On another thread it can't check the lent table, which only the owner touches. So it pushes the id onto the slot's return stack, a lock-free stack that other threads push onto and the owner empties whole (`common.c`, `take_returns`), and returns 0. The owner empties it at the start of every call that checks the owner (push, wait, reap, take, alloc, free, drain, close: `owned()`), and frees each id as `ratio_buf_free` would. An id that `ratio_buf_free` would refuse is dropped: stale, freed twice, another driver's, or one an op still has. Nothing else changes, and test builds count it (`ratio_test_dropped_returns`). The checks are the same as `ratio_buf_free`'s and only come later: a stale or double give-back can never free another buffer, since serials don't repeat.
+
+| From | Call | Returns |
+|---|---|---|
+| the owner | `ratio_buf_return(id)` | as `ratio_buf_free(d, id)`: 0, -ENOENT, -EBUSY |
+| another thread | `ratio_buf_return(id)`, the driver live | 0; the owner's next call frees it, or drops it if `ratio_buf_free` would refuse |
+| any | id 0 (no serial) | -ENOENT |
+| any | the id's slot has no driver, or its driver closed | -EBADF; the buffer stays allocated, as a LENT one at close |
+| any | memory out | -ENOMEM; the buffer stays lent |
+
+Racing close: a give-back that lands before the close is freed by it, and one after finds the slot closed (-EBADF). A buffer is freed or left allocated, never both, and never lost silently, as long as no driver opens on the slot between the give-back's two reads of it. If one does, the old id misses the new driver's serials and is dropped, and the buffer stays allocated like any LENT buffer at close. driver_test's `returns` covers the owner and another thread with every kind of id, the other thread giving back while the owner waits. `returns_race_close` runs 500 give-backs against closes, under TSan and LeakSanitizer. `driver_fuzz` gives its own ids back by free or by return at random.
+
 ### Leases
 
-`ratio_buf_bytes(const struct ratio_lent *lent)` gives `{lent->ptr, lent->size}` as a `struct ratio_bytes`, or `{a static non-null pointer, 0}` for a NULL `lent` or `ptr`. It reads only `lent`, touches no table and checks nothing, so it works on any thread, even after close. It exists for a binding that can only make a slice of foreign memory through a call: Rattle's `sys::Lease` (`src/sys.rt`) begins with a `struct ratio_lent` and gets its bytes as a slice from this call, whose result's lifetime is the `Lease`'s borrow. That is sound because of the rules above, which make a lent buffer the holder's alone: the driver touches no LENT buffer, frees one only at `ratio_buf_free` (not at close), and gives each id once. ratio keeps the rest: a `Lease` is linear, made only from `ratio_buf_alloc` or `take_buf_msg`, and spent only by `push_buf` or by its drop's `ratio_buf_free`. driver_test's `lent_buffers` checks the call.
+`ratio_buf_bytes(const struct ratio_lent *lent)` gives `{lent->ptr, lent->size}` as a `struct ratio_bytes`, or `{a static non-null pointer, 0}` for a NULL `lent` or `ptr`. It reads only `lent`, touches no table and checks nothing, so it works on any thread, even after close. It exists for a binding that can only make a slice of foreign memory through a call: Rattle's `sys::Lease` (`src/sys.rt`) begins with a `struct ratio_lent` and gets its bytes as a slice from this call, whose result's lifetime is the `Lease`'s borrow. That is sound because of the rules above, which make a lent buffer the holder's alone: the driver touches no LENT buffer, frees one only when its id is freed or given back (not at close), and gives each id once. ratio keeps the rest: a `Lease` is linear, made only from `ratio_buf_alloc` or `take_buf_msg`, and spent only by `push_buf` or by its drop's `ratio_buf_return`, on whatever thread drops it (2.4; before, a `Lease` dropped off its worker went home as an errand, or leaked off every worker). driver_test's `lent_buffers` checks the call.
 
 ## 7. Users
 
@@ -340,12 +356,13 @@ Taking is how data is freed. A binding takes after every reaped completion whose
 
 ### Lent buffers: `ratio_buf_alloc`, `ratio_buf_free`, `ratio_driver_push_buf`, `ratio_driver_take_buf`
 
-Owner only, all four; the states are [§6's](#lent-buffers). Pointer arguments (`id`, `ptr`, `size`) must be valid or NULL; NULL gives -EINVAL.
+Owner only, all four (`ratio_buf_return` excepted: any thread); the states are [§6's](#lent-buffers). Pointer arguments (`id`, `ptr`, `size`) must be valid or NULL; NULL gives -EINVAL.
 
 | Call | Returns, in the order checked |
 |---|---|
 | `int ratio_buf_alloc(int64_t d, size_t len, uint64_t *id, uint8_t **ptr)` | 0; -EBADF; -EINVAL (`len` above `RATIO_MAX_DATA`, a NULL pointer); -ENOMEM |
 | `int ratio_buf_free(int64_t d, uint64_t id)` | 0; -EBADF; -ENOENT (no lent buffer of this driver has `id`); -EBUSY (its op isn't reaped, or is a SEND_ZC the OS hasn't let go of) |
+| `int ratio_buf_return(uint64_t id)` (2.4) | Any thread. -ENOENT (id 0); -EBADF (no driver has the id's slot); on the owner's thread, `ratio_buf_free`'s; elsewhere -ENOMEM, or 0 with the free to come ([Giving back](#giving-back-from-any-thread)) |
 | `int ratio_driver_push_buf(int64_t d, const struct ratio_op *op, uint64_t id, size_t len)` | push's results, in push's order, with -EINVAL also for an opcode whose data isn't plain bytes; then -ENOENT (no such buffer; id 0); -EBUSY (an op has it); -EINVAL (`len` above its size); then push's -EBUSY (queue full) and -ENOMEM. An input op sends the buffer's first `len` bytes, an output op receives up to `len` into it; `op->len` is ignored |
 | `int ratio_driver_take_buf(int64_t d, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size)` | the bytes that arrived; -EBADF; -EINVAL (a NULL pointer); -ENOENT, -EBUSY as take; -EINVAL (data that isn't plain bytes); -ENOMEM (no room to lend). Writes `*id`, `*ptr`, `*size` only on success |
 | `struct ratio_bytes ratio_buf_bytes(const struct ratio_lent *lent)` | `{lent->ptr, lent->size}`, or `{non-null, 0}` for none ([Leases](#leases)). Any thread; never fails |

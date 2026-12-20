@@ -420,7 +420,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             else t_read(fd, bytes, sizeof bytes);
             break;
         }
-        case 9: { // lend a buffer, or give one back: the fuzzer's own, a freed one, another driver's
+        case 9: { // lend a buffer, or give one back (free or return): the fuzzer's own, a freed one, another driver's
             int k = (int)(next(&in, 1) % NBUFS);
             if (next(&in, 1) % 2 && !bufs[k].id) {
                 size_t len = (size_t)LENS[next(&in, 1) % 6];
@@ -433,7 +433,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             uint64_t ids[] = {bufs[k].id, dead, foreign, next(&in, 8)};
             int which = (int)(next(&in, 1) % 4);
-            int r = ratio_buf_free(d, ids[which]);
+            // Its own id goes back by free or, on the owner's thread alike, by ratio_buf_return.
+            int r = which == 0 && next(&in, 1) % 2 ? ratio_buf_return(ids[0]) : ratio_buf_free(d, ids[which]);
             if (which != 0) {
                 EXPECT(r == -RATIO_ENOENT || (which == 3 && ids[3] == bufs[k].id));
                 break;

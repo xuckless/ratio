@@ -51,11 +51,20 @@ static unsigned class_of(size_t len) {
 // and `owner` is written last on open and first on close, so a thread that reads its
 // own id there may use the driver without the lock: only it can close it.
 #define DRIVERS 1024
+// A lent buffer given back off its owner's thread (ratio_buf_return), until the owner frees it.
+struct returned {
+    struct returned *next;
+    uint64_t id;
+};
 static struct {
     struct shared *driver;
     uint32_t generation;
     uint64_t owner; // the owner thread's id; 0: none
+    // Lent buffers given back by other threads: a stack they push on and the owner empties at
+    // once, so the lent table stays the owner's alone. CLOSED from close to the next open.
+    struct returned *returns;
 } table[DRIVERS];
+#define CLOSED ((struct returned *)&table)
 #ifdef _WIN32
 // An SRW lock: winpthreads' mutex makes a handle the first time it is contended, which
 // would look like a new driver's fd to the tests.
@@ -112,12 +121,15 @@ static uint64_t self(void) {
     return thread_id;
 }
 
+static void take_returns(struct shared *d, struct returned *then);
+
 struct shared *owned(int64_t handle) {
     if (handle < 0) return NULL;
     uint32_t slot = (uint32_t)handle, generation = (uint32_t)((uint64_t)handle >> 32);
     if (slot >= DRIVERS) return NULL;
     if (__atomic_load_n(&table[slot].owner, __ATOMIC_ACQUIRE) != self()) return NULL;
     if (table[slot].generation != generation) return NULL;
+    take_returns(table[slot].driver, NULL);
     return table[slot].driver;
 }
 
@@ -171,6 +183,7 @@ int64_t ratio_driver_open(uint32_t entries) {
         d->lent_serial = lent_serials[slot];
         d->lent_free = LENT_NONE;
         table[slot].driver = d;
+        __atomic_store_n(&table[slot].returns, NULL, __ATOMIC_RELAXED);
         // 1 ..= INT32_MAX, so the handle stays non-negative.
         table[slot].generation = table[slot].generation % INT32_MAX + 1;
         __atomic_store_n(&table[slot].owner, self(), __ATOMIC_RELEASE);
@@ -190,6 +203,8 @@ int ratio_driver_close(int64_t handle) {
     __atomic_store_n(&table[slot].owner, 0, __ATOMIC_RELEASE);
     table[slot].driver = NULL;
     mark_driver_fds(d, 0);
+    // What was given back up to now is freed; from now on a give-back sees CLOSED.
+    take_returns(d, CLOSED);
     lent_serials[slot] = d->lent_serial;
     destroy(d);
     unlock_table();
@@ -486,9 +501,8 @@ int ratio_buf_alloc(int64_t handle, size_t len, uint64_t *id, uint8_t **ptr) {
     return 0;
 }
 
-int ratio_buf_free(int64_t handle, uint64_t id) {
-    struct shared *d = owned(handle);
-    if (!d) return -RATIO_EBADF;
+// ratio_buf_free's work once the owner is known: 0, -ENOENT or -EBUSY.
+static int free_lent(struct shared *d, uint64_t id) {
     struct lent *lent = lent_of(d, id);
     if (!lent) return -RATIO_ENOENT;
     // A HELD buffer is free to go only once the OS let go of it: its held slot goes with it.
@@ -499,6 +513,54 @@ int ratio_buf_free(int64_t handle, uint64_t id) {
     *lent = (struct lent){.next = d->lent_free, .phase = UNLENT};
     d->lent_free = (uint32_t)(lent - d->lent);
     return 0;
+}
+
+int ratio_buf_free(int64_t handle, uint64_t id) {
+    struct shared *d = owned(handle);
+    return d ? free_lent(d, id) : -RATIO_EBADF;
+}
+
+#ifdef RATIO_TEST_HOOKS
+// Test builds only: how many ids given back off the owner's thread were bad when it freed them.
+uint64_t ratio_test_dropped_returns;
+#define DROPPED_RETURN() __atomic_add_fetch(&ratio_test_dropped_returns, 1, __ATOMIC_RELAXED)
+#else
+#define DROPPED_RETURN() ((void)0)
+#endif
+
+// The owner frees what other threads gave back, with ratio_buf_free's checks: a stale, double
+// or busy id is dropped (and counted in test builds). Every owner call runs it, in owned(), and
+// close leaves `then` CLOSED.
+static void take_returns(struct shared *d, struct returned *then) {
+    if (!then && !__atomic_load_n(&table[d->slot].returns, __ATOMIC_RELAXED)) return;
+    struct returned *r = __atomic_exchange_n(&table[d->slot].returns, then, __ATOMIC_ACQUIRE);
+    while (r) {
+        struct returned *next = r->next;
+        if (free_lent(d, r->id)) DROPPED_RETURN();
+        free(r);
+        r = next;
+    }
+}
+
+int ratio_buf_return(uint64_t id) {
+    uint32_t slot = id >> 20 & (DRIVERS - 1);
+    if (!(id >> 30)) return -RATIO_ENOENT;
+    uint64_t owner = __atomic_load_n(&table[slot].owner, __ATOMIC_ACQUIRE);
+    if (!owner) return -RATIO_EBADF;
+    // Its owner frees it at once; it may read the generation, which only it can change.
+    if (owner == self()) return ratio_buf_free((int64_t)((uint64_t)table[slot].generation << 32 | slot), id);
+    struct returned *r = malloc(sizeof *r);
+    if (!r) return -RATIO_ENOMEM;
+    r->id = id;
+    r->next = __atomic_load_n(&table[slot].returns, __ATOMIC_RELAXED);
+    // Taking the whole stack at once makes this push ABA-free: a head seen again is a live one.
+    for (;;) {
+        if (r->next == CLOSED) {
+            free(r);
+            return -RATIO_EBADF;
+        }
+        if (__atomic_compare_exchange_n(&table[slot].returns, &r->next, r, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 0;
+    }
 }
 
 #ifdef RATIO_TEST_HOOKS

@@ -1034,6 +1034,135 @@ static void lent_buffers(int64_t d) {
     free(ptrs[OTHER]);
 }
 
+// What another thread gives back: `id`, `times` times, each result into `results`; then it
+// wakes `driver`'s owner, which waits meanwhile.
+struct giver {
+    int64_t driver;
+    uint64_t id;
+    int times;
+    int results[2];
+};
+static void *give_back(void *arg) {
+    struct giver *g = arg;
+    for (int k = 0; k < g->times; k++) g->results[k] = ratio_buf_return(g->id);
+    ratio_driver_notify(g->driver);
+    return NULL;
+}
+
+#ifdef RATIO_TEST_HOOKS
+extern uint64_t ratio_test_dropped_returns;
+#define DROPPED() __atomic_load_n(&ratio_test_dropped_returns, __ATOMIC_RELAXED)
+#else
+#define DROPPED() UINT64_C(0)
+#endif
+
+// ratio_buf_return (CONTRACT.md §6, "Giving back from any thread"), from the owner's thread
+// and from another while the owner waits, for each kind of id. `want` is the last give-back's
+// result; `dropped` how many the owner's next call drops (counted in test builds). After it,
+// the id is gone, but an op's: that one's buffer is still the op's, and its take_buf works.
+static void returns(int64_t d) {
+    enum who { OWNER, OTHER };
+    enum kind { LENT_ID, IN_FLIGHT, FREED_ID, ZERO, CLOSED_ID, REOPENED };
+    static const struct {
+        const char *name;
+        enum who who;
+        enum kind kind;
+        int times;
+        int want;
+        uint64_t dropped;
+    } rows[] = {
+        {"the owner gives back", OWNER, LENT_ID, 1, 0, 0},
+        {"the owner gives back twice", OWNER, LENT_ID, 2, -RATIO_ENOENT, 0},
+        {"the owner gives back an id in flight", OWNER, IN_FLIGHT, 1, -RATIO_EBUSY, 0},
+        {"the owner gives back a freed id", OWNER, FREED_ID, 1, -RATIO_ENOENT, 0},
+        {"the owner gives back id 0", OWNER, ZERO, 1, -RATIO_ENOENT, 0},
+        {"the owner gives back a closed driver's id", OWNER, CLOSED_ID, 1, -RATIO_EBADF, 0},
+        {"the owner gives back a stale id after reopen", OWNER, REOPENED, 1, -RATIO_ENOENT, 0},
+        {"another thread gives back while the owner waits", OTHER, LENT_ID, 1, 0, 0},
+        {"another thread gives back twice", OTHER, LENT_ID, 2, 0, 1},
+        {"another thread gives back an id in flight", OTHER, IN_FLIGHT, 1, 0, 1},
+        {"another thread gives back a freed id", OTHER, FREED_ID, 1, 0, 1},
+        {"another thread gives back id 0", OTHER, ZERO, 1, -RATIO_ENOENT, 0},
+        {"another thread gives back a closed driver's id", OTHER, CLOSED_ID, 1, -RATIO_EBADF, 0},
+        {"another thread gives back a stale id after reopen", OTHER, REOPENED, 1, 0, 1},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        enum kind kind = rows[i].kind;
+        // The driver the id is lent from, and the one on its slot at the give-back.
+        int64_t from = kind == CLOSED_ID || kind == REOPENED ? ratio_driver_open(8) : d;
+        uint64_t id = 0;
+        uint8_t *ptr = NULL;
+        if (kind != ZERO) CHECK(name, ratio_buf_alloc(from, 8, &id, &ptr), 0);
+        struct ratio_op read = {.user = 1, .opcode = RATIO_READ, .fd = pipe_fds[0], .offset = -1};
+        if (kind == IN_FLIGHT) CHECK(name, ratio_driver_push_buf(d, &read, id, 8), 0);
+        if (kind == FREED_ID) CHECK(name, ratio_buf_free(d, id), 0);
+        if (from != d) CHECK(name, ratio_driver_close(from), 0);
+        int64_t on = kind == REOPENED ? ratio_driver_open(8) : d;
+        if (kind == REOPENED) CHECK(name, (uint32_t)on, (uint32_t)from);
+        uint64_t dropped = DROPPED();
+        struct giver g = {.driver = on, .id = id, .times = rows[i].times};
+        if (rows[i].who == OWNER) {
+            give_back(&g);
+        } else {
+            pthread_t thread;
+            pthread_create(&thread, NULL, give_back, &g);
+            ratio_driver_wait(on, 1);
+            pthread_join(thread, NULL);
+        }
+        CHECK(name, g.results[rows[i].times - 1], rows[i].want);
+        if (rows[i].who == OTHER && rows[i].times == 2) CHECK(name, g.results[0], 0);
+        CHECK(name, ratio_buf_free(on, id), kind == IN_FLIGHT ? -RATIO_EBUSY : -RATIO_ENOENT);
+#ifdef RATIO_TEST_HOOKS
+        CHECK(name, DROPPED() - dropped, rows[i].dropped);
+#endif
+        (void)dropped;
+        if (kind == IN_FLIGHT) {
+            uint64_t back = 0;
+            uint8_t *bytes = NULL;
+            size_t size = 0;
+            CHECK(name, t_write(pipe_fds[1], "x", 1), 1);
+            for (int32_t result = NOT_YET; result == NOT_YET;) {
+                ratio_driver_wait(d, 1);
+                struct ratio_done done[4];
+                for (int k = ratio_driver_reap(d, done, 4); k > 0; k--) result = done[k - 1].result;
+            }
+            CHECK(name, ratio_driver_take_buf(d, 1, &back, &bytes, &size), 1);
+            CHECK(name, back, id);
+            CHECK(name, ratio_buf_free(d, id), 0);
+        }
+        // A closed driver's LENT buffer stays allocated, the caller's to free.
+        if (from != d) free(ptr);
+        if (kind == REOPENED) CHECK(name, ratio_driver_close(on), 0);
+    }
+}
+
+// A give-back racing close, many times: it is freed (0), or it finds the driver closed
+// (-EBADF) and the buffer stays allocated, as a LENT one at close, for the caller to free.
+// LeakSanitizer and TSan watch the rest. Nothing is dropped, since no slot reopens meanwhile.
+static void *give_back_now(void *arg) {
+    struct giver *g = arg;
+    g->results[0] = ratio_buf_return(g->id);
+    return NULL;
+}
+static void returns_race_close(void) {
+    uint64_t dropped = DROPPED();
+    for (int round = 0; round < 500; round++) {
+        int64_t d = ratio_driver_open(8);
+        uint8_t *ptr = NULL;
+        struct giver g = {.driver = d, .times = 1};
+        CHECK("give back racing close: alloc", ratio_buf_alloc(d, 8, &g.id, &ptr), 0);
+        pthread_t thread;
+        pthread_create(&thread, NULL, give_back_now, &g);
+        CHECK("give back racing close: close", ratio_driver_close(d), 0);
+        pthread_join(thread, NULL);
+        int r = g.results[0];
+        CHECK("give back racing close", r == 0 || r == -RATIO_EBADF, 1);
+        if (r == -RATIO_EBADF) free(ptr);
+    }
+    CHECK("give back racing close: none dropped", DROPPED() - dropped, 0);
+}
+
 #ifdef __linux__
 #include <errno.h>
 #include <sys/syscall.h>
@@ -1755,6 +1884,7 @@ int main(void) {
     bad_addresses(d);
     close_cuts_off(d);
     lent_buffers(d);
+    returns(d);
     send_zc(d);
     reused_fd(d);
     notify_wakes_wait(d);
@@ -1762,6 +1892,7 @@ int main(void) {
     handles(d);
     driver_fds();
     notify_races_close();
+    returns_race_close();
     close_races_router();
     drains();
     uring_only();

@@ -35,7 +35,7 @@
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATIO_DRIVER_VERSION_MAJOR 2
-#define RATIO_DRIVER_VERSION_MINOR 3
+#define RATIO_DRIVER_VERSION_MINOR 4
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -288,6 +288,13 @@ int ratio_buf_alloc(int64_t driver, size_t len, uint64_t *id, uint8_t **ptr);
 // Returns a lent buffer to the driver, with the held data of its op if that was reaped and not
 // taken. 0, or -EBADF, -ENOENT (no lent buffer has this id), -EBUSY (an op still has it).
 int ratio_buf_free(int64_t driver, uint64_t id);
+
+// ratio_buf_free from any thread, even racing close (2.4): the id names its driver. On the
+// owner's thread it frees at once, with ratio_buf_free's results. Elsewhere it queues the id and
+// returns 0; the owner frees it at its next call into the driver, with ratio_buf_free's checks,
+// and drops a stale, doubly freed or busy id (CONTRACT.md §6, "Giving back from any thread").
+// -ENOENT (id 0), -EBADF (no driver has the id's slot), -ENOMEM: the buffer stays lent.
+int ratio_buf_return(uint64_t id);
 
 // push, with the op's bytes in lent buffer `id` instead of copied in: an input op sends its
 // first `len` bytes; an output op receives up to `len` into it (op->len is ignored). For ops
