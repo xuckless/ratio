@@ -134,6 +134,10 @@ then slept to the exact earliest deadline rather than the next millisecond, whic
   N SQEs, all a sendmmsg-style op would be. The epoll backend gives neighbouring datagram ops to the kernel in one
   `sendmmsg` or `recvmmsg`.
 - **An old kernel falls back to epoll at open**, found by probing io_uring's opcodes, instead of failing ACCEPT later.
+- **The Rattle API for it.** `send_msg` and `recv_msg` on `Datagram` and `ConnectedDatagram` take and give a
+  `DgramMeta` (local address, GSO/GRO segment, TOS, interface), and `set_option` takes a `SocketOption`. They ride
+  on `transfer_with`, so their length clauses and the validity of every decoded address proved with no hand proof
+  and no new axiom. `examples/udp_echo` now echoes with GRO in and GSO out, as `examples/dgram_echo` does in C.
 
 ## In progress
 

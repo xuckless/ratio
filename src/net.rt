@@ -4,6 +4,12 @@
 //! which crosses to the driver as its portable `struct ratio_addr`: no OS sockaddr is
 //! built here.
 //!
+//! `send_msg` and `recv_msg` (driver 2.3) carry what QUIC needs besides the bytes, as a
+//! `DgramMeta`: GSO and GRO segments, the TOS and its ECN bits, and the local address and
+//! interface; `set_option` turns on what a receive reports. The OS's control messages stay
+//! in the driver. They have no `_lease` variants: the driver copies their bytes (CONTRACT.md
+//! §8, "Datagram metadata").
+//!
 //! The `_lease` ops take a `Lease` instead, a buffer the driver lent: it goes to the op and
 //! comes back with no copy either way. A lease made on another worker (its task moved) is
 //! copied once and comes back as one of this worker's. On an error the lease is freed.
@@ -98,6 +104,114 @@ pub struct Received {
     pub count: usize,
     pub from: SocketAddr,
     pub truncated: bool,
+}
+
+impl Received {
+    /// What a RECVFROM's or RECVMSG's `ratio_msg` (the head of a `ratio_dgram`) says of a
+    /// datagram that left `count` bytes in the buffer.
+    fn of(count: usize, msg: &[u8]) -> Received
+        ensures {
+            (result.count ≡ count)
+            × elim result.from [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ]
+        }
+    {
+        Received { count, from: SocketAddr::decode(msg), truncated: msg_flags(msg) & sys::MSG_TRUNC != 0 }
+    }
+}
+
+/// What a datagram carries besides its bytes and its peer (driver 2.3, sys/CONTRACT.md §8,
+/// "Datagram metadata"). Every field is in range by its type, whatever the driver wrote.
+/// All zero and `Unnamed` is a plain datagram.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct DgramMeta {
+    /// Sent: the source address, IPv4 or IPv6 (its port is ignored), `Unnamed` for the OS's
+    /// pick. Received, with `SocketOption::PacketInfo` on: the address it was sent to.
+    pub local: SocketAddr,
+    /// Sent: GSO, the bytes go as datagrams of `segment` bytes, the last maybe shorter.
+    /// Received, with `SocketOption::Gro` on: GRO, the bytes are datagrams of `segment` bytes
+    /// coalesced; `segments` cuts them apart. 0: one datagram.
+    pub segment: u16,
+    /// The IPv4 TOS or IPv6 traffic class byte, whose low 2 bits are ECN. Sent: 0 sends the
+    /// socket's own (`SocketOption::Tos`). Received, with `SocketOption::RecvTos` on.
+    pub tos: u8,
+    /// Sent: the interface to send from, 0 for any. Received, with `SocketOption::PacketInfo`
+    /// on: the one it came in on.
+    pub ifindex: u32,
+}
+
+impl DgramMeta {
+    /// The metadata in a RECVMSG's `struct ratio_dgram`. Bytes too short for one are a plain
+    /// datagram; a segment or TOS out of range is the most its field holds; the local address
+    /// is valid as `SocketAddr::decode` makes it: the claim rests on nothing the driver wrote.
+    pub fn decode(bytes: &[u8]) -> DgramMeta
+        ensures { elim result.local [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ] }
+    {
+        if bytes.len() < sys::DGRAM_BYTES {
+            return DgramMeta { local: SocketAddr::Unnamed, segment: 0, tos: 0, ifindex: 0 };
+        }
+        let segment = u32::from_ne_bytes([bytes[124], bytes[125], bytes[126], bytes[127]]);
+        let tos = u32::from_ne_bytes([bytes[248], bytes[249], bytes[250], bytes[251]]);
+        DgramMeta {
+            local: SocketAddr::decode(&bytes[128..248]),
+            segment: if segment < 65536 { segment as u16 } else { u16::MAX },
+            tos: if tos < 256 { tos as u8 } else { u8::MAX },
+            ifindex: u32::from_ne_bytes([bytes[252], bytes[253], bytes[254], bytes[255]]),
+        }
+    }
+
+    /// As the driver's `struct ratio_dgram` (`sys::DGRAM_BYTES`), to `peer`: `Unnamed` is a
+    /// connected socket's peer.
+    fn encode(&self, peer: &SocketAddr) -> Vec<u8> {
+        let mut out = peer.encode();
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&(self.segment as u32).to_ne_bytes());
+        out.extend_from_slice(&self.local.encode());
+        out.extend_from_slice(&(self.tos as u32).to_ne_bytes());
+        out.extend_from_slice(&self.ifindex.to_ne_bytes());
+        out
+    }
+
+    /// The datagrams in `bytes`, received with this metadata: GRO's coalesced ones cut at
+    /// `segment`, or all of `bytes` as one. An empty datagram gives none.
+    pub fn segments<'a>(&self, bytes: &'a [u8]) -> core::slice::Chunks<'a, u8>
+        panics_only_if { ⊥ }
+    {
+        bytes.chunks(if self.segment == 0 { usize::MAX } else { self.segment as usize })
+    }
+}
+
+/// A datagram socket's option (driver 2.3). Where the OS has none, setting it gives
+/// EOPNOTSUPP (GRO off Linux; all but the buffer sizes on Windows); an IP option on a Unix
+/// socket, ENOPROTOOPT.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum SocketOption {
+    /// `recv_msg` may give many datagrams coalesced, and their `segment` (Linux's UDP_GRO).
+    Gro(bool),
+    /// `recv_msg` gives each datagram's TOS, so its ECN bits.
+    RecvTos(bool),
+    /// `recv_msg` gives the address each datagram was sent to, and its interface.
+    PacketInfo(bool),
+    /// The TOS of every datagram sent whose `DgramMeta` names none.
+    Tos(u8),
+    /// The receive buffer, in bytes (SO_RCVBUF).
+    RecvBuffer(i32),
+    /// The send buffer, in bytes (SO_SNDBUF).
+    SendBuffer(i32),
+}
+
+/// Sets `option` of socket `fd`.
+fn set_option(fd: i32, option: SocketOption) -> io::Result<()> {
+    // Each option as the driver's RATIO_OPT_* and its int value.
+    let (name, value) = match option {
+        SocketOption::Gro(on) => (sys::OPT_GRO, on as i32),
+        SocketOption::RecvTos(on) => (sys::OPT_RECV_TOS, on as i32),
+        SocketOption::PacketInfo(on) => (sys::OPT_PKTINFO, on as i32),
+        SocketOption::Tos(tos) => (sys::OPT_TOS, tos as i32),
+        SocketOption::RecvBuffer(bytes) => (sys::OPT_RCVBUF, bytes),
+        SocketOption::SendBuffer(bytes) => (sys::OPT_SNDBUF, bytes),
+    };
+    sys::check(sys::ratio_set_option(fd, name, value))?;
+    Ok(())
 }
 
 /// An open file descriptor, closed on drop.
@@ -307,18 +421,79 @@ impl Datagram {
     {
         let (received, buffer, msg) = transfer_with(sys::RECVFROM, self.fd.0, buffer, vec![0u8; sys::MSG_BYTES]).await;
         match received {
-            Ok(count) => {
-                let got = Received { count, from: SocketAddr::decode(&msg), truncated: msg_flags(&msg) & sys::MSG_TRUNC != 0 };
-                (Ok(got), buffer)
-            }
+            Ok(count) => (Ok(Received::of(count, &msg)), buffer),
             Err(error) => (Err(error), buffer),
         }
+    }
+
+    pub fn set_option(&self, option: SocketOption) -> io::Result<()> {
+        set_option(self.fd.0, option)
+    }
+
+    /// Sends `buffer` to `addr` with `meta`: as one datagram, or with a `segment` below its
+    /// length as GSO's many (`DgramMeta`). `Unnamed` names no peer: the OS's error (Linux
+    /// EDESTADDRREQ), since this socket isn't connected.
+    pub async fn send_msg(&self, buffer: Vec<u8>, addr: &SocketAddr, meta: &DgramMeta) -> (io::Result<usize>, Vec<u8>)
+        ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+    {
+        let (sent, buffer, _) = transfer_with(sys::SENDMSG, self.fd.0, buffer, meta.encode(addr)).await;
+        (sent, buffer)
+    }
+
+    /// Receives one datagram into `buffer`, or with `SocketOption::Gro` on many coalesced,
+    /// with its sender and its metadata. One longer than `buffer` fills it, and says so.
+    pub async fn recv_msg(&self, buffer: Vec<u8>) -> (io::Result<(Received, DgramMeta)>, Vec<u8>)
+        ensures {
+            (length result.1 ≡ length buffer)
+            × elim result.0 [
+                | Ok got ↦ (got.0.count ≤ length result.1)
+                    × elim got.0.from [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ]
+                    × elim got.1.local [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ]
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        receive_msg(self.fd.0, buffer).await
     }
 }
 
 impl ConnectedDatagram {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         local_addr(self.fd.0)
+    }
+
+    pub fn set_option(&self, option: SocketOption) -> io::Result<()> {
+        set_option(self.fd.0, option)
+    }
+
+    /// Sends `buffer` to the peer with `meta`: as one datagram, or with a `segment` below its
+    /// length as GSO's many (`DgramMeta`).
+    pub async fn send_msg(&self, buffer: Vec<u8>, meta: &DgramMeta) -> (io::Result<usize>, Vec<u8>)
+        ensures { (length result.1 ≡ length buffer) × elim result.0 [ Ok count ↦ count ≤ length result.1 | Err _ ↦ ⊤ ] }
+    {
+        let (sent, buffer, _) = transfer_with(sys::SENDMSG, self.fd.0, buffer, meta.encode(&SocketAddr::Unnamed)).await;
+        (sent, buffer)
+    }
+
+    /// Receives one datagram from the peer, or with `SocketOption::Gro` on many coalesced,
+    /// with its metadata. One longer than `buffer` fills it and gives `Err` (EMSGSIZE), as
+    /// `recv` does.
+    pub async fn recv_msg(&self, buffer: Vec<u8>) -> (io::Result<(usize, DgramMeta)>, Vec<u8>)
+        ensures {
+            (length result.1 ≡ length buffer)
+            × elim result.0 [
+                | Ok got ↦ (got.0 ≤ length result.1)
+                    × elim got.1.local [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ]
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let (received, buffer) = receive_msg(self.fd.0, buffer).await;
+        match received {
+            Ok((got, _)) if got.truncated => (Err(io::Error::from_raw_os_error(sys::EMSGSIZE)), buffer),
+            Ok((got, meta)) => (Ok((got.count, meta)), buffer),
+            Err(error) => (Err(error), buffer),
+        }
     }
 
     /// Sends `buffer` as one datagram to the peer.
@@ -413,6 +588,26 @@ async fn transfer_with(opcode: u32, fd: i32, buffer: Vec<u8>, tail: Vec<u8>) -> 
             (Ok(count), whole, tail)
         }
         Err(error) => (Err(error), whole, tail),
+    }
+}
+
+/// A RECVMSG into `buffer`, with room for the driver's `struct ratio_dgram`: what came, its
+/// sender and its metadata, all decoded from whatever the driver wrote.
+async fn receive_msg(fd: i32, buffer: Vec<u8>) -> (io::Result<(Received, DgramMeta)>, Vec<u8>)
+    ensures {
+        (length result.1 ≡ length buffer)
+        × elim result.0 [
+            | Ok got ↦ (got.0.count ≤ length result.1)
+                × elim got.0.from [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ]
+                × elim got.1.local [ types.V4 _ _ ↦ ⊤ | types.V6 _ _ _ ↦ ⊤ | types.Unix path ↦ length path ≤ 108 | types.Unnamed ↦ ⊤ ]
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (received, buffer, msg) = transfer_with(sys::RECVMSG, fd, buffer, vec![0u8; sys::DGRAM_BYTES]).await;
+    match received {
+        Ok(count) => (Ok((Received::of(count, &msg), DgramMeta::decode(&msg))), buffer),
+        Err(error) => (Err(error), buffer),
     }
 }
 

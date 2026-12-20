@@ -34,6 +34,10 @@ pub const RECVFROM: u32 = 12;
 pub const SEND_ZC: u32 = 13;
 /// RECV of one datagram, whose `ratio_msg` says if it was cut (driver 2.1).
 pub const RECV_DGRAM: u32 = 14;
+/// One datagram, or GSO's many, with a `struct ratio_dgram` after its bytes (driver 2.3).
+pub const SENDMSG: u32 = 15;
+/// One datagram, or GRO's many coalesced, whose `struct ratio_dgram` take_msg gives (driver 2.3).
+pub const RECVMSG: u32 = 16;
 
 /// driver.h's `struct ratio_addr`, as bytes: family (u16), port (u16), scope (u32), path
 /// length (u32), then `PATH_MAX` bytes of address or path, all in the host's byte order.
@@ -41,6 +45,10 @@ pub const ADDR_BYTES: usize = 120;
 /// driver.h's `struct ratio_msg`: a `ratio_addr`, its flags (u32), and 4 bytes reserved.
 pub const MSG_BYTES: usize = 128;
 pub const PATH_MAX: usize = 108;
+/// driver.h's `struct ratio_dgram`: a `ratio_addr` (the peer), flags (u32), segment (u32), a
+/// `ratio_addr` (the local address), tos (u32), ifindex (u32). Its first 128 bytes are a
+/// `struct ratio_msg`.
+pub const DGRAM_BYTES: usize = 256;
 /// RATIO_AF_*.
 pub const AF_NONE: u16 = 0;
 pub const AF_INET: u16 = 1;
@@ -48,6 +56,14 @@ pub const AF_INET6: u16 = 2;
 pub const AF_UNIX: u16 = 3;
 /// RATIO_MSG_TRUNC: the datagram was longer than its buffer.
 pub const MSG_TRUNC: u32 = 1;
+
+/// RATIO_OPT_*, for `ratio_set_option`.
+pub const OPT_GRO: u32 = 1;
+pub const OPT_RECV_TOS: u32 = 2;
+pub const OPT_PKTINFO: u32 = 3;
+pub const OPT_TOS: u32 = 4;
+pub const OPT_RCVBUF: u32 = 5;
+pub const OPT_SNDBUF: u32 = 6;
 
 /// `offset` for reads and writes at the file's current position.
 pub const AT_CURSOR: u64 = u64::MAX;
@@ -71,6 +87,16 @@ pub const EPERM: i32 = 1;
 
 /// RATIO_EMSGSIZE: a datagram longer than the buffer it arrived in.
 pub const EMSGSIZE: i32 = 90;
+
+/// RATIO_EINVAL: an argument out of range, such as a SENDMSG's local address of no IP family.
+pub const EINVAL: i32 = 22;
+
+/// RATIO_EDESTADDRREQ: a SENDMSG naming no peer on a socket with none (Linux).
+pub const EDESTADDRREQ: i32 = 89;
+
+/// RATIO_EOPNOTSUPP: what the OS can't do: a socket option it lacks (GRO off Linux, an IP
+/// option on a Unix socket), or metadata it can't send.
+pub const EOPNOTSUPP: i32 = 95;
 
 /// RATIO_ENOENT: push_buf of a lent buffer this driver didn't lend (another worker's).
 pub const ENOENT: i32 = 2;
@@ -181,6 +207,7 @@ unsafe extern "C" {
     pub safe fn ratio_bind_datagram(addr: &[u8]) -> i32;
     pub safe fn ratio_connect_datagram(fd: i32, addr: &[u8]) -> i32;
     pub safe fn ratio_local_addr(fd: i32, addr: &mut [u8]) -> i32;
+    pub safe fn ratio_set_option(fd: i32, option: u32, value: i32) -> i32;
     pub safe fn ratio_close(fd: i32) -> i32;
 }
 

@@ -375,6 +375,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Cost:** a copy per op, the head's 512 bytes moving a 1200-byte datagram up a size class, and a translation per op. Not measured apart: at 1200-byte datagrams the whole path costs 0.09 ms CPU per MB with GSO or GRO, 0.9 ms without (`bench/README.md`, "QUIC-sized datagrams"); the per-datagram UDP path dominates.
 - **Where:** `sys/common.c` `push`, `write_msg`; `sys/socket.c` `to_control`, `from_control`.
 - **To reverse:** let a lent buffer carry a head in front of its payload, so GSO bursts go out of and GRO buffers land in caller-visible memory with no copy. Must hold: the head stays driver-owned while the kernel holds the op.
+- **The Rattle layer** (`send_msg`, `recv_msg` in `src/net.rt`) adds #22's cost on top: it appends the 256-byte `ratio_dgram` (encoded, or zeroed room) to the caller's buffer and `split_off`s it back, so one or two more allocations per op, and the buffer may grow once to fit the head. Not measured apart; a GSO or GRO op carries up to 64 KB, so per byte it is small.
 
 ## The account
 

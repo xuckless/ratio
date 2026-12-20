@@ -1,4 +1,5 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 rattle_binary(
     name = "udp_echo",
@@ -8,4 +9,12 @@ rattle_binary(
         "//:ratio",
         "@rattle//library/std",
     ],
+)
+
+sh_test(
+    name = "udp_echo_test",
+    size = "small",
+    srcs = ["echo_test.sh"],
+    args = ["$(rootpath :udp_echo)"],
+    data = [":udp_echo"],
 )

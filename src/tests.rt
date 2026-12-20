@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::lifecycle::{self, TimerEvent, TimerPhase};
 use crate::wheel::{self, Timer, Wheel};
 
-use crate::net::{Datagram, Listener, SocketAddr, Stream, TcpListener, TcpStream};
+use crate::net::{Datagram, DgramMeta, Listener, SocketAddr, SocketOption, Stream, TcpListener, TcpStream};
 use crate::time::{sleep, timeout};
 use crate::{run, spawn, Lease};
 
@@ -281,6 +281,158 @@ fn datagrams_keep_their_boundaries_and_name_their_sender() {
             forget(local(family));
             forget(unix_path("unix-dgram-b"));
         }
+    }
+}
+
+#[test]
+fn datagram_metadata_makes_a_round_trip() {
+    // In order on each family, a sending to b, both bound: (row, an option set on both first,
+    // what a sends, its GSO segment, its TOS, whether from a's own address, the TOS b gets,
+    // each datagram b gets with its GRO segment). b has PacketInfo on from the first row, so
+    // every datagram names b's address and an interface; RecvTos from the second.
+    let rows: [(&str, Option<SocketOption>, &[u8], u16, u8, bool, u8, &[(&[u8], u16)]); 9] = [
+        ("plain, with its sender and local address", Some(SocketOption::PacketInfo(true)), b"hello", 0, 0, false, 0, &[(b"hello", 0)]),
+        ("ECT(0) both ways", Some(SocketOption::RecvTos(true)), b"ecn", 0, 2, false, 2, &[(b"ecn", 0)]),
+        ("CE both ways", None, b"ce", 0, 3, false, 3, &[(b"ce", 0)]),
+        ("ECT(1) under a TOS of 0xb8", None, b"dscp", 0, 0xb9, false, 0xb9, &[(b"dscp", 0)]),
+        ("from a's own address", None, b"src", 0, 0, true, 0, &[(b"src", 0)]),
+        ("one datagram, within its segment", None, b"whole", 8, 0, false, 0, &[(b"whole", 0)]),
+        ("GSO without GRO: four datagrams", None, b"aaaabbbbccccdd", 4, 0, false, 0, &[(b"aaaa", 0), (b"bbbb", 0), (b"cccc", 0), (b"dd", 0)]),
+        ("GSO with GRO: one buffer of four segments", Some(SocketOption::Gro(true)), b"aaaabbbbccccdd", 4, 0, false, 0, &[(b"aaaabbbbccccdd", 4)]),
+        ("the socket's own TOS", Some(SocketOption::Tos(1)), b"own", 0, 0, false, 1, &[(b"own", 0)]),
+    ];
+    for family in ["ipv4", "ipv6"] {
+        for workers in WORKER_COUNTS {
+            run(workers, async move {
+                let a = Datagram::bind(&local(family)).expect("bind a");
+                let b = Datagram::bind(&local(family)).expect("bind b");
+                let (a_at, b_at) = (a.local_addr().expect("a's address"), b.local_addr().expect("b's address"));
+                let plain = DgramMeta { local: SocketAddr::Unnamed, segment: 0, tos: 0, ifindex: 0 };
+                // Loopback, with no port: as `local` makes it for a source, and as a RECVMSG names
+                // where a datagram came to.
+                let loopback = local(family);
+                for (row, option, sent, segment, tos, sourced, tos_got, datagrams) in rows {
+                    let at = format!("{} workers {}: {}", family, workers, row);
+                    if let Some(option) = option {
+                        a.set_option(option).expect(&at);
+                        b.set_option(option).expect(&at);
+                    }
+                    let source = if sourced { loopback.clone() } else { SocketAddr::Unnamed };
+                    let meta = DgramMeta { local: source, segment, tos, ifindex: 0 };
+                    let (written, given) = a.send_msg(sent.to_vec(), &b_at, &meta).await;
+                    assert_eq!((written.expect(&at), given), (sent.len(), sent.to_vec()), "{}", at);
+                    for (bytes, segment) in datagrams.iter().copied() {
+                        let (received, buffer) = b.recv_msg(vec![0u8; 64]).await;
+                        let (got, meta) = received.expect(&at);
+                        assert_eq!((&buffer[..got.count], got.from.clone(), got.truncated), (bytes, a_at.clone(), false), "{}", at);
+                        assert_eq!((meta.segment, meta.tos, meta.local.clone()), (segment, tos_got, loopback.clone()), "{}", at);
+                        assert!(meta.ifindex != 0, "{}: the interface it came in on", at);
+                        let cut: Vec<&[u8]> = meta.segments(&buffer[..got.count]).collect();
+                        let want: Vec<&[u8]> = bytes.chunks(if segment == 0 { bytes.len() } else { segment as usize }).collect();
+                        assert_eq!(cut, want, "{}: its segments", at);
+                    }
+                }
+                // One longer than the buffer fills it and says so; a connected socket's
+                // `recv_msg` makes that EMSGSIZE, and its `send_msg` names no peer.
+                a.send_msg(b"0123456789".to_vec(), &b_at, &plain).await.0.expect("long");
+                let (received, buffer) = b.recv_msg(vec![0u8; 4]).await;
+                let (got, _) = received.expect("long");
+                assert_eq!((got.count, got.truncated, buffer), (4, true, b"0123".to_vec()), "{} workers {}", family, workers);
+                let (a, b) = (a.connect(&b_at).expect("connect a"), b.connect(&a_at).expect("connect b"));
+                for (sent, room, want) in [(&b"peer"[..], 64, Ok(4)), (&b"0123456789"[..], 4, Err(crate::sys::EMSGSIZE))] {
+                    let ecn = DgramMeta { tos: 2, ..plain.clone() };
+                    assert_eq!(a.send_msg(sent.to_vec(), &ecn).await.0.expect("connected send_msg"), sent.len());
+                    let (received, buffer) = b.recv_msg(vec![0u8; room]).await;
+                    let got = received.map(|(count, meta)| (count, meta.tos)).map_err(|error| error.raw_os_error().unwrap_or(0));
+                    assert_eq!(got, want.map(|count| (count, 2)), "{} workers {}: {:?}", family, workers, sent);
+                    let kept = room.min(sent.len());
+                    assert_eq!(&buffer[..kept], &sent[..kept], "{} workers {}", family, workers);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn datagram_metadata_the_os_refuses_fails_at_once_and_gives_back_its_buffer() {
+    // Each row on a fresh socket: (row, family, an option set, its errno, a send's peer, its
+    // metadata, its errno). An IP option on a Unix socket is EOPNOTSUPP, as GRO on kqueue and
+    // everything but buffer sizes on IOCP; the socket still sends and receives after it, with
+    // plain metadata. A peer of `Unnamed` on a socket with none is the OS's EDESTADDRREQ, and
+    // a local address of no IP family the driver's EINVAL at push.
+    let plain = DgramMeta { local: SocketAddr::Unnamed, segment: 0, tos: 0, ifindex: 0 };
+    let from_a_path = DgramMeta { local: SocketAddr::Unix(b"/x".to_vec()), ..plain.clone() };
+    let rows: [(&str, &str, SocketOption, i32, Option<SocketAddr>, DgramMeta, i32); 6] = [
+        ("GRO on a Unix socket", "unix-dgram", SocketOption::Gro(true), crate::sys::EOPNOTSUPP, None, plain.clone(), 0),
+        ("RecvTos on a Unix socket", "unix-dgram", SocketOption::RecvTos(true), crate::sys::EOPNOTSUPP, None, plain.clone(), 0),
+        ("PacketInfo on a Unix socket", "unix-dgram", SocketOption::PacketInfo(true), crate::sys::EOPNOTSUPP, None, plain.clone(), 0),
+        ("a TOS on a Unix socket", "unix-dgram", SocketOption::Tos(2), crate::sys::EOPNOTSUPP, None, plain.clone(), 0),
+        ("to no peer", "ipv4", SocketOption::RecvBuffer(1 << 16), 0, Some(SocketAddr::Unnamed), plain.clone(), crate::sys::EDESTADDRREQ),
+        ("from a Unix address", "ipv6", SocketOption::SendBuffer(1 << 16), 0, None, from_a_path, crate::sys::EINVAL),
+    ];
+    for (row, family, option, option_errno, peer, meta, send_errno) in rows {
+        let plain = plain.clone();
+        let (option_got, send_got, returned, echoed) = run(1, async move {
+            let a = Datagram::bind(&local(family)).expect(row);
+            let b = Datagram::bind(&if family == "unix-dgram" { unix_path("refused-b") } else { local(family) }).expect(row);
+            let b_at = b.local_addr().expect(row);
+            let option_got = a.set_option(option).err().and_then(|error| error.raw_os_error()).unwrap_or(0);
+            let (sent, returned) = a.send_msg(vec![7u8; 3], &peer.unwrap_or(b_at.clone()), &meta).await;
+            let send_got = sent.err().and_then(|error| error.raw_os_error()).unwrap_or(0);
+            // After a refusal the socket still works, plain.
+            a.send_msg(b"after".to_vec(), &b_at, &plain).await.0.expect(row);
+            let mut echoed = Vec::new();
+            if send_got == 0 {
+                echoed.push(b.recv_msg(vec![0u8; 16]).await.0.expect(row).1);
+            }
+            let (received, buffer) = b.recv_msg(vec![0u8; 16]).await;
+            let (got, meta) = received.expect(row);
+            echoed.push(meta.clone());
+            forget(unix_path("refused-b"));
+            forget(local(family));
+            (option_got, send_got, returned.len(), (buffer[..got.count].to_vec(), echoed))
+        });
+        assert_eq!((option_got, send_got, returned), (option_errno, send_errno, 3), "{}", row);
+        assert_eq!(echoed.0, b"after".to_vec(), "{}", row);
+        let plain_meta = |meta: &DgramMeta| meta.segment == 0 && meta.tos == 0 && meta.local == SocketAddr::Unnamed && meta.ifindex == 0;
+        assert!(echoed.1.iter().all(plain_meta), "{}: {:?}", row, echoed.1);
+    }
+}
+
+#[test]
+fn datagram_metadata_the_driver_writes_decodes_within_bounds() {
+    // (row, segment field, TOS field, local family, local path length field, the metadata):
+    // fields past their type's range are its most, a local path keeps at most 108 bytes.
+    let rows: [(&str, u32, u32, u16, u32, DgramMeta); 5] = [
+        ("all zero: plain", 0, 0, 0, 0, DgramMeta { local: SocketAddr::Unnamed, segment: 0, tos: 0, ifindex: 7 }),
+        ("in range", 1200, 3, 1, 0, DgramMeta { local: SocketAddr::V4([127, 0, 0, 1], 0), segment: 1200, tos: 3, ifindex: 7 }),
+        ("the most of each", 65535, 255, 0, 0, DgramMeta { local: SocketAddr::Unnamed, segment: 65535, tos: 255, ifindex: 7 }),
+        ("past each", 65536, 256, 0, 0, DgramMeta { local: SocketAddr::Unnamed, segment: 65535, tos: 255, ifindex: 7 }),
+        ("a path too long", u32::MAX, u32::MAX, 3, 500, DgramMeta { local: SocketAddr::Unix([&[127u8, 0, 0, 1][..], &[0u8; 104][..]].concat()), segment: 65535, tos: 255, ifindex: 7 }),
+    ];
+    for (row, segment, tos, family, len, want) in rows {
+        let mut bytes = vec![0u8; crate::sys::DGRAM_BYTES];
+        bytes[124..128].copy_from_slice(&segment.to_ne_bytes());
+        bytes[128..130].copy_from_slice(&family.to_ne_bytes());
+        bytes[136..140].copy_from_slice(&len.to_ne_bytes());
+        bytes[140..144].copy_from_slice(&[127, 0, 0, 1]);
+        bytes[248..252].copy_from_slice(&tos.to_ne_bytes());
+        bytes[252..256].copy_from_slice(&7u32.to_ne_bytes());
+        assert_eq!(DgramMeta::decode(&bytes), want, "{}", row);
+    }
+    let plain = DgramMeta { local: SocketAddr::Unnamed, segment: 0, tos: 0, ifindex: 0 };
+    assert_eq!(DgramMeta::decode(&[0xffu8; 255]), plain, "too short to be metadata");
+    // (bytes, segment, the datagrams): 0 is one datagram, the last may be shorter, none is none.
+    let cuts: [(&[u8], u16, &[&[u8]]); 5] = [
+        (b"abcdef", 0, &[b"abcdef"]),
+        (b"abcdef", 2, &[b"ab", b"cd", b"ef"]),
+        (b"abcde", 2, &[b"ab", b"cd", b"e"]),
+        (b"abc", 8, &[b"abc"]),
+        (b"", 4, &[]),
+    ];
+    for (bytes, segment, want) in cuts {
+        let meta = DgramMeta { segment, ..plain.clone() };
+        assert_eq!(meta.segments(bytes).collect::<Vec<_>>(), want.to_vec(), "{:?} by {}", bytes, segment);
     }
 }
 

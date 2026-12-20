@@ -56,8 +56,8 @@ The whole server, with a zero-copy variant over a `Lease`, is [examples/echo](ex
 - **Datagrams for QUIC.** The driver (2.3) sends many datagrams in one GSO call and receives GRO's coalesced
   buffers, carries the ECN bits and each datagram's local address both ways, and on epoll hands neighbouring datagram
   ops to the kernel in one `sendmmsg` or `recvmmsg`: 1200-byte datagrams at 6.6 M/s sent and 7.0 M/s received on one
-  core ([bench/README.md](bench/README.md), "QUIC-sized datagrams"). In C for now (`examples/dgram_echo`); the
-  Rattle API is next.
+  core ([bench/README.md](bench/README.md), "QUIC-sized datagrams"). In Rattle, `send_msg` and `recv_msg` take and
+  give a `DgramMeta`, with `set_option` for the socket options (`examples/udp_echo`; in C, `examples/dgram_echo`).
 - **Ordinary Rust, too.** Rattle reads a `.rs` file as Rust. One client source builds with both rustc and Rattle,
   and the echo server runs from a `.rs` root.
 - **An honest account.** Benchmarks against epoll, tokio and monoio with per-connection fairness, every deliberate
@@ -78,7 +78,7 @@ Written in the [caveman-code](https://github.com/xuckless/caveman-code) style: b
 | Tasks | `src/task.rt`, `src/lifecycle.rt` | One `State` behind a lock, moved only by the proved `lifecycle::next` (`Idle`, `Scheduled`, `Running`, `Notified`, `Done`). Entering `Scheduled` is the only way into a queue. |
 | Workers | `src/runtime.rt`, `src/steal.rt` | One ring and one run queue per worker, plus a global injector. An idle worker reaps its ring, steals the back half of another's queue, then parks in its ring. A woken task runs again at most 4 times in a row, for fairness. |
 | Timers | `src/wheel.rt`, `src/time.rt` | A hierarchical timing wheel per worker, no ring op per timer. A worker with timers sleeps to 50 µs past the earliest deadline. |
-| API | `src/net.rt`, `src/time.rt` | `TcpListener`, `TcpStream`, `UnixStream`, `UdpSocket`, `UnixDatagram`, `ConnectedUdp`, with owned buffers in and out; `sleep`, `timeout`. |
+| API | `src/net.rt`, `src/time.rt` | `TcpListener`, `TcpStream`, `UnixStream`, `UdpSocket`, `UnixDatagram`, `ConnectedUdp`, with owned buffers in and out; datagram metadata (`send_msg`, `recv_msg`, `DgramMeta`, `set_option`); `sleep`, `timeout`. |
 
 Why stackless: Rattle's `asm fn` must restore `rsp` and can't call out, and its FFI forbids foreign code jumping past
 Rattle frames, so zio-style stack switching isn't sound in Rattle today ([ISSUES.md](ISSUES.md), 2). Rattle's own
@@ -91,7 +91,7 @@ in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
 | | What |
 |---|---|
-| **Proved** | The task lifecycle: no lost wakeup, Done is final, one poller per queue entry. The op lifecycle: only the kernel's completion releases an op's memory, and a dropped op waits for it. The steal arithmetic and the slab's keys. The whole crate free of undefined behaviour, every stated clause holding. What the futures give: `read` and `write` give back a buffer of the length they took and a count at most that; `write_all` gives its buffer back whole and ends a zero write with an error; a datagram's sender is a valid address; `timeout` gives only its own future's output. Leases: their lengths, and that the kernel never holds a lease the program can touch. |
+| **Proved** | The task lifecycle: no lost wakeup, Done is final, one poller per queue entry. The op lifecycle: only the kernel's completion releases an op's memory, and a dropped op waits for it. The steal arithmetic and the slab's keys. The whole crate free of undefined behaviour, every stated clause holding. What the futures give: `read` and `write` give back a buffer of the length they took and a count at most that; `write_all` gives its buffer back whole and ends a zero write with an error; a datagram's sender and local address are valid, and `recv_msg` and `send_msg` give back their buffer whole with a count at most its length; `timeout` gives only its own future's output. Leases: their lengths, and that the kernel never holds a lease the program can touch. |
 | **Proved never to panic** | Task and op transitions (whoever acts holds a ghost turn that shows the state), the slab, the queues, the thread local, `submit`, `cancel`, `schedule` and so a task's `wake_by_ref`, `lease`, `release` and a `Lease`'s drop, the timer wheel's `arm` and `disarm`, and the driver wrappers. `run` gets the root's output by construction. |
 | **Assumed** | The C driver's imports are safe at any arguments on any thread and touch only what they're given, during the call; C code can't raise a Rattle panic; a lent buffer's bytes are valid while its `Lease` is borrowed. `sys/driver.h` is written to make these true, `driver_test.c` checks them under ASan, UBSan and TSan, and `driver_fuzz.c` at random. Proving the driver itself with Frama-C is under way ([docs/VERIFICATION.md](docs/VERIFICATION.md)). |
 | **Blocked on Rattle** | That the worker loop and the ops' polls never panic: a `Waker`'s wake, clone and drop carry no contract a caller can see ([ISSUES.md](ISSUES.md), 13). What a `JoinHandle` gives: its clause can't name the future it was spawned with (14). Liveness, such as "a wake leads to a poll", can't be stated yet. |
@@ -142,8 +142,8 @@ bazel run //:ratio.dev                # the proof loop: prints open goals, or "p
 bazel test //:driver_test             # the C driver, alone
 bazel test //:ratio_test              # the runtime
 bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007; add `lease` for zero copy
-bazel run //examples/udp_echo -- 7007 # then: nc -u 127.0.0.1 7007
-bazel run //examples/dgram_echo -- 7007 # the same in C on the driver: GRO, GSO, ECN, local addresses
+bazel run //examples/udp_echo -- 7007 # then: nc -u 127.0.0.1 7007; GRO, GSO, ECN, local addresses
+bazel run //examples/dgram_echo -- 7007 # the same in C on the driver
 ```
 
 The Rattle runtime targets x86-64 Linux only (`#![targets("x86_64-linux")]`), since that is Rattle's only target
@@ -190,7 +190,8 @@ bazel test //examples/rust_echo:rust_echo_test   # rust_echo served, echo_load_r
 
 Experimental, no releases. All tests pass at 1, 2 and 8 workers. The echo server returned 500 concurrent clients'
 200 KB each, byte for byte, across 28 workers, and the UDP echo answered 200 clients × 200 datagrams of 0 to 8000
-bytes, each checked against its sender. When `run` returns each worker's state is freed, but the driver's buffers for
+bytes, each checked against its sender. The datagram metadata of driver 2.3 (GSO, GRO, ECN, local addresses) has a
+Rattle API with proved length and address clauses, tested on io_uring and epoll. When `run` returns each worker's state is freed, but the driver's buffers for
 ops still in flight leak rather than be freed under the kernel; the ring's close cancels them.
 
 Copyright 2026 xuckless. Code under Apache-2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).
