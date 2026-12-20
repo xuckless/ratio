@@ -35,7 +35,7 @@
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATIO_DRIVER_VERSION_MAJOR 2
-#define RATIO_DRIVER_VERSION_MINOR 5
+#define RATIO_DRIVER_VERSION_MINOR 6
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -365,6 +365,10 @@ struct ratio_bytes ratio_buf_bytes(const struct ratio_lent *lent);
 // A stream socket listening on `addr` (TCP: SO_REUSEADDR but on Windows; Unix: the path,
 // which must not exist).
 int ratio_listen(const void *addr, size_t addr_len, int32_t backlog);
+// ratio_listen with SO_REUSEPORT (2.6): several sockets listen on one TCP address, and the
+// kernel spreads connections over them (Linux; FreeBSD's SO_REUSEPORT_LB). -EOPNOTSUPP where
+// the OS doesn't balance (macOS, Windows) and for a Unix address.
+int ratio_listen_shared(const void *addr, size_t addr_len, int32_t backlog);
 // An unbound stream socket of `family`, for CONNECT.
 int ratio_socket(uint32_t family);
 // A datagram socket bound to `addr` (UDP, or Unix); a Unix address of length 0 binds nothing.
@@ -386,11 +390,16 @@ enum ratio_option {
     RATIO_OPT_TOS = 4,      // IP_TOS, IPV6_TCLASS: the TOS of every datagram sent
     RATIO_OPT_RCVBUF = 5,   // SO_RCVBUF, in bytes
     RATIO_OPT_SNDBUF = 6,   // SO_SNDBUF, in bytes
+    RATIO_OPT_INCOMING_CPU = 7, // SO_INCOMING_CPU (2.6, Linux): the CPU whose connections a shared listener prefers
 };
 // Sets option `option` of socket `fd` to `value`. 0 or -RATIO_E*: -EINVAL for an unknown option.
 int ratio_set_option(int32_t fd, uint32_t option, int32_t value);
 // The port a socket is bound to, or -RATIO_E*.
 int ratio_local_port(int32_t fd);
+// Pins the calling thread to the CPUs it may run on numbered `first` to `first + count - 1`
+// in the order of its affinity mask (count 0: `first` to the last), and gives the CPU number
+// of the first (2.6, Linux). -EINVAL if `first` is past the mask; -EOPNOTSUPP elsewhere.
+int ratio_pin_thread(uint32_t first, uint32_t count);
 // close(2), except it refuses with -EBADF an fd that a live driver owns. Returns 0 or -RATIO_E*.
 int ratio_close(int32_t fd);
 

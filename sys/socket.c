@@ -28,6 +28,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #include "common.h"
 
@@ -54,6 +57,7 @@ typedef int socklen_t;
 #define PKTINFO6 -1
 #define TOS4 -1
 #define TOS6 -1
+#define INCOMING_CPU -1
 #else
 typedef int sock;
 #define BAD_SOCKET (-1)
@@ -90,6 +94,11 @@ int sockets_ready(void) {
 #define PKTINFO6 IPV6_RECVPKTINFO
 #define TOS4 IP_TOS
 #define TOS6 IPV6_TCLASS
+#ifdef SO_INCOMING_CPU
+#define INCOMING_CPU SO_INCOMING_CPU
+#else
+#define INCOMING_CPU -1
+#endif
 #endif
 
 // RATIO_AF_* -> the OS's family, and how a ratio_addr's bytes fill its sockaddr.
@@ -241,21 +250,41 @@ static int kept(int fd, int failed) {
     return err;
 }
 
-int ratio_listen(const void *addr, size_t addr_len, int32_t backlog) {
+// SO_REUSEPORT that balances, by OS: -1 where there is none.
+#if defined(SO_REUSEPORT_LB)
+#define REUSEPORT SO_REUSEPORT_LB
+#elif defined(__linux__)
+#define REUSEPORT SO_REUSEPORT
+#else
+#define REUSEPORT -1
+#endif
+
+// A stream socket listening on `addr`, `shared` with others on it by SO_REUSEPORT.
+static int listen_on(const void *addr, size_t addr_len, int32_t backlog, int shared) {
     struct ratio_addr a;
     struct sockaddr_storage s;
     int32_t len;
     int bad = addr_in(addr, addr_len, &a, &s, &len);
     if (bad) return bad;
+    if (shared && (REUSEPORT < 0 || a.family == RATIO_AF_UNIX)) return -RATIO_EOPNOTSUPP;
     int fd = open_socket(a.family, SOCK_STREAM);
 #ifndef _WIN32
     // No SO_REUSEADDR on Windows: there it lets another socket take the port, and Windows
     // binds over TIME_WAIT without it.
     int on = 1;
     if (fd >= 0 && a.family != RATIO_AF_UNIX) fd = kept(fd, setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) < 0);
+    if (fd >= 0 && shared) fd = kept(fd, setsockopt(fd, SOL_SOCKET, REUSEPORT, &on, sizeof on) < 0);
 #endif
     if (fd >= 0) fd = kept(fd, bind((sock)fd, (struct sockaddr *)&s, (socklen_t)len) != 0);
     return fd >= 0 ? kept(fd, listen((sock)fd, backlog) != 0) : fd;
+}
+
+int ratio_listen(const void *addr, size_t addr_len, int32_t backlog) {
+    return listen_on(addr, addr_len, backlog, 0);
+}
+
+int ratio_listen_shared(const void *addr, size_t addr_len, int32_t backlog) {
+    return listen_on(addr, addr_len, backlog, 1);
 }
 
 int ratio_socket(uint32_t family) {
@@ -324,6 +353,7 @@ static const struct {
     [RATIO_OPT_TOS] = {IPPROTO_IP, TOS4, IPPROTO_IPV6, TOS6},
     [RATIO_OPT_RCVBUF] = {SOL_SOCKET, SO_RCVBUF, SOL_SOCKET, SO_RCVBUF},
     [RATIO_OPT_SNDBUF] = {SOL_SOCKET, SO_SNDBUF, SOL_SOCKET, SO_SNDBUF},
+    [RATIO_OPT_INCOMING_CPU] = {SOL_SOCKET, INCOMING_CPU, SOL_SOCKET, INCOMING_CPU},
 };
 #define NOPTIONS (sizeof OPTIONS / sizeof *OPTIONS)
 
@@ -477,5 +507,30 @@ void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgra
             }
         }
     }
+}
+#endif
+
+#ifdef __linux__
+int ratio_pin_thread(uint32_t first, uint32_t count) {
+    cpu_set_t allowed, pinned;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return LAST_ERROR();
+    CPU_ZERO(&pinned);
+    int cpu = -RATIO_EINVAL;
+    uint32_t seen = 0;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &allowed)) continue;
+        if (seen >= first && (count == 0 || seen - first < count)) {
+            if (cpu < 0) cpu = c;
+            CPU_SET(c, &pinned);
+        }
+        seen++;
+    }
+    if (cpu < 0) return cpu;
+    return sched_setaffinity(0, sizeof pinned, &pinned) != 0 ? LAST_ERROR() : cpu;
+}
+#else
+int ratio_pin_thread(uint32_t first, uint32_t count) {
+    (void)first, (void)count;
+    return -RATIO_EOPNOTSUPP;
 }
 #endif

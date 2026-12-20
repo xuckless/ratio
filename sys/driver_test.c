@@ -793,7 +793,7 @@ static void datagram_meta(int64_t d) {
     op = (struct ratio_op){.user = 1, .opcode = RATIO_RECVMSG, .len = RATIO_MAX_DATAGRAM_MSG + 1};
     CHECK("recvmsg too large", ratio_driver_push(d, &op, NULL, 0), -RATIO_EINVAL);
     CHECK("no option 0", ratio_set_option(pipe_fds[1], 0, 1), -RATIO_EINVAL);
-    CHECK("no option past the last", ratio_set_option(pipe_fds[1], RATIO_OPT_SNDBUF + 1, 1), -RATIO_EINVAL);
+    CHECK("no option past the last", ratio_set_option(pipe_fds[1], RATIO_OPT_INCOMING_CPU + 1, 1), -RATIO_EINVAL);
     CHECK("an option on a pipe", ratio_set_option(pipe_fds[1], RATIO_OPT_RCVBUF, 1 << 16), -RATIO_ENOTSOCK);
 }
 
@@ -841,6 +841,81 @@ static void streams(int64_t d) {
         for (int k = 0; k < 3; k++) CHECK(name, ratio_close(fds[k]), 0);
         if (at.family == RATIO_AF_UNIX) t_unlink((const char *)at.bytes);
     }
+}
+
+// Shared listeners (2.6): two on one TCP port, each taking connections, where the OS
+// balances (Linux, FreeBSD); -EOPNOTSUPP elsewhere, and for a Unix path everywhere.
+#if defined(__linux__) || defined(__FreeBSD__)
+#define SHARES 1
+#else
+#define SHARES 0
+#endif
+#ifdef __linux__
+#define INCOMING 0
+#else
+#define INCOMING (-RATIO_EOPNOTSUPP)
+#endif
+static void shared_listeners(int64_t d) {
+    struct ratio_addr at = address(RATIO_AF_INET, "shared");
+    int first = ratio_listen_shared(&at, sizeof at, 64);
+    if (!SHARES) {
+        CHECK("shared: none where the OS doesn't balance", first, -RATIO_EOPNOTSUPP);
+        return;
+    }
+    CHECK("shared: the first", first >= 0, 1);
+    CHECK("shared: its port", ratio_local_addr(first, &at, sizeof at), 0);
+    int second = ratio_listen_shared(&at, sizeof at, 64);
+    CHECK("shared: a second on the same port", second >= 0, 1);
+    CHECK("shared: a plain listener can't join", ratio_listen(&at, sizeof at, 16), -RATIO_EADDRINUSE);
+    CHECK("shared: the incoming CPU", ratio_set_option(first, RATIO_OPT_INCOMING_CPU, 0), INCOMING);
+    struct ratio_addr path = address(RATIO_AF_UNIX, "shared");
+    CHECK("shared: no Unix path", ratio_listen_shared(&path, sizeof path, 16), -RATIO_EOPNOTSUPP);
+    // The kernel picks a listener by the connection's hash: 32 connections reach both.
+    int clients[32], took[2] = {0, 0}, listeners[2] = {first, second};
+    for (int k = 0; k < 32; k++) {
+        clients[k] = ratio_socket(RATIO_AF_INET);
+        struct call connect = {.op = {.opcode = RATIO_CONNECT, .fd = clients[k]}, .in = &at, .in_len = sizeof at};
+        int32_t result, taken;
+        run(d, &connect, 1, &result, &taken);
+        CHECK("shared: connect", result, 0);
+    }
+    // ACCEPT never waits, and a connection may reach its listener after CONNECT ends (FreeBSD).
+    for (int round = 0; took[0] + took[1] < 32 && round < 100000; round++) {
+        struct call accept = {.op = {.opcode = RATIO_ACCEPT, .fd = listeners[round % 2]}};
+        int32_t result, taken;
+        run(d, &accept, 1, &result, &taken);
+        if (result < 0) continue;
+        took[round % 2]++;
+        ratio_close(result);
+    }
+    CHECK("shared: every connection accepted once", took[0] + took[1], 32);
+    CHECK("shared: both listeners took some", took[0] > 0 && took[1] > 0, 1);
+    for (int k = 0; k < 32; k++) ratio_close(clients[k]);
+    CHECK("shared: close", ratio_close(first) | ratio_close(second), 0);
+}
+
+// Pinning (2.6), on a thread of its own so the rest keep every CPU: the first allowed CPU,
+// then all from it, then one past the mask.
+static void *pin_rows(void *arg) {
+    int *got = arg;
+    got[0] = ratio_pin_thread(0, 1);
+    got[1] = ratio_pin_thread(0, 0);
+    got[2] = ratio_pin_thread(1u << 20, 1);
+    return NULL;
+}
+
+static void pinning(void) {
+    int got[3];
+    pthread_t thread;
+    pthread_create(&thread, NULL, pin_rows, got);
+    pthread_join(thread, NULL);
+#ifdef __linux__
+    CHECK("pin: one CPU", got[0] >= 0, 1);
+    CHECK("pin: from the first on", got[1], got[0]);
+    CHECK("pin: past the mask", got[2], -RATIO_EINVAL);
+#else
+    for (int k = 0; k < 3; k++) CHECK("pin: none here", got[k], -RATIO_EOPNOTSUPP);
+#endif
 }
 
 // A Unix CONNECT to a listener that doesn't accept yet never stalls the driver: a TIMEOUT
@@ -2010,6 +2085,8 @@ int main(void) {
     unwatched_beside_slot_zero(d);
     tcp_round_trip(d);
     streams(d);
+    shared_listeners(d);
+    pinning();
     pending_connect(d);
     datagrams(d);
     datagram_meta(d);
