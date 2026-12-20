@@ -48,6 +48,19 @@ bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007
 bazel run //examples/udp_echo -- 7007 # then: nc -u 127.0.0.1 7007
 ```
 
+### From ordinary Rust
+
+Rattle reads a `.rs` file as ordinary Rust (its Rust dialect: checked arithmetic, panics abort, no contracts) and proves it memory safe. Two targets use that:
+
+- `examples/rust_echo` is `examples/echo` with a `.rs` root, over ratio's API as it stands. The only change was dropping `#[unconfined]`, which a `.rs` file can't write and a `.rs` root implies. Unproved, like `examples/echo` (ISSUES.md, 16).
+- `bench/echo_load_rs` is a std-only echo load client (two threads per connection, every byte checked). The same `src/main.rs` builds with `rustc -O --edition 2024 src/main.rs` and with Rattle, where `:echo_load_rs_proved` proves it.
+
+```sh
+bazel test //examples/rust_echo:rust_echo_test   # rust_echo served, echo_load_rs_proved loading it
+```
+
+On one session (2026-12-20, load average 1–3, server on CPU 2, clients on P-cores 4–15, 64 connections × 16 KB, 2 s windows, 5 interleaved rounds, median [min–max]): `echo` 3248 [3222–3327] MB/s and `rust_echo` 3291 [3258–3339] under `echo_load.c`, within noise. The client from rustc, Rattle unproved and Rattle proved drove `echo` at 2811 [2760–2837], 2837 [2757–2850] and 2798 [2770–2817] MB/s with the same client CPU (2.14–2.16 s), and within noise again with the client alone on CPU 2 and the server on 12 workers (4490, 4450, 4504). The client's sizes: rustc 4.6 MB (427 KB stripped, dynamic), Rattle 345 KB unproved and 366 KB proved (static-pie). `rust_echo` is 675 KB against `echo`'s 625 KB.
+
 ## The driver as a standalone library
 
 `sys/` is also `libratio_driver`, a C library with no Rattle in it, for async runtimes in any language: a completion-based API (`push`, `wait`, `reap`, `take`, `notify`) where the driver owns every byte the kernel touches, so a binding never has to keep a buffer alive under the kernel.

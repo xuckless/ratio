@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The same src/main.rs builds with rustc: rustc -O --edition 2024 src/main.rs
+rattle_binary(
+    name = "echo_load_rs",
+    proved = False,
+    deps = ["@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "echo_load_rs_proved",
+    deps = ["@rattle//library/std"],
+)

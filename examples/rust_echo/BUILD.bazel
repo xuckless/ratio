@@ -1,0 +1,27 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# examples/echo with a .rs root: the Rust dialect over ratio's API.
+rattle_binary(
+    name = "rust_echo",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//:ratio",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "rust_echo_test",
+    size = "small",
+    srcs = ["echo_test.sh"],
+    args = [
+        "$(rootpath :rust_echo)",
+        "$(rootpath //bench/echo_load_rs:echo_load_rs_proved)",
+    ],
+    data = [
+        ":rust_echo",
+        "//bench/echo_load_rs:echo_load_rs_proved",
+    ],
+)
