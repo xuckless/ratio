@@ -198,8 +198,10 @@ always there. Tested: the process's fd count after an accept or open dropped in 
 
 ## In progress
 
-- **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too: see
-  [VERIFICATION.md](VERIFICATION.md).
+- **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too. Stage 0 proves 15
+  functions of `sys/common.c` (268 goals, Alt-Ergo only, each checked against vacuity and mutants): handles, lease
+  ids, the held and lent tables and the links between them. `push`, `take_msg`, the pool and `socket.c` are next:
+  [DRIVER_PROOFS.md](DRIVER_PROOFS.md).
 
 ## Corrected along the way
 

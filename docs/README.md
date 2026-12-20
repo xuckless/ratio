@@ -16,6 +16,7 @@ facts live in one place each; the others link to them.
 | Doc | Covers |
 |---|---|
 | [sys/CONTRACT.md](../sys/CONTRACT.md) | The specification every backend meets and every binding relies on: threads, buffer ownership, lent buffers, opcodes, datagram metadata (GSO, GRO, ECN, local addresses), errors, completion, cancel, close, and how epoll, kqueue and IOCP emulate io_uring |
+| [DRIVER_PROOFS.md](DRIVER_PROOFS.md) | What Frama-C/WP proves of `sys/common.c`, what it assumes, the vacuity and mutant checks behind each claim, and what is left |
 | [C_DRIVERS.md](C_DRIVERS.md) | A survey of liburing, libuv, libxev, libevent, Seastar, nginx and others, against ratio's driver, and what it could borrow |
 
 ## Performance
