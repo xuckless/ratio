@@ -80,12 +80,25 @@ _Static_assert(sizeof(struct mhead) == RATIO_MAX_DATA - RATIO_MAX_DATAGRAM_MSG, 
 // And back: a RECVMSG's control messages of `len` bytes into `dgram`'s segment, tos, local and
 // ifindex. socket.c, for every backend.
 int to_control(const struct ratio_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len);
+/*@ requires \valid_read(control + (0 .. CONTROL - 1)) && \valid(dgram);
+    assigns *dgram;
+*/
 void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgram);
 
 // `ratio`, a struct ratio_addr of `ratio_len` bytes, as the OS's sockaddr in `addr` (128
 // bytes) with its length in *len: 0, -RATIO_EAFNOSUPPORT or -RATIO_EINVAL. And back, for a
 // sockaddr of `len` bytes, into a whole struct ratio_addr. socket.c, for every backend.
+/*@ requires \valid_read((uint8_t *)ratio + (0 .. ratio_len - 1));
+    requires \valid((uint8_t *)addr + (0 .. 127)) && \valid(len);
+    requires \separated((uint8_t *)addr + (0 .. 127), len);
+    assigns ((uint8_t *)addr)[0 .. 127], *len;
+    ensures \result == 0 || \result == -RATIO_EAFNOSUPPORT || \result == -RATIO_EINVAL;
+    ensures \result == 0 ==> 0 < *len <= 128;
+*/
 int to_sockaddr(const void *ratio, size_t ratio_len, void *addr, int32_t *len);
+/*@ requires \valid_read((uint8_t *)addr + (0 .. 127)) && \valid(ratio);
+    assigns *ratio;
+*/
 void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio);
 
 // STATX's held room: the OS's stat (Linux's struct statx, 256 bytes) goes there, and its struct
@@ -167,6 +180,98 @@ struct shared {
     uint64_t lent_serial; // the last lent id's serial
 };
 
+// The handle table's size: at most this many drivers at once, and a slot fits 10 bits of a
+// lent id.
+#define DRIVERS 1024
+
+#ifdef __FRAMAC__
+#include "proof/proof.h"
+#endif
+
+// Held slot i and lent entry i of driver d, as macros, not predicates: inline, each states
+// its entry's value read from memory, which is the term a prover matches a write against.
+#define held_ok(d, i) held_val((d)->held[i], i, d, (d)->held, (d)->held_cap, (d)->lent, (d)->lent_cap)
+#define lent_ok(d, i) lent_val((d)->lent[i], d, (d)->held, (d)->held_cap, (d)->lent, (d)->lent_cap)
+
+// A lent buffer is HELD exactly while the slot of op `user` names it: each names the other,
+// so no two slots share a lent buffer, and release can give one back (LENT) knowing no
+// other op has it.
+#define lent_linked(d, i) ((d)->held[i].bytes != \null && (d)->held[i].lent != 0 ==> \
+    (d)->lent[(d)->held[i].lent - 1].phase == HELD && (d)->lent[(d)->held[i].lent - 1].user == (d)->held[i].user)
+#define held_linked(d, k) ((d)->lent[k].phase == HELD ==> (uint32_t)(d)->lent[k].user < (d)->held_cap && \
+    (d)->held[(uint32_t)(d)->lent[k].user].bytes != \null && (d)->held[(uint32_t)(d)->lent[k].user].user == (d)->lent[k].user && \
+    (d)->held[(uint32_t)(d)->lent[k].user].lent == k + 1)
+/*@ // What every function of common.c keeps true of a driver (docs/DRIVER_PROOFS.md). The
+    // per-entry predicates take an entry's value and the table's place, not memory, so a
+    // write elsewhere keeps them by congruence.
+
+    // `n` bytes at `p` that the driver may write: none of them is the driver's struct `d`,
+    // its held table (`hc` at `hb`) or its lent table (`lc` at `lb`).
+    predicate buf_in(uint8_t *p, integer n, struct shared *d, struct held *hb, integer hc, struct lent *lb, integer lc) =
+        \valid(p + (0 .. n - 1)) &&
+        (n > 0 ==> \base_addr(p) != \base_addr(d) && \base_addr(p) != \base_addr(hb) && \base_addr(p) != \base_addr(lb)) &&
+        \separated(p + (0 .. n - 1), d) &&
+        \separated(p + (0 .. n - 1), hb + (0 .. hc - 1)) &&
+        \separated(p + (0 .. n - 1), lb + (0 .. lc - 1));
+
+    // The bytes an op with data holds: its opcode's head first (OPCODES[].head), then len.
+    logic integer held_size(struct held h) = h.len + h.msg;
+
+    // Held slot i: free, or op `user`'s, with its user's low 32 bits as its index and its
+    // bytes the driver's to write: its own, or lent buffer `lent - 1`'s.
+    predicate held_val(struct held h, integer i, struct shared *d, struct held *hb, integer hc, struct lent *lb, integer lc) =
+        h.bytes != \null ==>
+            (uint32_t)h.user == i &&
+            h.opcode < RATIO_OPCODES &&
+            (h.phase == IN_OS || h.phase == NOTIFYING || h.phase == FREED) &&
+            h.len <= RATIO_MAX_DATA &&
+            h.msg == OPCODES[h.opcode].head &&
+            h.len + h.msg <= RATIO_MAX_DATA &&
+            h.lent <= lc &&
+            (h.lent != 0 ==> h.msg == 0) &&
+            buf_in(h.bytes, held_size(h), d, hb, hc, lb, lc);
+
+    // Lent entry: UNLENT and linked to an entry or none, or lent under a serial in
+    // 1 ..= LENT_SERIALS with its bytes.
+    predicate lent_val(struct lent l, struct shared *d, struct held *hb, integer hc, struct lent *lb, integer lc) =
+        (l.phase == UNLENT || l.phase == LENT || l.phase == HELD) &&
+        (l.phase == UNLENT ==> l.next == LENT_NONE || l.next < lc) &&
+        (l.phase != UNLENT ==>
+            1 <= l.serial <= LENT_SERIALS && l.size <= RATIO_MAX_DATA && buf_in(l.bytes, l.size, d, hb, hc, lb, lc));
+
+    predicate buf_ok(struct shared *d, uint8_t *p, integer n) =
+        buf_in(p, n, d, d->held, d->held_cap, d->lent, d->lent_cap);
+
+    predicate holds(struct shared *d, uint64_t user) =
+        (uint32_t)user < d->held_cap && d->held[(uint32_t)user].bytes != \null && d->held[(uint32_t)user].user == user;
+
+    // SHARED_OK's part with no quantifier.
+    predicate shape(struct shared *d) =
+        \valid(d) &&
+        d->held_cap <= 2 * RATIO_MAX_HELD && d->lent_cap <= RATIO_MAX_HELD &&
+        \valid(d->held + (0 .. d->held_cap - 1)) && \valid(d->lent + (0 .. d->lent_cap - 1)) &&
+        \separated(d, d->held + (0 .. d->held_cap - 1), d->lent + (0 .. d->lent_cap - 1)) &&
+        \base_addr(d) != \base_addr(d->held) && \base_addr(d) != \base_addr(d->lent) &&
+        (d->held_cap > 0 && d->lent_cap > 0 ==> \base_addr(d->held) != \base_addr(d->lent)) &&
+        d->slot < DRIVERS && d->lent_serial <= LENT_SERIALS &&
+        (d->lent_free == LENT_NONE || d->lent_free < d->lent_cap);
+
+*/
+// What every function of common.c keeps true of a driver: its shape, each entry, and the links
+// between them. A macro, so each part is a hypothesis of its own, with no definition to unfold.
+#define SHARED_OK(d) (shape(d) && (\forall integer i_; 0 <= i_ < (d)->held_cap ==> held_ok(d, i_)) && \
+                      (\forall integer i_; 0 <= i_ < (d)->lent_cap ==> lent_ok(d, i_)) && \
+                      (\forall integer i_; 0 <= i_ < (d)->held_cap ==> lent_linked(d, i_)) && \
+                      (\forall integer i_; 0 <= i_ < (d)->lent_cap ==> held_linked(d, i_)))
+/*@
+
+    // Caller memory of `n` bytes at `p`: none of the driver's struct or tables.
+    predicate theirs(struct shared *d, uint8_t *p, integer n) =
+        \separated(p + (0 .. n - 1), d) &&
+        \separated(p + (0 .. n - 1), d->held + (0 .. d->held_cap - 1)) &&
+        \separated(p + (0 .. n - 1), d->lent + (0 .. d->lent_cap - 1));
+*/
+
 // Take and release `table_lock`, the process-wide lock over the handle table and the fd
 // bitmap.
 void lock_table(void);
@@ -184,12 +289,23 @@ void keep_driver_fd(int fd);
 struct shared *owned(int64_t handle);
 
 // The held slot of the op with data under exactly `user`, or NULL.
+/*@ requires SHARED_OK(d);
+    assigns \nothing;
+    ensures holds(d, user) ? \result == &d->held[(uint32_t)user] : \result == \null;
+*/
 struct held *held_of(struct shared *d, uint64_t user);
 
 // Records that the completion of the op with data under `user` was reaped with `result`
 // and, for an op that reports them, `flags` (RATIO_MSG_TRUNC),
 // so take may free its bytes. Backends call it only for that op's own completion. Gives
 // its held slot, or NULL if none holds `user`.
+/*@ requires SHARED_OK(d);
+    assigns d->held[(uint32_t)user].phase, d->held[(uint32_t)user].result, d->held[(uint32_t)user].flags;
+    ensures SHARED_OK(d);
+    ensures holds(d, user) ? \result == &d->held[(uint32_t)user] : \result == \null;
+    ensures holds(d, user) ==> \result->phase == FREED && \result->result == result;
+    ensures holds(d, user) ==> \result->flags == flags || \result->flags == (flags | RATIO_MSG_COPIED);
+*/
 struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t flags);
 
 // The native error `e` (errno), as -RATIO_E* (posix.c).

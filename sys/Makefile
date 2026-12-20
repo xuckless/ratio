@@ -3,6 +3,8 @@
 #   make                  build/libratio_driver.a and build/libratio_driver.so (.dll on Windows)
 #   make test             build and run driver_test
 #   make fuzz             build driver_fuzz (clang) and run it for FUZZ_TIME seconds
+#   make prove            check common.c's contracts with Frama-C/WP (docs/DRIVER_PROOFS.md)
+#   make prove-vacuity    check that no proved function's requires is contradictory
 #   make clean
 #
 # Sanitizers: make test OUT=build/san CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
@@ -70,10 +72,37 @@ fuzz: $(OUT)/driver_fuzz
 	mkdir -p $(OUT)/corpus
 	ASAN_OPTIONS=detect_leaks=0 $(OUT)/driver_fuzz $(FUZZ_ARGS)
 
+# Frama-C 33 with Alt-Ergo 2.6, as in the framac/frama-c:33.0 image CI runs. Alt-Ergo only: Z3
+# under Why3 1.8 proves false goals (ISSUES.md, "Proof tool issues"). Every goal must be
+# proved: the run fails on any timeout or unknown. No cache, so a proof is redone, never
+# remembered. PROVE_FCT is each function whose contract WP checks; the rest of common.c is
+# trusted (docs/DRIVER_PROOFS.md names each part and why).
+PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned driver_fd held_of lent_of arrived \
+	release reaped ratio_driver_notify ratio_buf_bytes ratio_driver_take
+comma := ,
+# -wp-alias-vars=table keeps the handle table in WP's heap. Kept as a plain logic value, as WP
+# does for a global whose address C never takes, the drivers it points to were given a region
+# that made any live driver contradictory, and every contract over one held vacuously
+# (docs/DRIVER_PROOFS.md, "Mutants WP rejects").
+PROVE_TIMEOUT ?= 60
+PROVE_PAR ?= 6
+FRAMA_C := frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -wp -wp-rte -wp-init-const -wp-alias-vars=table \
+	-wp-prover alt-ergo -wp-timeout $(PROVE_TIMEOUT) -wp-par $(PROVE_PAR) -wp-memlimit 1500 -wp-cache none
+
+prove: | $(OUT)
+	$(FRAMA_C) common.c -wp-fct $(subst $(eval) ,$(comma),$(strip $(PROVE_FCT))) > $(OUT)/prove.log 2>&1; status=$$?; \
+	grep -E '^\[wp\] \[(Timeout|Unknown|Failure|Unsuccess)|Proved goals|^\[kernel\].*[Ee]rror' $(OUT)/prove.log; \
+	test $$status = 0 && grep -Eq 'Proved goals: +([0-9]+) / \1$$' $(OUT)/prove.log
+
+# Each proved function's requires must be satisfiable: WP must fail to prove `assert \false`
+# first in its body (proof/vacuity.sh).
+prove-vacuity: | $(OUT)
+	proof/vacuity.sh $(OUT) $(FRAMA_C) -- $(PROVE_FCT)
+
 $(OUT):
 	mkdir -p $@
 
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all test fuzz clean
+.PHONY: all test fuzz prove prove-vacuity clean
