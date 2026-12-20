@@ -41,6 +41,8 @@ Groups: **M** memory safety, **C** correctness or liveness, **P** provability on
 | [29](#29-datagram-metadata-ops-copy-and-carry-a-512-byte-head) | M | SENDMSG and RECVMSG copy their payload and carry a 512-byte head | The kernel reads its `msghdr`, address and control messages only from driver memory; no OS `cmsg` in bindings | a copy per op and a size class up; at 1200-byte GSO bursts 0.09 ms CPU per MB in all (not split out) | A lent buffer with room for the head, as #3's leases |
 | [30](#30-channels-a-lock-per-message-and-every-waiting-sender-woken) | C | Channels: a lock per send and receive; every waiting sender woken per receive | The queue's bounds, order and phase are proved through the lock; a woken sender that is dropped can't strand the others | not measured: a lock pair per message, and with n senders waiting, n wakes per receive | A lock-free ring with one waker handed on per slot freed |
 | [31](#31-epoll-and-kqueue-file-ops-block-the-worker) | C | epoll and kqueue: OPENAT, FSYNC, STATX, FTRUNCATE (and file READ, WRITE) are the blocking call, made by the worker | One contract for files on every backend, with no thread pool outside what the driver's tests check | 0 with a warm cache (measured: 1 GiB in 1 MiB blocks within 2% of io_uring); a cold read, a disk-bound write or an `fsync` stops the worker for its whole latency (not measured) | A blocking pool in the driver: a thread, a queue and a wake per op. io_uring, the Linux default, already runs them in kernel workers |
+| [32](#32-a-pinned-task-keeps-the-shared-engine) | P | A pinned task keeps the shared engine: a lock per transition, an `Arc`, a waker per run | One proved task and op engine for both placements (ISSUES.md 19) | not measured alone; ratio-tpc still spends 42–52% more CPU per http request than tokio-tpc, monoio and glommio | A single-thread keyed cell with a `with`, and a second engine over it |
+| [33](#33-shards-dont-balance) | C | Shards don't balance: a pinned task never moves, and a shard beside a pool takes no roaming work | A connection's task, ops and buffers stay on one core; no `wake_one` or `Idle` lock for its wakes | under CPU noise on 2 of 8 CPUs, per-connection spread 7.4 (echo) against 1.45 with stealing; with no skew the hybrid's 2 pool workers idle: −11–24% against all shards (measured) | `spawn` instead of `spawn_local` for what should roam; `pool(0)` when nothing is offloaded |
 
 ## How to read the costs
 
@@ -345,6 +347,25 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Where:** `src/task.rt` `Queued::run` (`Waker::new(task.clone())`), `src/op.rt` `Inner::poll` (`waker.clone()`).
 - **To reverse:** a waker that borrows the queued task's reference for the poll and clones only when kept (`ManuallyDrop` over the task's own `Arc`, as tokio's `waker_ref`). Must hold: a kept waker owns its reference; the borrowed one never outlives the poll.
 - **In other languages:** Rust's `Waker` API allows it (`std::task::Waker::from_raw` with a non-owning vtable); C and Zig have no wakers to count.
+
+### 32. A pinned task keeps the shared engine
+
+- **What:** a task pinned to one worker (`spawn_local`, `spawn_on`, docs/HYBRID.md) is only ever touched by that worker's thread, yet it keeps the lifecycle in an `Arc<KeyedMutex<..>>`, takes that lock per transition, its ops take theirs, and each run makes a `Waker`.
+- **Protects against:** a second task engine. The lifecycle's ghost turns are proved through `KeyedMutex::with`; Rattle's one-thread `KeyedCell` has no `with` (ISSUES.md 19), so a lock-free pinned engine would be a second `task.rt` and `op.rt` with their proofs.
+- **What a pinned task does avoid:** #1 and #4's wakes (a pinned task is never stealable, so queueing one never calls `wake_one`), #24's lock for a same-worker wake (its deque is a `RefCell`), and cache drift between cores.
+- **Cost:** not measured alone. The locks are uncontended, a few tens of ns each. At 8 workers ratio-tpc moves 3–13% more than ratio-ws and spends 8% less CPU per echoed MB, and still 42–52% more per http request than the Rust per-core runtimes (`bench/README.md`, "Thread per core").
+- **Where:** `src/task.rt` (`Task`, `Lifecycle`), `src/op.rt`, `src/runtime.rt` (`Local::pinned`).
+- **To reverse:** a `KeyedCell::with`, or a `KeyedRefCell`, and the task and op engines generic over the cell. Must hold: only the home thread ever touches a pinned task's state, which `next_task` and `Queued::run` already prove.
+- **In other languages:** glommio and monoio use `Rc` and `RefCell` for their tasks; a Rust port would do the same.
+
+### 33. Shards don't balance
+
+- **What:** a Shard (docs/HYBRID.md) runs its pinned tasks and never steals or lends; beside a pool it sends every roaming task there and takes none. A pinned task never moves, even when its shard is busy and another is idle.
+- **Protects against:** nothing; it is the choice that thread per core is. It buys locality (a connection's task, ops, buffers and completions stay on one core) and no stealing traffic.
+- **Cost:** with spinning noise on 2 of 8 CPUs, echo's per-connection spread was 7.4 on ratio-tpc against 1.45 on ratio-ws, the noisy shards' connections served late (it is 13–14 on tokio-tpc and monoio). With no heavy steps to send away, the hybrid's 2 pool workers mostly park: it moved 11–24% less than all shards. With heavy steps it wins: cold p99 697 µs against 1558 for all shards (`bench/README.md`).
+- **Where:** `src/lifecycle.rt` (`row`, `lane`), `src/runtime.rt` (`next_task`, `steal`).
+- **To reverse:** per task: `spawn` what should roam. Per runtime: more pool, fewer shards, or `run` for all pool.
+- **In other languages:** the same trade in glommio, monoio and per-core tokio; tokio's multi-thread runtime takes the other side.
 
 ## Not used
 

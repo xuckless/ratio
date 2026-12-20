@@ -196,6 +196,14 @@ result is an fd. The reap and the drop close it at once with `ratio_close`: nobo
 ring needs cutting off, and a CLOSE pushed during a drain could miss the ring's close. Proved: closed only there, and
 always there. Tested: the process's fd count after an accept or open dropped in flight, dropped unread, or awaited.
 
+## Thread per core beside work stealing (driver 2.6)
+
+The owner wanted ratio to show on busy servers and proxies, and a build where thread per core and work stealing live together. The design went first ([HYBRID.md](HYBRID.md)): a task is roaming or pinned, a worker is a Shard or a Pool worker by one table, and `lifecycle::lane` places every scheduled task. The seam was placement as data on the task, so the proved engine stayed one; a lock-free pinned engine would have been a second `task.rt`, since Rattle's one-thread `KeyedCell` has no `with` (ISSUES.md 19). The run gate is one check in `next_task`, which made "a pinned task runs only on its home" a clause, not an argument: `Queued`'s model became its `Home`, and `Queued::run(at)` requires it. Every new clause was mutation-checked on the first try.
+
+The test of `bind_shard` failed at first, and was right to: all 32 connections went to one shard. Each shard's listener had SO_INCOMING_CPU, and the test's client ran on a shard, so on loopback every connection's packets were handled on that shard's CPU and Linux gave each to its listener. The test now asserts that steering, and the benchmark notes that on loopback with clients elsewhere the option is inert.
+
+The numbers, in a noisy session (`bench/README.md`, "Thread per core"): all shards beat ratio's own stealing by 3–13% in throughput with less CPU per MB; the hybrid, sending heavy requests to its pool, gave cold connections a p99 of 697 µs under skew against 1457–1563 µs for every per-core runtime; and ratio still trails tokio, monoio and glommio per request, now by its per-op costs rather than its scheduler.
+
 ## In progress
 
 - **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too. Stage 0 proves 15

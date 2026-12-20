@@ -163,3 +163,11 @@ Conditions:
 
 Measured: throughput, p50/p99/p999 (and the cold connections' for http), server CPU per MB or
 per request, several rounds with the order rotated, medians with [min–max].
+
+## Results
+
+In `bench/README.md`, "Thread per core and the hybrid". In short: all shards beat ratio's work stealing by 3–13%
+in throughput at less CPU per MB; the hybrid gives cold connections the best tail under skew of any server
+measured (p99 697 µs, p999 839) and costs 11–24% of throughput when nothing is skewed; noise on a shard's CPU hurts
+every pinned design, the hybrid's shards included; and ratio still trails the Rust per-core runtimes per request,
+by the per-op costs of THROUGHPUT_NERFS #2, #3 and #25 (#32 and #33 are this design's own).

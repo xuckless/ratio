@@ -22,6 +22,73 @@ asking for `/work/1000` (0.8 ms of CPU). 3 rounds, medians [min–max], every ru
 | http, requests/s | 785 k [783 k–789 k] | 683 k [642 k–688 k] | 716 k [654 k–722 k] |
 | http p50/p99/p999 µs (cold, skew) | 261/697/861 | 248/2948/4120 | 291/1341/2318 |
 
+## Thread per core and the hybrid, against tokio, monoio and glommio (one session)
+
+`tpc.py bin 5` (every run in `results-tpc.csv`), as the baseline above: server on CPUs 0-7, 8 workers. ratio-ws
+is `run(8)`; ratio-tpc `Builder::new().shards(8)`, a `bind_shard` listener per shard and `spawn_local` per
+connection; ratio-hybrid `shards(6).pool(2)`, the same on 6 shards, its http sending each `/work` to the pool.
+tokio-tpc is a `current_thread` runtime per pinned core with SO_REUSEPORT. **This session was noisy**: the
+machine ran other agents' work, ratio-ws's idle echo came out at 9360 MB/s here against 15 712 in the baseline, and
+many ranges are wide. Every server shared the same noise, in rotated order, so compare within a column; per-unit CPU
+is the steadier number.
+
+Throughput (MB/s; http requests/s), medians of 5:
+
+| workload, condition | ratio-ws | ratio-tpc | ratio-hybrid | tokio-mt | tokio-tpc | monoio | glommio | epoll |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| echo, idle | 9360 | 9609 | 8511 | 10 400 | 10 709 | 10 192 | **10 927** | 10 841 |
+| echo, busy | 8760 | 9393 | 7801 | 10 844 | **11 090** | 10 119 | 11 002 | 10 827 |
+| proxy, idle | 3002 | 3299 | 2748 | **4696** | 4181 | 3138 | 3848 | |
+| proxy, busy | 3178 | 3594 | 3159 | 4009 | **4822** | 4031 | 4611 | |
+| http, idle | 563 k | 619 k | 472 k | 592 k | 746 k | **791 k** | 777 k | |
+| http, busy | 588 k | 591 k | 474 k | 474 k | 809 k | 747 k | **863 k** | |
+| http, skew | 619 k | 610 k | 531 k | 656 k | 725 k | **761 k** | 725 k | |
+
+Latency, p50 / p99 / p999 µs (http skew: the 254 cold connections only):
+
+| workload, condition | ratio-ws | ratio-tpc | ratio-hybrid | tokio-mt | tokio-tpc | monoio | glommio | epoll |
+|---|---|---|---|---|---|---|---|---|
+| echo, idle | 170/308/2988 | 165/356/3010 | 179/373/**723** | 146/635/3482 | 140/321/3100 | 140/326/1513 | 173/351/3204 | 151/344/3218 |
+| echo, busy | 134/2295/3617 | 141/946/1275 | 147/710/3311 | 186/656/**720** | 106/981/1053 | 112/994/1084 | 138/857/2594 | 126/**363**/1481 |
+| proxy, idle | 391/947/3576 | 335/895/3006 | 345/655/**885** | 343/1173/3312 | 272/**558**/1286 | 263/877/2268 | 335/756/3374 | |
+| proxy, busy | 279/3773/6048 | 354/3237/3794 | 451/3503/3836 | 650/1723/**2076** | 290/1745/3543 | 321/1985/3567 | 349/3301/3897 | |
+| http, skew (cold) | 268/2796/3578 | 335/1558/2594 | 482/**697/839** | 359/975/1657 | 256/1548/2522 | 250/1457/2032 | 268/1562/1862 | |
+
+Server CPU per unit (ms per MB; http µs per request):
+
+| workload, condition | ratio-ws | ratio-tpc | ratio-hybrid | tokio-mt | tokio-tpc | monoio | glommio | epoll |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| echo, idle | 0.674 | 0.617 | 0.524 | 0.554 | 0.410 | 0.464 | 0.504 | **0.408** |
+| proxy, idle | 1.788 | 1.788 | 1.505 | 1.099 | 1.251 | 1.505 | 1.373 | |
+| http, idle | 8.55 | 8.00 | 7.80 | 5.65 | 5.55 | **5.27** | 5.65 | |
+| http, skew | 8.74 | 9.02 | 9.10 | 7.03 | 6.44 | **6.25** | 6.95 | |
+
+What it says:
+
+- **Thread per core beats ratio's own work stealing** on every throughput point but busy http (equal): echo +3% idle and +7%
+  busy, proxy +10% and +13%, http +10% idle, with 8% less CPU per MB on echo. Under noise its echo p99 is 946 µs
+  against work stealing's 2295.
+- **The hybrid is the one that handles skew.** With 2 connections asking for 0.8 ms of CPU each, the other 254 get a
+  p99 of 697 µs and a p999 of 839 on ratio-hybrid, against 1558/2594 on ratio-tpc, 2796/3578 on ratio-ws, and
+  1457–1563 / 1862–2522 on every per-core runtime; only tokio-mt's work stealing comes close (975/1657). The heavy
+  requests run on the pool, so a shard that took a hot connection keeps serving its cold ones.
+- **The hybrid costs throughput where nothing is skewed**: 6 shards serve the connections while 2 pool workers mostly
+  park, so it moves 11–24% less than ratio-tpc and spends the least CPU per unit of the three. A hybrid is for
+  workloads that have heavy steps to send away.
+- **Noise on two CPUs hurts every pinned runtime's tail**, ratio's included: the connections hashed to a noisy shard
+  wait (echo spread 7.4 for ratio-tpc, 13–14 for tokio-tpc and monoio). The hybrid doesn't fix this: its shards are
+  pinned too, and the noise sat on two of them on purpose (`tpc.py`, `CPUS`). Stealing does even out the
+  connections (ratio-ws spread 1.45, tokio-mt 1.04), at a cost in tail latency here.
+- **ratio still trails the Rust per-core runtimes** on http, by 17–22% idle and 21–32% busy, and on proxy trails
+  tokio and glommio by 14–30% while it edges monoio; it spends 42–52% more CPU per request (8.0 against 5.3–5.7 µs). Thread per core removed the scheduler's share of the gap; what is left is
+  per op: the driver's copies (#3), a lock per op and transition, kept on pinned tasks too (#2, ISSUES.md 19), and
+  a waker per run (#25).
+- **SO_INCOMING_CPU did nothing measurable here, and can't on loopback with the clients on other cores**: the CPU that
+  handles a loopback connection's packets is the client's, which is no shard's, so the kernel falls back to the hash.
+  `ratio_test` shows the steering itself works: a connection made from a shard's CPU is accepted by that shard's
+  listener every time. On a NIC with RSS or RFS steering to the shards' CPUs it is the point of the option; not
+  measured here.
+
 ## Current comparison (main at 2c8bf2d, one session)
 
 Six echo servers, all reading **16 KB** at a time and writing it all back: ratio's `examples/echo` copying (`ratio`) and through one `ratio::Lease` per connection (`lease`, `echo PORT lease`), both `bazel build -c opt`; `epoll_echo.c` (`-O2`); `tokio_echo/` and `monoio_echo/` (`--release`); and `driver_echo.c lent` (`driver`), a one-thread C echo straight on `libratio_driver` with lent buffers (`push_buf` / `take_buf`, no copy), `-O2`, so 1 worker only. main at 2c8bf2d has cap-4 run-again scheduling (`FRONT_RUNS`), the `poll_io` zeroing fix and leases since the table below it.
