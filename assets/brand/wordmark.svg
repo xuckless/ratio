@@ -1,0 +1,13 @@
+<!-- ratio wordmark: the letters drawn as strokes on a 100-unit grid. Copyright 2026 xuckless, Apache-2.0 with the code. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 100" width="240" height="100" role="img" aria-label="ratio">
+  <style>g{stroke:#141414}circle.dot{fill:#141414}@media (prefers-color-scheme:dark){g{stroke:#FFFFFF}circle.dot{fill:#FFFFFF}}</style>
+<g fill="none" stroke-width="12" stroke-linecap="butt" stroke-linejoin="round">
+  <path d="M6 96 V36 M6 68 C6 50 18 42 38 42"/>
+  <circle cx="78" cy="66" r="24"/>
+  <path d="M102 36 V96"/>
+  <path d="M130 14 V76 Q130 90 146 90 M116 42 H146"/>
+  <path d="M166 36 V96"/>
+  <circle cx="208" cy="66" r="24"/>
+</g>
+<circle class="dot" cx="166" cy="18" r="7" stroke="none"/>
+</svg>

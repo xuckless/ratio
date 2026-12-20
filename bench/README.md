@@ -1,5 +1,11 @@
 # Echo benchmark: ratio against epoll, tokio and monoio
 
+Where to look:
+
+- **Now:** [Current comparison](#current-comparison-main-at-2c8bf2d-one-session), with per-connection fairness; [Leases against copies](#leases-against-copies-echo-and-echo-port-lease); [Rust dialect](#rust-dialect-one-source-two-compilers).
+- **Why each choice:** the experiments below, in order: the scheduler fix, driver per-op costs, the liveness fix, fewer locks per op, kernel-side io_uring flags, submission order (`FRONT_RUNS`), gathering completions, timers. Each deliberate cost they found is priced in [THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md); where the CPU goes is in [PROFILE.md](PROFILE.md).
+- **Run it yourself:** [Method](#method) and [Reproduce](#reproduce).
+
 ## Current comparison (main at 2c8bf2d, one session)
 
 Six echo servers, all reading **16 KB** at a time and writing it all back: ratio's `examples/echo` copying (`ratio`) and through one `ratio::Lease` per connection (`lease`, `echo PORT lease`), both `bazel build -c opt`; `epoll_echo.c` (`-O2`); `tokio_echo/` and `monoio_echo/` (`--release`); and `driver_echo.c lent` (`driver`), a one-thread C echo straight on `libratio_driver` with lent buffers (`push_buf` / `take_buf`, no copy), `-O2`, so 1 worker only. main at 2c8bf2d has cap-4 run-again scheduling (`FRONT_RUNS`), the `poll_io` zeroing fix and leases since the table below it.
@@ -66,7 +72,7 @@ At 1 worker every server keeps its pinned CPU busy the whole run (task-clock is 
 
 **Since 3f694ba.** ratio: 1 w +14% (64 × 16 KB, 3050 → 3486) and +23% (512 × 200 KB, 1888 → 2328), from cap-4; 28 w +5–6%; 1 w latency 354 / 424 → 371 / 429, the cap's cost in ping-pong. epoll and tokio came out 12–15% lower at 1 w × 64 × 16 KB than in that quieter session (about the same at 512 × 200 KB), so part of the move from 51% to 67% of tokio there is the machine; 39% → 48% of epoll at 512 × 200 KB is ratio's own.
 
-**What is left.** At 1 worker ratio and lease are where a bare io_uring echo is (driver, monoio), so the gap to epoll and tokio is mostly on the kernel side: io_uring's per-op path and serving ~60 sockets per batch instead of one socket until it would block; the cap of 4 (#23) is the price of fairness: epoll and tokio are faster at 1 worker partly by being unfair (Fairness, above), and an epoll capped like ratio (`epoll-r4`) is the fair floor, 20–23% below ratio's CPU per MB. `uring_proto e` (depth-first, no cap) only looked like it reached epoll: it serves a few connections and starves the rest (`PROFILE.md`, "At 4e71b99"). On the user side lease still spends 241k cycles per MB to the driver echo's 20: the locks per op (#2, #24), wakers (#25), parking (#4) and the op cells (#5). At 28 workers, stealing a busy worker's last task (#1, −16–18%) and the lock per op under contention add to that. Each is accounted, with its cost, in `docs/THROUGHPUT_NERFS.md` ("The account").
+**What is left.** At 1 worker ratio and lease are where a bare io_uring echo is (driver, monoio), so the gap to epoll and tokio is mostly on the kernel side: io_uring's per-op path and serving ~60 sockets per batch instead of one socket until it would block; the cap of 4 (#23) is the price of fairness: epoll and tokio are faster at 1 worker partly by being unfair (Fairness, above), and an epoll capped like ratio (`epoll-r4`) is the fair floor, 20–23% below ratio's CPU per MB. `uring_proto e` (depth-first, no cap) only looked like it reached epoll: it serves a few connections and starves the rest (`PROFILE.md`, "At 4e71b99"). On the user side lease still spends 241k cycles per MB to the driver echo's 20: the locks per op (#2, #24), wakers (#25), parking (#4) and the op cells (#5). At 28 workers, stealing a busy worker's last task (#1, −16–18%) and the lock per op under contention add to that. Each is accounted, with its cost, in `THROUGHPUT_NERFS.md` ("The account").
 
 ## Superseded: comparison at 3f694ba
 
@@ -94,7 +100,7 @@ Server CPU (cores, median): at 1 worker all four use 0.6–0.8 of their one core
 - **28 workers, throughput: epoll, then tokio and monoio within 3–9% of it.** ratio is last at 80–81% of epoll, 82–88% of tokio and 85–89% of monoio, while using the most CPU.
 - **28 workers, latency: close to a tie.** p99 is 392–415 µs for all four (ratio worst, by 2–6%); ratio's p50 is 18% above tokio's.
 
-The remaining gap is probably ratio's per-op user-space cost (about 13 lock pairs per op, the driver's copy per op, refcounts) and the deliberate safety and provability costs listed in `docs/THROUGHPUT_NERFS.md`, as profiled in `bench/PROFILE.md`.
+The remaining gap is probably ratio's per-op user-space cost (about 13 lock pairs per op, the driver's copy per op, refcounts) and the deliberate safety and provability costs listed in `THROUGHPUT_NERFS.md`, as profiled in `bench/PROFILE.md`.
 
 **Machine state and fairness.**
 
@@ -106,7 +112,7 @@ The remaining gap is probably ratio's per-op user-space cost (about 13 lock pair
 
 ## Leases against copies (`echo` and `echo PORT lease`)
 
-The same ratio echo, copying (`read`, `write_all`) or through one `ratio::Lease` per connection (`read_lease`, `write_all_lease`: the driver lends its buffer, so neither the read nor the write copies; `docs/THROUGHPUT_NERFS.md` #3). Built with `bazel build -c opt //examples/echo`. 1 worker: server on CPU 2, `echo_load` with 8 threads on the E-cores 16–27; 28 workers: server unpinned. Each point is a block: 40 s of every CPU spinning (the package drops to its sustained power after about 28 s), then 5 rounds, the two servers in an order rotated each round, each measured over 2 s by `/proc` CPU time and `perf stat` user cycles. Medians [min–max]; every run is in `results-leases.csv`. The machine had other load, so read the per-MB columns first.
+The same ratio echo, copying (`read`, `write_all`) or through one `ratio::Lease` per connection (`read_lease`, `write_all_lease`: the driver lends its buffer, so neither the read nor the write copies; `THROUGHPUT_NERFS.md` #3). Built with `bazel build -c opt //examples/echo`. 1 worker: server on CPU 2, `echo_load` with 8 threads on the E-cores 16–27; 28 workers: server unpinned. Each point is a block: 40 s of every CPU spinning (the package drops to its sustained power after about 28 s), then 5 rounds, the two servers in an order rotated each round, each measured over 2 s by `/proc` CPU time and `perf stat` user cycles. Medians [min–max]; every run is in `results-leases.csv`. The machine had other load, so read the per-MB columns first.
 
 | workers | point | MB/s copy | MB/s lease | CPU ms/MB copy | CPU ms/MB lease | change per round |
 |---:|---|---:|---:|---:|---:|---:|
@@ -119,7 +125,7 @@ Leases remove 27–39% of one worker's user cycles per MB, which is 6–7% of it
 
 ## Older runs: ratio against epoll at 4 KB reads (superseded)
 
-Everything from here down was measured at 4 KB reads, before later runtime changes, and in sessions whose clock state differed; the table above supersedes its numbers. It is kept for the history of the fixes and the method details.
+This section's tables, through "Reading it", were measured at 4 KB reads, before later runtime changes, and in sessions whose clock state differed; the tables above supersede their numbers. They are kept for the history of the fixes and the method details. The sections after them are experiments in the order they were run, each with its own date, method and read size.
 
 ratio's `examples/echo` against `epoll_echo.c`, a C server with one SO_REUSEPORT listener and one level-triggered epoll loop per thread. Both read at most 4096 bytes per connection and write them all back before reading again, and neither sets `TCP_NODELAY`.
 
@@ -388,7 +394,13 @@ All within noise, spread within earlier levels. A worker with I/O in flight rare
 | | exact, 100 µs | 0.80 [0.74–0.85] | 44 [40–51] | 163 [136–165] |
 | | exact, 250 µs | 0.62 [0.58–0.64] | 115 [89–123] | 408 [400–460] |
 
-ratio uses 50 µs (Linux's default timer slack). With it, CPU per timer op is 3.5× (sleep) and 7× (timeout) less than with TIMEOUT ops at 1 worker, and 1.4× and 2.3× less at 16, at tens of µs of lateness. Most of the cost left at 16 workers is waking: each worker sleeps and wakes per batch of timers. Where timers are dropped, as most timeouts are, the wheel is also far more punctual: the TIMEOUT ops and their CANCELs queued behind each other in the ring, up to 34 ms late at p99. The 1 ms wheel was cheapest, at a millisecond of lateness (`docs/THROUGHPUT_NERFS.md` #27 has the trade).
+ratio uses 50 µs (Linux's default timer slack). With it, CPU per timer op is 3.5× (sleep) and 7× (timeout) less than with TIMEOUT ops at 1 worker, and 1.4× and 2.3× less at 16, at tens of µs of lateness. Most of the cost left at 16 workers is waking: each worker sleeps and wakes per batch of timers. Where timers are dropped, as most timeouts are, the wheel is also far more punctual: the TIMEOUT ops and their CANCELs queued behind each other in the ring, up to 34 ms late at p99. The 1 ms wheel was cheapest, at a millisecond of lateness (`THROUGHPUT_NERFS.md` #27 has the trade).
+
+## Rust dialect: one source, two compilers
+
+`examples/rust_echo` is `examples/echo` with a `.rs` root, and `bench/echo_load_rs` is a std-only echo load client (two threads per connection, every byte checked) whose one `src/main.rs` builds with `rustc -O --edition 2024 src/main.rs` and with Rattle, unproved or proved (`:echo_load_rs_proved`). `bazel test //examples/rust_echo:rust_echo_test` serves `rust_echo` and loads it with the proved client.
+
+One session (2026-12-20, load average 1–3, server on CPU 2, clients on P-cores 4–15, 64 connections × 16 KB, 2 s windows, 5 interleaved rounds, median [min–max]): `echo` 3248 [3222–3327] MB/s and `rust_echo` 3291 [3258–3339] under `echo_load.c`, within noise. The client from rustc, Rattle unproved and Rattle proved drove `echo` at 2811 [2760–2837], 2837 [2757–2850] and 2798 [2770–2817] MB/s with the same client CPU (2.14–2.16 s), and within noise again with the client alone on CPU 2 and the server on 12 workers (4490, 4450, 4504). The client's sizes: rustc 4.6 MB (427 KB stripped, dynamic), Rattle 345 KB unproved and 366 KB proved (static-pie). `rust_echo` is 675 KB against `echo`'s 625 KB.
 
 ## Notes
 

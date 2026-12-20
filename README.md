@@ -1,10 +1,31 @@
-# ratio
+<p align="center"><img src="assets/brand/wordmark.svg" alt="ratio" height="44"></p>
+<p align="center"><a href="https://github.com/xuckless/ratio/actions/workflows/driver.yml"><img src="https://github.com/xuckless/ratio/actions/workflows/driver.yml/badge.svg" alt="driver CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0"></a> <a href="https://github.com/anthropics/rattle"><img src="https://img.shields.io/badge/built%20with-Rattle-555" alt="Built with Rattle"></a></p>
 
-An async I/O runtime for [Rattle](https://github.com/anthropics/rattle): io_uring underneath, stackless tasks on work-stealing workers above. In the spirit of tokio and zio, and being proved in stages.
+**An async I/O runtime, proved in stages.** ratio is written in [Rattle](https://github.com/anthropics/rattle):
+io_uring underneath, stackless tasks on work-stealing workers above, in the spirit of tokio and zio. Its C driver is
+a standalone library for any language, with io_uring, kqueue and IOCP backends. Every speed it gives up for safety or
+for proofs is measured and listed in **[THROUGHPUT_NERFS.md](THROUGHPUT_NERFS.md)**, with the one change that takes
+each back.
 
-Rattle is Anthropic's research-preview, dependently typed systems language. ratio is an independent experiment in it, not an Anthropic project.
+Rattle is Anthropic's research-preview, dependently typed systems language. ratio is an independent experiment in it,
+not an Anthropic project.
 
 ```rattle
+async fn echo(stream: TcpStream) {
+    let mut buffer = vec![0u8; 16384];
+    loop {
+        let (read, filled) = stream.read(buffer).await;   // the buffer is the op's until the kernel is done
+        let Ok(count) = read else { return };
+        if count == 0 { return; }
+        let mut reply = filled;
+        reply.truncate(count);
+        let (written, mut sent) = stream.write_all(reply).await;
+        if written.is_err() { return; }
+        sent.resize(16384, 0);
+        buffer = sent;                                    // the same allocation serves the next read
+    }
+}
+
 ratio::run(workers, async {
     let listener = TcpListener::bind(&SocketAddr::V4([127, 0, 0, 1], 7007))?;
     loop {
@@ -14,23 +35,90 @@ ratio::run(workers, async {
 });
 ```
 
+The whole server, with a zero-copy variant over a `Lease`, is [examples/echo](examples/echo/src/main.rt).
+
+## What you get
+
+- **Cancellation that can't corrupt memory.** Dropping a future mid-read never frees memory the kernel may still
+  write: the op lives in its worker's slab until the kernel's completion arrives, and that is proved.
+- **No lost wakeups, proved.** A task's lifecycle is one state moved by one transition table. A wake on a live task
+  always leaves it queued or marked, and only one thread polls it at a time.
+- **Memory safe under the driver's axioms.** Every module is proved free of undefined behaviour, with every stated
+  clause holding, and much of the runtime is proved never to panic. What isn't, and why, is [below](#what-is-proved).
+- **A driver for any language.** `sys/` is `libratio_driver`, a completion API (`push`, `wait`, `reap`, `take`,
+  `notify`) where the driver owns every byte the kernel touches, so a binding never keeps a buffer alive under the
+  kernel. io_uring on Linux, kqueue on macOS and FreeBSD, IOCP on Windows, all held to one
+  [contract](sys/CONTRACT.md). An epoll backend is in progress.
+- **Zero copy when you want it.** A `Lease` is a buffer the driver lent: reads land in it and writes go from it, on
+  two narrow axioms ([stage 6](docs/VERIFICATION.md)).
+- **TCP, UDP and Unix sockets** over IPv4, IPv6 or a path, and `sleep` and `timeout` on a timing wheel per worker.
+- **Ordinary Rust, too.** Rattle reads a `.rs` file as Rust. One client source builds with both rustc and Rattle,
+  and the echo server runs from a `.rs` root.
+- **An honest account.** Benchmarks against epoll, tokio and monoio with per-connection fairness, every deliberate
+  cost priced, and the mistakes made along the way left in, corrected ([the journey](docs/JOURNEY.md)).
+
 ## Design
 
 | Layer | File | What it does |
 |---|---|---|
-| Driver ABI | `sys/driver.h` | Completion-based: `push` an op with its input bytes, `wait`, `reap` completions, `take` an op's output, `notify` from any thread. The driver owns all memory the kernel touches, drivers are integer handles, and every call is safe at any arguments on any thread, so Rattle can take these functions as true axioms. The only seam a new OS backend touches, specified in [sys/CONTRACT.md](sys/CONTRACT.md). |
-| io_uring | `sys/uring.c` | The ABI on raw syscalls (no liburing). Opcodes map by table. An eventfd read in the ring lets other threads wake a parked worker. |
-| kqueue | `sys/kqueue.c` | The ABI on macOS and FreeBSD, completions emulated on readiness: each op tries its syscall at once and, if it would block, again when its fd's filter fires. Timers are `EVFILT_TIMER`, wakes `EVFILT_USER`. Handles, held data and push's checks are every backend's, in `sys/common.c`. |
-| Ops | `src/op.rt`, `src/lifecycle.rt` | An op is a future over its own bytes: input copied to the driver at submit, or room for output copied back after. The submitting worker's slab (`src/slab.rt`) keeps it alive under a key with a generation, and that key is the kernel's `user_data`. So dropping the future mid-flight marks it `Abandoned` and the memory lives until the completion arrives, and a stale completion finds nothing. A cancel goes to the ring that submitted it. |
-| Tasks | `src/task.rt`, `src/lifecycle.rt` | A task's lifecycle is one `State` behind a lock, moved only by the proved `lifecycle::next` (`Idle`, `Scheduled`, `Running`, `Notified`, `Done`). Entering `SCHEDULED` is the only way into a queue, so a task is polled by one thread at a time. |
-| Workers | `src/runtime.rt` | One ring and one run queue per worker, plus a global injector. An idle worker reaps its ring, steals the back half of another's queue (never its last task), then parks in its ring's wait. Only stealable work wakes a parked worker, and one searches at a time. Every 61 polls a worker reaps I/O and checks the injector first, for fairness. |
-| API | `src/net.rt`, `src/time.rt` | `Listener` and `Stream` (TCP and Unix: `TcpListener`, `UnixStream`, ...) with owned buffers (`read`, `write`, `write_all`); `Datagram` (`UdpSocket`, `UnixDatagram`: `send_to`, `recv_from`, `connect`, which gives a `ConnectedDatagram` (`ConnectedUdp`) with `send` and `recv` only); all over IPv4, IPv6 or a Unix path as a `SocketAddr`, which the driver converts to the OS's own. `sleep`, `timeout`, on a timing wheel per worker (`src/wheel.rt`): no ring op per timer; a worker sleeps to 50 µs past the earliest deadline. |
+| Driver API | `sys/driver.h` | Completion-based: `push` an op with its input bytes, `wait`, `reap` completions, `take` an op's output, `notify` from any thread. The driver owns all memory the kernel touches, drivers are integer handles, and every call is safe at any arguments on any thread, so Rattle can take these functions as true axioms. Specified in [sys/CONTRACT.md](sys/CONTRACT.md); version 2.2. |
+| io_uring | `sys/uring.c` | Raw syscalls, no liburing. Opcodes map by table. An eventfd read in the ring lets other threads wake a parked worker. |
+| kqueue | `sys/kqueue.c` | macOS and FreeBSD. Completions emulated on readiness: each op tries its syscall at once and, if it would block, again when its fd's filter fires. |
+| IOCP | `sys/iocp.c` | Windows. One completion port for the process; a router thread reposts each completion to its driver's port. |
+| Shared | `sys/common.c`, `sys/posix.c` | Handles, held data, the buffer pool, lent buffers and push's checks, for every backend. |
+| Ops | `src/op.rt`, `src/lifecycle.rt` | An op is a future over its own bytes. The submitting worker's slab (`src/slab.rt`) keeps it under a key with a generation, which is the kernel's `user_data`. A dropped op becomes `Abandoned` and lives until its completion; a stale completion finds nothing. |
+| Tasks | `src/task.rt`, `src/lifecycle.rt` | One `State` behind a lock, moved only by the proved `lifecycle::next` (`Idle`, `Scheduled`, `Running`, `Notified`, `Done`). Entering `Scheduled` is the only way into a queue. |
+| Workers | `src/runtime.rt`, `src/steal.rt` | One ring and one run queue per worker, plus a global injector. An idle worker reaps its ring, steals the back half of another's queue, then parks in its ring. A woken task runs again at most 4 times in a row, for fairness. |
+| Timers | `src/wheel.rt`, `src/time.rt` | A hierarchical timing wheel per worker, no ring op per timer. A worker with timers sleeps to 50 µs past the earliest deadline. |
+| API | `src/net.rt`, `src/time.rt` | `TcpListener`, `TcpStream`, `UnixStream`, `UdpSocket`, `UnixDatagram`, `ConnectedUdp`, with owned buffers in and out; `sleep`, `timeout`. |
 
-Why stackless: Rattle's `asm fn` must restore `rsp` and can't call out, and its FFI forbids foreign code jumping past Rattle frames. So zio-style stack switching isn't sound in Rattle today. Rattle's own `async` and `Waker` are the light coroutines.
+Why stackless: Rattle's `asm fn` must restore `rsp` and can't call out, and its FFI forbids foreign code jumping past
+Rattle frames, so zio-style stack switching isn't sound in Rattle today ([ISSUES.md](ISSUES.md), 2). Rattle's own
+`async` and `Waker` are the light coroutines.
 
-## Building
+## What is proved
 
-You need Linux 6.10 or later (for `IORING_ACCEPT_DONTWAIT`; tested on 7.3), a C compiler, [Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel`, and the Rattle compiler built from source:
+`bazel build //:ratio` is the proof check. The plan and each stage's detail, with the mutants each proof caught, are
+in [docs/VERIFICATION.md](docs/VERIFICATION.md).
+
+| | What |
+|---|---|
+| **Proved** | The task lifecycle: no lost wakeup, Done is final, one poller per queue entry. The op lifecycle: only the kernel's completion releases an op's memory, and a dropped op waits for it. The steal arithmetic and the slab's keys. The whole crate free of undefined behaviour, every stated clause holding. What the futures give: `read` and `write` give back a buffer of the length they took and a count at most that; `write_all` gives its buffer back whole and ends a zero write with an error; a datagram's sender is a valid address; `timeout` gives only its own future's output. Leases: their lengths, and that the kernel never holds a lease the program can touch. |
+| **Proved never to panic** | Task and op transitions (whoever acts holds a ghost turn that shows the state), the slab, the queues, the thread local, `submit`, `cancel`, `schedule` and so a task's `wake_by_ref`, `lease`, `release` and a `Lease`'s drop, the timer wheel's `arm` and `disarm`, and the driver wrappers. `run` gets the root's output by construction. |
+| **Assumed** | The C driver's imports are safe at any arguments on any thread and touch only what they're given, during the call; C code can't raise a Rattle panic; a lent buffer's bytes are valid while its `Lease` is borrowed. `sys/driver.h` is written to make these true, `driver_test.c` checks them under ASan, UBSan and TSan, and `driver_fuzz.c` at random. Proving the driver itself with Frama-C is under way ([docs/VERIFICATION.md](docs/VERIFICATION.md)). |
+| **Blocked on Rattle** | That the worker loop and the ops' polls never panic: a `Waker`'s wake, clone and drop carry no contract a caller can see ([ISSUES.md](ISSUES.md), 13). What a `JoinHandle` gives: its clause can't name the future it was spawned with (14). Liveness, such as "a wake leads to a poll", can't be stated yet. |
+
+The Rattle problems met along the way, with repros and workarounds, are in [ISSUES.md](ISSUES.md). One problem was
+the kernel's, reported as [axboe/liburing#1704](https://github.com/axboe/liburing/issues/1704).
+
+## Performance
+
+One session, 1 worker, 16 KB reads, MB/s, median of 5 interleaved rounds ([bench/README.md](bench/README.md)):
+
+| point | ratio | ratio, lease | epoll | tokio | monoio |
+|---|---:|---:|---:|---:|---:|
+| 64 × 16 KB | 3486 | 3635 | 5068 | **5222** | 3639 |
+| 512 × 200 KB | 2328 | 2448 | **4842** | 4266 | 2238 |
+
+**Read it with fairness.** At 512 connections × 200 KB, epoll and tokio lead partly by starving connections: in the
+same window one connection gets 40.8× (epoll) and 53.3× (tokio) the bytes of another. ratio, monoio and the driver's
+own C echo stay within 1.10×. An epoll capped like ratio, 4 reads per turn and spread 1.06, is the fair floor, and
+ratio's gap to it splits in two:
+
+- **io_uring against epoll at equal fairness: 4–5% more CPU per MB** (`driver_echo le8` against `epoll-r4`).
+- **The runtime's per-op work: about 0.045 ms per MB**, all of it chosen: the driver's copies, a lock per op and task
+  transition, the run queue's lock, a waker per run. Each is an entry in
+  **[THROUGHPUT_NERFS.md](THROUGHPUT_NERFS.md)** with what it protects, what it costs and how to reverse it.
+
+At 28 workers ratio moves 82–85% of epoll's bytes. Leases save 27–39% of one worker's user cycles per MB. Multishot
+receive over a provided-buffer ring was built in the driver and measured, and not landed: where it was fair it cost
+19–49% more CPU per MB, and where it was cheaper it starved connections ([bench/PROFILE.md](bench/PROFILE.md)). The
+epoll backend's numbers will go in [bench/README.md](bench/README.md).
+
+## Build and run
+
+You need Linux 6.10 or later (for `IORING_ACCEPT_DONTWAIT`; tested on 7.3), a C compiler,
+[Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel`, and the Rattle compiler built from source:
 
 ```sh
 git clone https://github.com/anthropics/rattle ~/src/rattle
@@ -39,59 +127,60 @@ git clone https://github.com/xuckless/ratio && cd ratio
 ln -s ~/src/rattle/rattle .rattle               # MODULE.bazel finds Rattle here
 ```
 
-Then:
-
 ```sh
+bazel build //:ratio                  # the proof check
+bazel run //:ratio.dev                # the proof loop: prints open goals, or "passes its trial"
 bazel test //:driver_test             # the C driver, alone
 bazel test //:ratio_test              # the runtime
-bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007
+bazel run //examples/echo -- 7007     # then: nc 127.0.0.1 7007; add `lease` for zero copy
 bazel run //examples/udp_echo -- 7007 # then: nc -u 127.0.0.1 7007
 ```
 
+The Rattle runtime targets x86-64 Linux only (`#![targets("x86_64-linux")]`), since that is Rattle's only target
+([ISSUES.md](ISSUES.md), 5). The C driver runs on Linux, macOS, FreeBSD and Windows.
+
+### The driver alone
+
+`sys/` builds with no Rattle and no Bazel (GNU make and a C11 compiler; mingw-w64 on Windows):
+
+```sh
+make -C sys                     # sys/build/libratio_driver.a and libratio_driver.so
+make -C sys test                # driver_test: the contract, on this OS's backend
+make -C sys fuzz FUZZ_TIME=60   # libFuzzer, ASan and UBSan; needs clang
+```
+
+With Bazel: `bazel build //sys:ratio_driver //sys:ratio_driver_shared`, and `//sys:driver` to link it into a C
+target. `RATIO_DRIVER_VERSION_MAJOR`/`MINOR` and `ratio_driver_version()` let a binding check what it loaded. CI runs
+the contract tests and the fuzzer on Linux, macOS, FreeBSD and Windows.
+
 ### From ordinary Rust
 
-Rattle reads a `.rs` file as ordinary Rust (its Rust dialect: checked arithmetic, panics abort, no contracts) and proves it memory safe. Two targets use that:
-
-- `examples/rust_echo` is `examples/echo` with a `.rs` root, over ratio's API as it stands. The only change was dropping `#[unconfined]`, which a `.rs` file can't write and a `.rs` root implies. Unproved, like `examples/echo` (ISSUES.md, 16).
-- `bench/echo_load_rs` is a std-only echo load client (two threads per connection, every byte checked). The same `src/main.rs` builds with `rustc -O --edition 2024 src/main.rs` and with Rattle, where `:echo_load_rs_proved` proves it.
+Rattle reads a `.rs` file as ordinary Rust (its Rust dialect: checked arithmetic, panics abort, no contracts) and
+proves it memory safe. `bench/echo_load_rs`, a std-only echo load client, builds unchanged with
+`rustc -O --edition 2024 src/main.rs` and with Rattle, where `:echo_load_rs_proved` proves it; the three builds load
+the echo server within noise of each other. `examples/rust_echo` is `examples/echo` with a `.rs` root: the one line
+dropped was `#[unconfined]`, which a `.rs` root implies ([ISSUES.md](ISSUES.md), 15). Numbers in
+[bench/README.md](bench/README.md#rust-dialect-one-source-two-compilers).
 
 ```sh
 bazel test //examples/rust_echo:rust_echo_test   # rust_echo served, echo_load_rs_proved loading it
 ```
 
-On one session (2026-12-20, load average 1–3, server on CPU 2, clients on P-cores 4–15, 64 connections × 16 KB, 2 s windows, 5 interleaved rounds, median [min–max]): `echo` 3248 [3222–3327] MB/s and `rust_echo` 3291 [3258–3339] under `echo_load.c`, within noise. The client from rustc, Rattle unproved and Rattle proved drove `echo` at 2811 [2760–2837], 2837 [2757–2850] and 2798 [2770–2817] MB/s with the same client CPU (2.14–2.16 s), and within noise again with the client alone on CPU 2 and the server on 12 workers (4490, 4450, 4504). The client's sizes: rustc 4.6 MB (427 KB stripped, dynamic), Rattle 345 KB unproved and 366 KB proved (static-pie). `rust_echo` is 675 KB against `echo`'s 625 KB.
+## Docs
 
-## The driver as a standalone library
-
-`sys/` is also `libratio_driver`, a C library with no Rattle in it, for async runtimes in any language: a completion-based API (`push`, `wait`, `reap`, `take`, `notify`) where the driver owns every byte the kernel touches, so a binding never has to keep a buffer alive under the kernel.
-
-- [sys/CONTRACT.md](sys/CONTRACT.md) is its specification: preconditions, thread rules, buffer ownership, handles, reserved users, opcodes and their data, every errno, completion, cancel and close, and what kqueue and IOCP backends must emulate.
-- `sys/driver.h` is the API; `RATIO_DRIVER_VERSION_MAJOR`/`MINOR` and `ratio_driver_version()` let a binding check the library it loads.
-- Sockets: TCP and UDP over IPv4 and IPv6, Unix streams and Unix datagrams, through one portable `struct ratio_addr` (family, port, IP bytes or a path): no OS `sockaddr` reaches a binding. Datagrams keep their boundaries, and RECVFROM reports truncation (`take_msg`). Windows has no Unix datagrams (-EAFNOSUPPORT).
-- The backend is chosen by OS: `uring.c` on Linux (6.10+), `kqueue.c` on macOS and FreeBSD, `iocp.c` on Windows (mingw-w64: MSYS2's clang or gcc).
-- `sys/driver_test.c` tests the contract, with io_uring's own choices in a marked section, and `sys/driver_fuzz.c` fuzzes it; both run unchanged on every backend. CI runs them on Linux, macOS, FreeBSD and Windows (`.github/workflows/driver.yml`).
-
-Build it without Bazel (GNU make and a C11 compiler):
-
-```sh
-make -C sys                  # sys/build/libratio_driver.a and libratio_driver.so
-make -C sys test             # driver_test
-make -C sys fuzz FUZZ_TIME=60   # libFuzzer, ASan and UBSan; needs clang
-```
-
-or with Bazel: `bazel build //sys:ratio_driver //sys:ratio_driver_shared` (in `bazel-bin/sys/`), and `//sys:driver` to link it into a Bazel C target.
+- **[THROUGHPUT_NERFS.md](THROUGHPUT_NERFS.md):** every deliberate cost: what it buys, what it costs, how to reverse it
+- **[docs/JOURNEY.md](docs/JOURNEY.md):** what happened, in order, mistakes included
+- [docs/VERIFICATION.md](docs/VERIFICATION.md): the proof plan, stage by stage
+- [sys/CONTRACT.md](sys/CONTRACT.md): the driver's specification, for bindings and new backends
+- [bench/README.md](bench/README.md) and [bench/PROFILE.md](bench/PROFILE.md): the benchmarks, and where the CPU goes
+- [ISSUES.md](ISSUES.md): Rattle and kernel problems met, with workarounds
+- [docs/README.md](docs/README.md): the full map, with the surveys of C I/O libraries and recent algorithms
 
 ## Status
 
-- Works: all tests pass at 1, 2 and 8 workers, and the echo server returned 500 concurrent clients' 200 KB each, byte for byte, across 28 workers. The UDP echo server answered 200 clients × 200 datagrams of 0 to 8000 bytes, each echo checked byte for byte with its sender.
-- Proved, except for panics. `bazel build //:ratio` proves the task lifecycle (no lost wakeups, Done is final, one poller per queue entry), the op lifecycle (only the kernel's completion releases an op's memory; a dropped op waits for it), the steal arithmetic (in range, never self, no overflow), and slab keys. Every module is now proved, `runtime` and `task` included, over the C driver's contracts, which `driver_test.c` checks: memory safety, no undefined behaviour, and every stated clause. Task and op transitions are proved never to panic: whoever acts on a task or an op holds a ghost turn that shows its state. The runtime around them refuses an op off a worker or on a busy worker instead of panicking, its slab, its queue functions and the driver's `push`, `wait`, `reap`, `take` and `notify` and `wake_one` (on axioms that C can't panic) are proved never to panic, and so are the thread local's accessors, `submit`, `cancel`, `schedule` (so a task's `wake_by_ref`), `lease`, `release` (so a `Lease`'s drop), `arm` and `disarm`; `run` gets the root's output by construction. What else may panic is the worker loop and the ops' polls, which wake, clone and drop `Waker`s (stage 4 of [the plan](docs/VERIFICATION.md)). The futures state what they give: an op's output has as many bytes as it was made with, so `read` and `write` give back a buffer of the length they took with an `Ok` count at most that, as do `send`, `send_to`, `recv` and `recv_from`, whose sender is a valid address (a Unix path at most 108 bytes, whatever the driver wrote), `write_all` gives its buffer back whole, `Ok` or not, and ends a zero write with an error (`net::unsent`), and `timeout` gives `Some` only of an output its own future reached, dropping that future when it is dropped. A `JoinHandle` promises nothing yet (ISSUES.md 14). What is left waits on Rattle: a `Waker`'s wake, clone and drop carry no contract a caller can see (stage 5, ISSUES.md 13).
-- Performance: slower than a plain C epoll echo server. One worker moves 38–56% of its bytes per second at 16 KB and 200 KB messages; 28 workers move 40–56% while using about 2.6× the CPU, and now beat one worker (64 connections at 16 KB: 4996 against 2156 MB/s). See [bench/README.md](bench/README.md).
-- Deliberate costs: every speed given up for safety, correctness or proofs, with the one change that takes each back, is in [docs/THROUGHPUT_NERFS.md](docs/THROUGHPUT_NERFS.md).
-- Platforms: the C driver runs on Linux (io_uring), macOS and FreeBSD (kqueue), and Windows (IOCP). The Rattle runtime above it targets Linux only (`#![targets("x86_64-linux")]`).
-- When `run` returns, each worker's state is freed, but the driver's buffers for ops still in flight leak rather than be freed under the kernel. The ring's close cancels them.
+Experimental, no releases. All tests pass at 1, 2 and 8 workers. The echo server returned 500 concurrent clients'
+200 KB each, byte for byte, across 28 workers, and the UDP echo answered 200 clients × 200 datagrams of 0 to 8000
+bytes, each checked against its sender. When `run` returns each worker's state is freed, but the driver's buffers for
+ops still in flight leak rather than be freed under the kernel; the ring's close cancels them.
 
-The verification plan is in [docs/VERIFICATION.md](docs/VERIFICATION.md), and Rattle problems met along the way are in [ISSUES.md](ISSUES.md).
-
-## License
-
-Apache-2.0, copyright 2026 xuckless. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Copyright 2026 xuckless. Code under Apache-2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).

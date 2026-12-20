@@ -1,12 +1,48 @@
 # Throughput nerfs
 
-Every place where ratio gives up speed on purpose, to be memory safe, correct or provable. These are choices, not bugs. Each one is listed with the single place to change, so a port to C, Zig or another language can take any one back knowingly.
+Every place where ratio gives up speed on purpose, to be memory safe, correct or provable. These are choices, not bugs. Each is listed with what it buys, what it costs and the one change that takes it back, so a port to C, Zig or another language can reverse any of them knowingly.
 
-How to read the costs:
+**The short version.** At one worker, 64 connections × 16 KB, about three quarters of ratio's CPU is kernel work that any io_uring server pays ([The account](#the-account)). The largest chosen costs are the fairness cap's 11% (#23), the driver's copies' 7% (#3, reversible today with a `Lease`) and the locks' 3.6% (#2, #24). Against an epoll server held to the same fairness, io_uring itself costs 4–5% more CPU per MB; the rest of ratio's gap is the runtime's per-op work in this list. epoll and tokio go faster at one worker partly by starving connections (`bench/README.md`, "Fairness").
+
+## At a glance
+
+Groups: **M** memory safety, **C** correctness or liveness, **P** provability only, **L** latency for CPU, **N** an io_uring feature not used. What each group means for reversing it is under [How to read the costs](#how-to-read-the-costs).
+
+| # | | nerf | what it buys | what it costs | how to reverse it |
+|---:|:-:|---|---|---|---|
+| [1](#1-a-busy-workers-last-task-can-be-stolen) | C | A busy worker's last task can be stolen | A task queued behind a long or blocking poll still runs | −16–18% MB/s at 28 workers, 0 at 1 (measured) | `kept(len, _) = len - len / 2`, no wake when a poll starts; then no task may block |
+| [2](#2-a-lock-per-op-and-task-transition) | P | A lock per op and per task transition, not atomics | The ghost turns that prove no lost wakeup and that only a completion frees an op | est. 8–24% user; 2.8% of all CPU in the account | A CAS loop on an atomic state word, applying the same proved tables |
+| [3](#3-driver-owned-buffers-copied-in-and-out) | M | The driver owns all kernel-visible memory: one copy per op | The kernel never touches freed or moved memory; makes the FFI axioms true | 10–13% user (measured); 7% of all CPU in the account | **Reversed, opt-in: `Lease`** (driver 2.1 lent buffers): −6–7% CPU per MB at 1 worker |
+| [4](#4-no-lost-wakeup-parking) | C | No-lost-wakeup parking: `Idle` lock and SeqCst fences | A worker never sleeps while stealable work waits | est. ~7% user at 1 connection | Park with a timeout and accept a bounded delay |
+| [5](#5-op-state-in-a-shared-heap-cell) | M | Op state in a heap cell shared by the future and the slab | A completion for a dropped future never touches freed state | est. 1–2% user, plus refcounts | An intrusive op whose drop blocks until its completion |
+| [6](#6-reads-need-an-initialized-buffer) | M | Reads fill an initialized `Vec` | No read of uninitialized bytes | 0.2% user since 7f90772 (3.8% before) | Read into spare capacity and `set_len`, once the proofs accept it |
+| [7](#7-generation-checked-slab-keys) | M | Completions keyed by slab slot and generation, not pointer | A stale or duplicate completion finds nothing | est. 1–3% user | `user_data` as a pointer; then exactly one completion per submission |
+| [8](#8-queued-holds-its-own-arc-of-the-lifecycle) | P | `Queued` holds its own `Arc` of the lifecycle | A clause can reach the lifecycle (ISSUES.md 11) | est. <2% user | Reach it through the task |
+| [9](#9-accept-never-waits) | C | ACCEPT never waits; READABLE waits instead | A kernel race can't strand a connection in the backlog (liburing#1704) | 3 ops per idle accept; 0 in steady state | A plain waiting ACCEPT, on a fixed kernel |
+| [10](#10-fd-bitmap-and-checked-closes) | M | fd bitmap; closes checked under the global lock | `notify` can't write into a stranger's reused fd | one global lock per close; 0 in steady state | Plain `close`, if no caller ever touches a runtime fd |
+| [11](#11-integer-driver-handles) | M | Generation-checked integer driver handles, owner thread only | No use after close, made-up handle or second thread on a ring | est. <1% user | Pass a pointer; in Rust, a `!Send` driver |
+| [12](#12-tagged-users-and-reserved-users) | M | Tagged users for ops with data; reserved users refused | `take` can't free bytes the kernel holds; the notify read can't be swallowed | est. ~0 | Goes with #3 |
+| [13](#13-notify-under-the-table-lock) | M | `notify` under the global `table_lock` | A notify racing a close can't write a reused fd | ±0.5% MB/s (measured) | Not worth it |
+| [14](#14-weaklocal-per-call) | P | `Weak<Local>` upgraded per submit, schedule, cancel, spawn | The thread local proves panic-free at thread exit | ~0 (measured) | A plain pointer in the thread local |
+| [15](#15-try_borrow_mut-that-refuses) | P | `try_borrow_mut` that refuses, not `borrow_mut` | No unprovable panic | ~0 (est.) | `borrow_mut` |
+| [16](#16-size-caps-and-clamps) | M | Size caps and clamps | No truncated length, huge allocation or out-of-bounds count | ~0 (est.) | Raise the cap; keep the clamps |
+| [17](#17-push-before-insert) | P | Push before insert (`Slab::vacancy`) | A refused op keeps its proof turn | ~0 (est.) | Insert first, take back on refusal |
+| [18](#18-proves-expects-and-ghost-turns) | P | `prove!`s, `expect`s and ghost turns | Nothing at run time | 0: ghost state takes no room | Nothing to gain |
+| [19](#19-windows-the-iocp-router-under-the-table-lock-reversed) | M | Windows: the IOCP router took the global lock per batch | No repost to a port a close is freeing | one lock per batch (not measured) | **Reversed (driver 2.1):** an epoch that close waits on |
+| [20](#20-datagram-ops-carry-their-peer-in-the-drivers-buffer) | M | Datagram ops hold a 256-byte head in the driver's buffer | The kernel never reads a `msghdr` or address from freed memory; no OS `sockaddr` in bindings | a size class up and a conversion per datagram (not measured) | **Reversible for a connected socket** (`RATIO_RECV_DGRAM`) |
+| [21](#21-recv-reports-truncation) | C | `recv` reports truncation | No silently cut datagram | a sender written and decoded per datagram | **Reversed (driver 2.1, `RATIO_RECV_DGRAM`)**, truncation still reported: user cycles per MB −10% and −19% |
+| [22](#22-the-address-rides-on-the-buffer-and-is-split-off) | P | `send_to` and `recv_from` carry the address on the buffer | Their length clauses prove with no hand proof | one or two allocations per datagram (not measured) | A fixed array in the op, and a hand proof |
+| [23](#23-a-woken-task-runs-again-at-most-4-times-in-a-row) | C | A woken task runs again at most 4 times in a row (`FRONT_RUNS`) | One busy connection can't hold the worker: spread at most 1.10 | 14% CPU per MB against a cap of 16 (64 × 16 KB), 33% against none (512 × 200 KB); 11% of all CPU in the account (measured) | Raise `FRONT_RUNS`; keep some bound |
+| [24](#24-a-run-queue-under-a-lock) | P | Each run queue is a `Mutex<VecDeque>` | The queue's contents are proved through the mutex | about 5% user plus 2% queue work (measured share) | An owner-only deque with a stealable end (Chase-Lev) |
+| [25](#25-a-new-waker-per-run) | P | A new `Waker` per task run | Nothing at run time: Rattle's `Waker::new` takes an owned task | 2% user, plus part of the 4% `Arc` drops (measured) | A waker borrowed for the poll, as tokio's `waker_ref` |
+| [26](#26-no-zero-copy-send) | N | No zero-copy send (`SEND_ZC`) | A buffer is never reused while the kernel holds it | on the bare ring −35–53% CPU per MB with 64 KB sends, but −13% MB/s at 64 connections, unusable at 16 KB (measured) | **Reversible (driver 2.1, `RATIO_SEND_ZC`)**; through the driver on loopback it cost +2–11% CPU per MB |
+| [27](#27-timer-slack) | L | Timer slack: wake 50 µs past the earliest deadline | Buys CPU: timers due close together share one wake-up | `sleep` p50 lateness 21–61 µs against 8–16 µs with none; with none, 1.2–3.3× the CPU per timer op (measured) | `SLACK = 0` |
+
+## How to read the costs
 
 - Numbers come from `bench/PROFILE.md` (one worker, 64 connections × 16 KB, `perf` on user cycles) and `bench/README.md` (MB/s). "% user" is a share of ratio's user-space cycles. At the profiled point user time was about 27% of ratio's total CPU, so multiply by about 0.27 for a share of all CPU; the kernel side is the rest and is not touched by anything here.
 - "est." marks an estimate, with how it was made. Nothing labelled est. was measured on its own.
-- The closing section, "The account", sums every slice of one worker's CPU (kernel included) against these entries, at 98e8381. Its shares are of all of ratio's CPU, from `bench/PROFILE.md` ("At 98e8381").
+- [The account](#the-account), at the end, sums every slice of one worker's CPU (kernel included) against these entries, at 98e8381. Its shares are of all of ratio's CPU, from `bench/PROFILE.md` ("At 98e8381").
 - File and line references are at ceacc68. `sys/uring.c` is cited by function name, since its lines move.
 
 Groups:
@@ -17,39 +53,9 @@ Groups:
 - **L, latency for CPU.** Gives up timing precision to save CPU. Safe to reverse; costs CPU.
 - **N, not used.** An io_uring feature ratio doesn't use. Measured on the bare ring (`bench/uring_proto.c`), since ratio has no switch for it.
 
-## Summary, by cost
+## Checked and not a nerf
 
-| # | group | what | cost | where |
-|---:|:-:|---|---|---|
-| 1 | C | A busy worker's last task can be stolen | −16–18% MB/s at 28 workers, 0 at 1 (measured) | `src/steal.rt:420` `kept` |
-| 2 | P | A lock (`KeyedMutex`) per op and per task transition, not atomics | est. 8–24% user | `src/op.rt:55`, `src/task.rt:115` |
-| 3 | M | Driver owns all kernel-visible memory: one copy per op | 10–13% user (measured). **Reversible in C, Zig, Rust (driver 2.1, lent buffers), and in ratio (`Lease`)**: −12% CPU per MB at 64 × 16 KB, −25% at 512 × 200 KB on a driver echo; ratio's echo with leases −7% and −6% at 1 worker (measured) | `ratio_driver_push`, `ratio_driver_take` |
-| 4 | C | No-lost-wakeup parking: `Idle` lock and SeqCst fences | est. ~7% user at 1 connection | `src/runtime.rt:397` `park`, `:260` `wake_one` |
-| 5 | M | Op state in a heap cell shared by the future and the slab | est. 1–2% user, plus refcounts | `src/op.rt:187`, `:102` |
-| 6 | M | Reads fill an initialized `Vec`, so short reads re-zero | 3.8% user before 7f90772, 0.2% after (measured) | `src/net.rt:331` `read` |
-| 7 | M | Completions keyed by slab slot + generation, not by pointer | est. 1–3% user | `src/slab.rt`, `src/runtime.rt:562` `submit` |
-| 8 | P | `Queued` holds its own `Arc` of the lifecycle | est. <2% user | `src/task.rt:128` |
-| 9 | C | ACCEPT never waits; READABLE waits instead | 3 ops per idle accept; 0 in steady state (not measured) | `src/net.rt:305` `accept` |
-| 10 | M | fd bitmap; CLOSE and `ratio_close` checked under the global lock | one global lock per close; 0 in steady state (not measured) | `ratio_driver_push`, `ratio_close` |
-| 11 | M | Driver handles are generation-checked integers, owner thread only | est. <1% user | `owned` in `sys/uring.c` |
-| 12 | M | Tagged users for ops with data; reserved users refused | est. ~0 | `TAGGED`, `ratio_driver_push`, `ratio_driver_reap` |
-| 13 | M | `notify` under the global `table_lock` | ±0.5% MB/s (measured, lock-free variant) | `ratio_driver_notify` |
-| 14 | P | `Weak<Local>` upgraded per submit, schedule, cancel, spawn | ~0 (measured) | `src/runtime.rt:208`, `:212` `try_current` |
-| 15 | P | `try_borrow_mut` that refuses, instead of `borrow_mut` | ~0 (est.) | `src/runtime.rt:302`, `:566`, `:589` |
-| 16 | M | Size caps and clamps: `RATIO_MAX_DATA`, `sys::count` | ~0 (est.) | `sys/driver.h`, `src/sys.rt:486` |
-| 17 | P | Push before insert (`Slab::vacancy`) | ~0 (est.) | `src/runtime.rt:568` |
-| 18 | P | `prove!`s, `expect`s and ghost turns | 0: ghost state takes no room | `src/op.rt`, `src/task.rt` |
-| 19 | M | Windows: the IOCP router takes the global `table_lock` per batch of completions | one lock per batch of up to 64 on every completion's path (not measured). **Reversed (driver 2.1)**: an epoch close waits on instead | `route` in `sys/iocp.c` |
-| 20 | M | Datagram ops hold a 256-byte head (the peer's `sockaddr`, the `msghdr`) in the driver's buffer | a larger size class and an address conversion per SENDTO or RECVFROM (not measured). **Reversible for a connected socket (driver 2.1, `RATIO_RECV_DGRAM`)** | `ratio_driver_push`, `ratio_driver_take_msg` |
-| 21 | C | `ConnectedDatagram::recv` is a RECVFROM, so truncation is reported | a sender's address written and decoded per datagram it didn't need. **Reversed (driver 2.1, `RATIO_RECV_DGRAM`)**: user cycles per MB −10% (1400 B) and −19% (64 B); total CPU within noise (measured) | `src/net.rt` `recv` |
-| 22 | P | `send_to` and `recv_from` append their address to the buffer and `split_off` it back | one or two allocations per datagram (not measured) | `src/net.rt` `transfer_with` |
-| 23 | C | A woken task runs again at most 4 times in a row (`FRONT_RUNS`); FIFO before 5fe50a0 | **reversed in ratio (cap 4, 5fe50a0)**: FIFO cost 21–23% CPU per MB. The cap still costs 14% CPU per MB at 64 × 16 KB against a cap of 16, 33% at 512 × 200 KB against no cap (measured) | `src/runtime.rt` `FRONT_RUNS` |
-| 24 | P | Each worker's run queue is a `Mutex<VecDeque>`, not a lock-free deque | 2 of the 9 lock pairs per op, about 5% user plus 2% queue work (measured share) | `src/runtime.rt` `Queue` |
-| 25 | P | A new `Waker` (an `Arc` clone and drop) per task run, and one kept per pending op | 2% user, plus part of the 4% `Arc` drops (measured) | `src/task.rt` `Queued::run`, `src/op.rt` `Inner::poll` |
-| 26 | N | No zero-copy send (`SEND_ZC`) | server CPU per MB −35% to −53% with 64 KB sends on the bare ring, but MB/s −13% at 64 connections; unusable at 16 KB (measured). **Reversible (driver 2.1, `RATIO_SEND_ZC`)**, but through the driver on loopback it cost +2–11% CPU per MB (measured) | `ratio_driver_push`, SEND row of `OPS` |
-| 27 | L | Timer slack: a worker sleeps to 50 µs past its earliest timer's deadline, so timers due close together fire in one wake-up | `sleep` p50 lateness 21–61 µs against 4–16 µs with none. Saves CPU, does not cost it: with no slack, CPU per timer op is 1.6–3.3× higher at 1 worker and 1.2–1.4× at 16 (measured) | `src/wheel.rt` `SLACK` |
-
-Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); multishot receive over a provided-buffer ring, 15–27% slower. Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
+Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); multishot receive over a provided-buffer ring, 15–27% slower. Built into the driver (a local branch, ABI 2.3, 2026-12-20) and measured at equal fairness, multishot cost 19–49% more CPU per MB at 64 × 16 KB, and at 512 × 200 KB its only gain came from starving connections; not landed (`bench/PROFILE.md`, "Multishot recv"). Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
 
 Checked and not a nerf: a parked worker waking at its first completion, not gathering several (`ratio_driver_wait_min`, driver 2.2). Gathering 8 completions or 50–250 µs on every park gave +6–9% MB/s at 28 workers but +8–34% CPU per MB, 2–6× the context switches per MB and 3.5–15× the p50 of an 8-connection ping-pong; gathering only after a park that reaped 4 or more was within noise at every point (`bench/README.md`, "Gathering completions").
 

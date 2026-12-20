@@ -1,0 +1,139 @@
+# The journey
+
+What happened in ratio, in order, with the commit for each step. The deep references hold the numbers and proofs;
+this page says what was tried, what was kept, and what turned out wrong. Dates are 2026-12.
+
+## 1. A C driver and a Rattle runtime (18th)
+
+Rattle's library has no io_uring, `mmap` or raw syscalls, and its `asm fn`s can't switch stacks
+([ISSUES.md](../ISSUES.md), 1 and 2). So ratio started as two halves: a C io_uring driver behind a small completion
+API (184e634), and a Rattle runtime of stackless tasks, ops and work-stealing workers above it (3deffec), with a
+staged plan for proving it written the same day (1f686e0, [VERIFICATION.md](VERIFICATION.md)).
+
+The first compile needed only fixes the compiler's messages named (a3af23e; ISSUES.md 7–9). The first real bug was
+the kernel's: an accept submitted while another accept on the same socket is cancelled can miss its wakeup and leave
+a connection in the backlog. ratio's ACCEPT never waits since (99e10e1; nerf #9), and the race was reported as
+[axboe/liburing#1704](https://github.com/axboe/liburing/issues/1704).
+
+## 2. Proofs, stage by stage (18th)
+
+- **Stage 1, pure transitions.** The task lifecycle (4e09459): no lost wakeup, Done is final. The op lifecycle and
+  the steal arithmetic (5d4f163). The default tactic proves all of it.
+- **Stage 2, safe restructuring.** Ops keyed by slab slot and generation instead of a raw pointer (edeed57), so a
+  stale completion finds nothing instead of being undefined behaviour.
+- **Stage 3, true axioms.** The driver came to own every byte the kernel touches, with integer handles and every call
+  safe at any arguments (252b16d), so Rattle could take its imports as axioms that hold. Then `sys`, `op`, `net` and
+  `time` proved (7c9e79a), then the whole crate (b3dc1d4): memory safe, no undefined behaviour.
+- **Stage 4, panics.** A hand proof first showed a task's atomic state byte always decodes (2718a1f); moving the state
+  under a mutex with ghost turns made it unnecessary and proved task and op transitions never panic (65e514f,
+  0b8243e). `submit` and `cancel` now refuse instead of panicking (9f94c36).
+- **Stage 5, wakers: blocked.** A `Waker`'s wake, clone and drop carry no contract in Rattle, so nothing that holds
+  one can be proved panic-free (7d58285; ISSUES.md 13). Marking the whole crate `#![never_panics]` was tried and
+  reverted: 37 opt-outs and counting, for one function proved (03692f8; ISSUES.md 12). What the futures give was
+  stated and proved instead (f51bc08).
+
+A mistake fixed on the way: the thread local held a leaked `&'static Local`, so each worker leaked its state once per
+`run`, until it became a `Weak` (b6b8976; ISSUES.md 10).
+
+## 3. Hardening the driver (18th)
+
+Fuzzing the driver found five bugs, fixed together (1323cd0), among them `take` freeing bytes the kernel still held.
+A CLOSE on the driver's own eventfd could let `notify` write into a stranger's socket; the driver now refuses ops and
+closes on any live driver's fds (d2c9af6, cd8b571; nerf #10).
+
+## 4. The first benchmarks, and the scheduler (18th)
+
+Against a plain epoll echo (0778c86), ratio got slower with 28 workers than with one. Every schedule woke a parked
+worker, which stole a queue's only task, so connections hopped between workers on nearly every op. Waking only for
+stealable work, after tokio's scheduler, made 28 workers 5.8× faster (13bac6e;
+[bench/README.md](../bench/README.md), "Fixed: idle workers spun").
+
+That fix had a liveness bug: never stealing a queue's last task left a task queued behind a spinning poll unrun
+forever. A busy worker's last task can be stolen now, at −16–18% throughput at 28 workers (48aac00). It is the first
+entry in [THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md).
+
+Then a profile (d734153) and six commits that cut the locks per op from 13 to 11, keeping every proof (595cf4a). One
+of them, `write_all` giving its buffer back whole, changed a proved clause (7f90772), and the new clause caught a
+`write_all` that answered `Ok` to a zero write; its step after each write is now proved to stop there (41abfd5).
+
+## 5. Accounting for every cost (18th)
+
+The comparison grew to tokio and monoio (ceacc68), and every speed given up on purpose went into
+[THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md) (43aed26), each with its cost and the one change that reverses it.
+Three kernel-side io_uring ideas (poll-first receives, fewer enters, multishot receive) were measured and none kept
+(2b15d82).
+
+## 6. One driver, three operating systems (18th–19th)
+
+The driver became `libratio_driver`, a C library with no Rattle in it (b6f0dfb), specified in
+[sys/CONTRACT.md](../sys/CONTRACT.md) (1030e45) and tested in CI on its own (8499142). A kqueue backend for macOS and
+FreeBSD (e02d8cc) and an IOCP backend for Windows (8b067b9) followed, passing the same contract tests. The Rattle
+side stays on Linux: Rattle builds for x86-64 Linux only (1d6414e; ISSUES.md 5).
+
+## 7. Submission order and the account (19th)
+
+On a bare ring, serving the socket that just completed first was much faster than serving every socket once per
+batch, but unbounded it let one connection hold the worker. ratio landed it with a cap of 4 runs in a row
+(5fe50a0, `FRONT_RUNS`): 1-worker throughput +26–30%. A 1 KB array zeroed on every reap, newly hot after that change,
+was found and fixed (98e8381). Then every slice of one worker's CPU was accounted against the nerfs, kernel included
+(cbfff23; [The account](../THROUGHPUT_NERFS.md#the-account)). Two surveys followed:
+[ALGORITHMS.md](ALGORITHMS.md) and [C_DRIVERS.md](C_DRIVERS.md).
+
+## 8. Datagrams, then driver 2.1 and leases (19th)
+
+UDP and Unix sockets and IPv6 came to the driver (7c74f95) and the runtime, with proved output contracts (c6631d0).
+Driver 2.1 added lent buffers (5b3c929): zero copy that keeps the driver's ownership. ratio wraps them as a linear
+`Lease`, proved on two narrow axioms (2c8bf2d; [VERIFICATION.md](VERIFICATION.md), stage 6): about 6–7% less CPU per
+MB at one worker. 2.1 also brought `RATIO_RECV_DGRAM`, opt-in `RATIO_SEND_ZC` (which did not pay on loopback), a
+drain at close, and an IOCP router without the global lock per batch.
+
+## 9. Fairness, and a correction (19th)
+
+A six-server comparison (4e71b99) and a decomposition (96ea9cd) concluded that a bare ring served depth-first came
+within 8% of epoll, and that service order explained ratio's gap. **That was wrong.** Once the load client printed
+each connection's share (e5e441b), the depth-first servers turned out to serve 3–5 connections and starve the rest;
+epoll itself was unfair too, and tokio as well. The fix to the method was a fair baseline: epoll capped at 4 reads
+per turn (fe0e4f1). Against it ratio's gap splits into io_uring's 4–5% and the runtime's per-op work (2b9ce65;
+[bench/PROFILE.md](../bench/PROFILE.md), "At fe0e4f1"). Both the wrong claim and its correction stay in the record.
+
+A cap of 8 instead of 4 won at 512 connections and lost at 64, so 4 stayed (6d6c047). A waker without refcount
+traffic removed two of three count pairs per op but gave no measurable gain, and was held back
+([ALGORITHMS.md](ALGORITHMS.md), rank 3).
+
+## 10. Timers (19th)
+
+Driver 2.2 added `ratio_driver_wait_min`, a wait that gathers completions (303db43). Gathering in ratio's park bought
+throughput at 28 workers but made low-load latency 3.5–15× worse, so the park still wakes at the first completion.
+The call's time bound went to timers instead: a timing wheel per worker replaced a TIMEOUT op per timer (5ec9197),
+then slept to the exact earliest deadline rather than the next millisecond, which had left timers about 1 ms late
+(1e9883f). 50 µs of slack is nerf #27.
+
+## 11. Rust, the thread local, multishot (20th)
+
+- **Rust dialect.** One std-only client source builds with rustc and with Rattle, proved, and the echo server runs
+  from a `.rs` root (8198876).
+- **The thread local, proved.** ISSUES.md 12 was worked around with no Rattle change: the `thread_local!` macro
+  written out with its contracts, and `Rc::into_inner` so dropping a worker's handle can't run its drop. `submit`,
+  `schedule`, `cancel` and the rest now prove panic-free (5a4c685).
+- **Multishot receive, built and not landed.** In the driver over a provided-buffer ring, it cost 19–49% more CPU per
+  MB where it was fair, and at 512 connections its only gain came from starving connections (c5e89de;
+  [bench/PROFILE.md](../bench/PROFILE.md)).
+
+## In progress
+
+- **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too: see
+  [VERIFICATION.md](VERIFICATION.md).
+- **An epoll backend** for the driver: see [bench/README.md](../bench/README.md) and
+  [THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md) as its numbers land.
+
+## Corrected along the way
+
+| What was believed | What was true | Where |
+|---|---|---|
+| A depth-first bare ring is within 8% of epoll; order explains the gap | It starved all but 3–5 connections; the fair floor is a capped epoll | [PROFILE.md](../bench/PROFILE.md), "At 4e71b99" |
+| Never stealing a queue's last task is safe | A task behind a spinning poll never ran | 48aac00, nerf #1 |
+| `write_all` handled a zero write | Its new clause caught it answering `Ok` to one | 7f90772, 41abfd5 |
+| The driver's `take` freed only bytes the kernel was done with | With another op on the same user completing first, it freed bytes the kernel still held (the fuzzer) | 1323cd0 |
+| A thread-local `&'static` per worker was harmless | It leaked each worker's state once per `run` | b6b8976 |
+| A 1 ms timer wheel was precise enough | Timers fired about 1 ms late | 1e9883f |
+| Multishot receive would save kernel work | It cost more where fair, and starved connections where cheaper | c5e89de |

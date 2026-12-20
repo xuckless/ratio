@@ -102,7 +102,7 @@ python3 bench/decompose.py $S 5 512x204800 ...       # the same servers, PORT0=8
 
 ## At 98e8381: the account, and what the kernel's share can still lose (2026-12-19)
 
-Main with the run-again cap (5fe50a0, `FRONT_RUNS` 4) and the reap-buffer fix (98e8381). The slice-by-slice account is in `docs/THROUGHPUT_NERFS.md`, "The account"; this section has the measurements behind it.
+Main with the run-again cap (5fe50a0, `FRONT_RUNS` 4) and the reap-buffer fix (98e8381). The slice-by-slice account is in `THROUGHPUT_NERFS.md`, "The account"; this section has the measurements behind it.
 
 **Method.** A script in the style of `compare.py`: each block spins every CPU for 40 s, then runs 5 rounds, every variant once per round in an order rotated by one, each run a fresh server on CPU 2 and `echo_load` (8 threads) on CPUs 16–27. Over the measured 2 s window: the server's user and system ticks from `/proc/PID/stat`, and `perf stat -e cpu_core/instructions/u,cpu_core/cycles/u -p PID`. Cells are medians [min–max] of 5, in ms of CPU (or k user instructions) per MB echoed. Kernel samples stay refused (`perf_event_paranoid` 2), so the kernel's share is split by experiment, not by symbol. The machine had other load during the later blocks (other builds, a fuzzer); absolute ms/MB moved by up to 4× between blocks, so compare only within a block.
 

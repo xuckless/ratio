@@ -1,6 +1,6 @@
 # Verifying ratio: the plan
 
-ratio builds unproved today. Here is the order for proving it, cheapest first. `R` is Rattle's `rattle/` folder. Each stage is worth having alone.
+Here is the order for proving ratio, cheapest first, and where each stage stands: 1, 2, 3 and 6 are done, 4 is in progress, and 5's functional contracts are done while its panic-freedom waits on Rattle. The [README](../README.md#what-is-proved) sums it up in plain words. `R` is Rattle's `rattle/` folder. Each stage is worth having alone.
 
 ## What shapes the plan
 

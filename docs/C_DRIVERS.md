@@ -1,6 +1,6 @@
 # How the fast C I/O libraries behave, against ratio's driver
 
-A survey of the fastest and most capable C (and C-ABI) I/O libraries, to compare with `sys/` and borrow from. Written 2026-12. Read with `sys/CONTRACT.md` and `docs/THROUGHPUT_NERFS.md`.
+A survey of the fastest and most capable C (and C-ABI) I/O libraries, to compare with `sys/` and borrow from. Written 2026-12. Read with `sys/CONTRACT.md` and `THROUGHPUT_NERFS.md`.
 
 Each claim carries a mark:
 
