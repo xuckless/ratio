@@ -53,10 +53,17 @@ static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t 
         int r = calls[i].lent ? ratio_driver_push_buf(d, &calls[i].op, id, len) : ratio_driver_push(d, &calls[i].op, calls[i].in, calls[i].in_len);
         CHECK("push", r, 0);
     }
-    for (int left = n; left > 0;) {
-        ratio_driver_wait(d, 1);
+    for (int left = n, idle = 0; left > 0;) {
+        // A test waiting on what never comes fails here, naming the op, instead of hanging.
+        ratio_driver_wait_min(d, 1, 0, 1000000000);
         struct ratio_done done[16];
         int got = ratio_driver_reap(d, done, 16);
+        idle = got ? 0 : idle + 1;
+        if (idle == 10) {
+            for (int i = 0; i < n; i++) fprintf(stderr, "run: call %d, opcode %u, fd %d, len %llu\n", i, calls[i].op.opcode, calls[i].op.fd, (unsigned long long)calls[i].op.len);
+            fprintf(stderr, "FAIL run: %d of %d ops still pending after 10 s\n", left, n);
+            abort();
+        }
         for (int i = 0; i < got; i++) {
             uint64_t k = done[i].user - 1, id;
             uint8_t *ptr;
@@ -612,6 +619,13 @@ static void datagrams(int64_t d) {
 #else
 #define META(ok) (ok)
 #endif
+// FreeBSD takes an IPv4 source address only on a socket bound to the wildcard address; these are
+// bound to loopback, so its op fails (ip(4), IP_SENDSRCADDR).
+#ifdef __FreeBSD__
+#define SOURCE4(ok) (-RATIO_EINVAL)
+#else
+#define SOURCE4(ok) (ok)
+#endif
 
 // SENDMSG and RECVMSG on UDP and UDP over IPv6: two bound sockets, `a` sending to `b`. The rows
 // run in order on each family: options set on b, sends with their metadata and what b's
@@ -667,7 +681,7 @@ static void datagram_meta(int64_t d) {
         for (int k = 0; k < 2; k++) fds[k] = ratio_bind_datagram(&at[k], sizeof at[k]);
         if (missing(families[f].name, fds[0])) continue;
         for (int k = 0; k < 2; k++) CHECK("bound address", ratio_local_addr(fds[k], &at[k], sizeof at[k]), 0);
-        int on[RATIO_OPT_SNDBUF + 1] = {0}, connected = 0;
+        int on[RATIO_OPT_SNDBUF + 1] = {0}, connected = 0, sent = 0;
         for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
             char name[96];
             snprintf(name, sizeof name, "%s, %s", families[f].name, rows[i].name);
@@ -683,7 +697,8 @@ static void datagram_meta(int64_t d) {
                 connected = 1;
                 continue;
             }
-            if (receives && rows[i].result < 0) continue;
+            // A receive waits for what its send sent: none if that send failed (and was reported).
+            if (receives && (rows[i].result < 0 || !sent)) continue;
             uint8_t in[64 + sizeof(struct ratio_dgram)], out[64] = {0};
             struct ratio_dgram meta = {.peer = at[1], .segment = rows[i].segment, .tos = rows[i].tos}, got;
             if (connected) meta.peer.family = RATIO_AF_NONE;
@@ -701,7 +716,8 @@ static void datagram_meta(int64_t d) {
             }
             int32_t result = 1 << 30, taken = 1 << 30;
             run(d, &call, 1, &result, &taken);
-            CHECK(name, result, rows[i].result);
+            CHECK(name, result, rows[i].source && families[f].family == RATIO_AF_INET ? SOURCE4(rows[i].result) : rows[i].result);
+            sent = !receives ? result >= 0 : sent;
             if (!receives) continue;
             CHECK(name, taken, rows[i].result);
             CHECK(name, memcmp(out, rows[i].bytes, strlen(rows[i].bytes)), 0);
