@@ -208,6 +208,13 @@ static uint64_t lent_serials[DRIVERS];
         (\forall integer t; 0 <= t < DRIVERS && table[t].driver != \null ==> theirs(table[t].driver, p, n));
 */
 
+/*@ // A handle the table calls live: in range, its slot open under its generation.
+    logic struct shared *drv(int64_t handle) = table[(uint32_t)handle].driver;
+    predicate live(int64_t handle) =
+        handle >= 0 && (uint32_t)handle < DRIVERS && drv(handle) != \null &&
+        table[(uint32_t)handle].generation == handle / 0x100000000;
+*/
+
 // The calling thread's id, given on its first call.
 /*@ requires ids_left;
     assigns thread_id, last_thread_id;
@@ -220,16 +227,35 @@ static uint64_t self(void) {
 
 // Trusted, not proved (docs/DRIVER_PROOFS.md): it swaps a stack other threads push on, which
 // is the model checker's to check, then frees each id with free_lent.
+// free_lent releases the held slot of a HELD buffer the OS let go of, and gives bytes back to
+// the pool: a slot that still holds after is untouched.
 /*@ requires table_ok && d != \null && d->slot < DRIVERS && table[d->slot].driver == d;
-    assigns table[d->slot].returns, d->lent[0 .. d->lent_cap - 1], d->lent_free;
+    assigns table[d->slot].returns, d->lent[0 .. d->lent_cap - 1], d->lent_free, d->held[0 .. d->held_cap - 1].bytes,
+        d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
     ensures table_ok;
+    // What its assigns leave, stated for its callers' provers.
+    ensures SHARED_OK(d) && table[d->slot].driver == d && d->slot == \old(d->slot);
+    ensures table[d->slot].generation == \old(table[d->slot].generation) && table[d->slot].owner == \old(table[d->slot].owner);
+    ensures d->held == \old(d->held) && d->held_cap == \old(d->held_cap) && d->lent == \old(d->lent) && d->lent_cap == \old(d->lent_cap);
+    ensures \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \old(d->held[i]);
 */
 static void take_returns(struct shared *d, struct returned *then);
 
 /*@ requires table_ok && ids_left;
     assigns thread_id, last_thread_id, table[(uint32_t)handle].returns,
-        table[(uint32_t)handle].driver->lent[0 .. RATIO_MAX_HELD - 1], table[(uint32_t)handle].driver->lent_free;
+        table[(uint32_t)handle].driver->lent[0 .. RATIO_MAX_HELD - 1], table[(uint32_t)handle].driver->lent_free,
+        table[(uint32_t)handle].driver->held[0 .. 2 * RATIO_MAX_HELD - 1].bytes,
+        table[(uint32_t)handle].driver->spare[0 .. CLASSES * SPARES - 1],
+        table[(uint32_t)handle].driver->spares[0 .. CLASSES - 1], table[(uint32_t)handle].driver->spare_bytes;
     ensures table_ok;
+    ensures \result != \null ==> SHARED_OK(\result) && away(\result) && \result->slot == (uint32_t)handle;
+    ensures live(handle) ==> SHARED_OK(drv(handle));
+    // The returns it frees may free held slots; every other is as it was.
+    ensures \result != \null ==> \old(live(handle)) && \result == \old(drv(handle)) &&
+        \result->held == \old(drv(handle)->held) && \result->held_cap == \old(drv(handle)->held_cap) &&
+        \result->lent == \old(drv(handle)->lent) && \result->lent_cap == \old(drv(handle)->lent_cap);
+    ensures \result != \null ==> \forall integer i; 0 <= i < \result->held_cap && \result->held[i].bytes != \null ==>
+        \result->held[i] == \old(drv(handle)->held[i]);
     ensures \result == \null || \result == table[(uint32_t)handle].driver;
     ensures \result != \null ==> handle >= 0 && (uint32_t)handle < DRIVERS && table[(uint32_t)handle].generation == handle / 0x100000000;
     ensures \result != \null ==> table[(uint32_t)handle].owner == thread_id;
@@ -238,12 +264,16 @@ struct shared *owned(int64_t handle) {
     if (handle < 0) return NULL;
     uint32_t slot = (uint32_t)handle, generation = (uint32_t)((uint64_t)handle / 0x100000000u);
     if (slot >= DRIVERS) return NULL;
+    //@ assert slot_ok(slot);
     if (__atomic_load_n(&table[slot].owner, __ATOMIC_ACQUIRE) != self()) return NULL;
     if (table[slot].generation != generation) return NULL;
-    //@ assert slot_ok(slot) && table[slot].driver != \null && table[slot].driver->slot == slot;
-    take_returns(table[slot].driver, NULL);
-    //@ assert table[slot].generation == generation && table[slot].owner == thread_id;
-    return table[slot].driver;
+    struct shared *d = table[slot].driver;
+    //@ assert d != \null && d->slot == slot;
+    //@ assert away(d);
+    //@ assert \separated(&table[slot], d) && \separated(&table[slot], d->held + (0 .. d->held_cap - 1));
+    take_returns(d, NULL);
+    //@ assert table[slot].driver == d && table[slot].generation == generation && table[slot].owner == thread_id;
+    return d;
 }
 
 // Whether `fd` is one the driver needs: an op or close on it would break wait or notify,
@@ -261,11 +291,7 @@ static int driver_fd(const struct shared *d, int fd) {
 // (CONTRACT.md §11). LENT buffers leak too: a binding may still hold their pointers.
 static void destroy(struct shared *d) {
     for (unsigned k = 0; k < CLASSES; k++) {
-        while (d->spare[k]) {
-            void *next = *(void **)d->spare[k];
-            free(d->spare[k]);
-            d->spare[k] = next;
-        }
+        while (d->spares[k]) free(d->spare[k * SPARES + --d->spares[k]]);
     }
     // Reaped and not taken: no OS has the bytes, and no caller a pointer to them (a HELD lent
     // buffer's pointer must not be used), so they go, the lent ones' bytes too.
@@ -354,12 +380,6 @@ int backend_room(struct shared *d, const struct ratio_op *op);
 void backend_queue(struct shared *d, const struct ratio_op *op, struct held *held);
 #endif
 
-/*@ // A handle the table calls live: in range, its slot open under its generation.
-    logic struct shared *drv(int64_t handle) = table[(uint32_t)handle].driver;
-    predicate live(int64_t handle) =
-        handle >= 0 && (uint32_t)handle < DRIVERS && drv(handle) != \null &&
-        table[(uint32_t)handle].generation == handle / 0x100000000;
-*/
 
 /*@ requires table_ok;
     assigns table_lock;
@@ -400,37 +420,68 @@ static struct held *held_slot(struct shared *d, uint64_t user) {
     return &d->held[index];
 }
 
-// A buffer of class k: a spare one, or a new one. NULL when memory is out.
-// Trusted, not proved, as unpool below.
+#ifdef __FRAMAC__
+// libc as WP's Typed model can use it. The pool's malloc and free, which WP doesn't follow: a new
+// block of `size` bytes is none of the driver's memory, and free takes a whole block. And take's
+// memcpy, whose libc contract is over char, a type the Typed model keeps apart from uint8_t.
+/*@ requires \valid(dst + (0 .. n - 1)) && \valid_read(src + (0 .. n - 1)) && \separated(dst + (0 .. n - 1), src + (0 .. n - 1));
+    assigns dst[0 .. n - 1];
+    ensures \forall integer i; 0 <= i < n ==> dst[i] == \old(src[i]);
+*/
+void copy_bytes(uint8_t *dst, const uint8_t *src, size_t n);
+/*@ assigns \nothing;
+    ensures \result == \null || (\offset(\result) == 0 && \block_length(\result) == size && buf_ok(d, \result, size));
+*/
+uint8_t *new_block(struct shared *d, size_t size);
+/*@ requires \offset(bytes) == 0;
+    assigns \nothing;
+*/
+void free_block(uint8_t *bytes);
+#else
+#define new_block(d, size) malloc(size)
+#define free_block free
+#define copy_bytes memcpy
+#endif
+
+// A whole block of class k: a spare one, or a new one. NULL when memory is out.
 /*@ requires SHARED_OK(d) && k < CLASSES;
-    assigns d->spare[k], d->spare_bytes;
+    assigns d->spares[k], d->spare_bytes;
     ensures SHARED_OK(d);
-    ensures \result == \null || buf_ok(d, \result, 1 << (MIN_SHIFT + k));
+    ensures \result == \null || (block(\result, k) && buf_ok(d, \result, 1 << (MIN_SHIFT + k)));
 */
 static uint8_t *pooled(struct shared *d, unsigned k) {
-    uint8_t *bytes = d->spare[k];
-    if (!bytes) return malloc((size_t)1 << (MIN_SHIFT + k));
-    d->spare[k] = *(void **)bytes;
-    d->spare_bytes -= (size_t)1 << (MIN_SHIFT + k);
+    size_t size = (size_t)1 << (MIN_SHIFT + k);
+    if (!d->spares[k]) return new_block(d, size);
+    //@ assert spare_ok(d, k, k * SPARES + d->spares[k] - 1);
+    d->spare_bytes -= size;
+    uint8_t *bytes = d->spare[k * SPARES + --d->spares[k]];
+    //@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
+    //@ assert \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \at(d->lent[j], Pre);
     return bytes;
 }
 
-// Gives back a buffer of class k: kept for reuse up to SPARE_BYTES, else freed.
-// Trusted, not proved (docs/DRIVER_PROOFS.md): the spare list is linked through the
-// buffers' own first bytes, a cast WP's typed model refuses. ASan and the fuzzer check it.
-/*@ requires SHARED_OK(d) && k < CLASSES;
-    assigns d->spare[k], d->spare_bytes;
+// Gives back a block of class k: kept for reuse up to SPARES of the class and SPARE_BYTES in
+// all, else freed.
+/*@ requires SHARED_OK(d) && block(bytes, k) && buf_ok(d, bytes, 1 << (MIN_SHIFT + k));
+    assigns d->spare[k * SPARES .. k * SPARES + SPARES - 1], d->spares[k], d->spare_bytes;
     ensures SHARED_OK(d);
 */
 static void unpool(struct shared *d, uint8_t *bytes, unsigned k) {
     size_t size = (size_t)1 << (MIN_SHIFT + k);
-    if (d->spare_bytes + size > SPARE_BYTES) {
-        free(bytes);
+    if (d->spares[k] == SPARES || d->spare_bytes + size > SPARE_BYTES) {
+        free_block(bytes);
         return;
     }
-    *(void **)bytes = d->spare[k];
-    d->spare[k] = bytes;
+    d->spare[k * SPARES + d->spares[k]++] = bytes;
     d->spare_bytes += size;
+    //@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
+    //@ assert \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \at(d->lent[j], Pre);
+    //@ assert spare_ok(d, k, k * SPARES + d->spares[k] - 1);
+    /*@ assert \forall integer j; 0 <= j < CLASSES * SPARES && j != k * SPARES + d->spares[k] - 1 ==>
+            d->spare[j] == \at(d->spare[j], Pre); */
+    //@ assert \forall integer k_; 0 <= k_ < CLASSES && k_ != k ==> d->spares[k_] == \at(d->spares[k_], Pre);
+    //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
+    //@ assert \forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + d->spares[k_] ==> spare_ok(d, k_, j_);
 }
 
 struct held *held_of(struct shared *d, uint64_t user) {
@@ -465,8 +516,9 @@ static struct lent *lent_of(struct shared *d, uint64_t id) {
     return l->phase != UNLENT && l->serial == ID_SERIAL(id) ? l : NULL;
 }
 
-// Lends `bytes` of `size` under a new id, written to *id: its entry, or NULL when memory is out.
-static struct lent *lend(struct shared *d, uint8_t *bytes, size_t size, uint64_t *id) {
+// Lends `bytes` of `size`, a block of class k, under a new id, written to *id: its entry, or NULL
+// when memory is out.
+static struct lent *lend(struct shared *d, uint8_t *bytes, size_t size, unsigned k, uint64_t *id) {
     if (d->lent_free == LENT_NONE) {
         size_t cap = d->lent_cap ? 2 * d->lent_cap : 64;
         struct lent *grown = cap <= RATIO_MAX_HELD ? realloc(d->lent, cap * sizeof *grown) : NULL;
@@ -480,7 +532,7 @@ static struct lent *lend(struct shared *d, uint8_t *bytes, size_t size, uint64_t
     struct lent *l = &d->lent[index];
     d->lent_free = l->next;
     d->lent_serial = d->lent_serial % LENT_SERIALS + 1;
-    *l = (struct lent){.bytes = bytes, .size = size, .serial = d->lent_serial, .next = LENT_NONE, .phase = LENT};
+    *l = (struct lent){.bytes = bytes, .size = size, .serial = d->lent_serial, .class = k, .next = LENT_NONE, .phase = LENT};
     *id = LENT_ID(d, d->lent_serial, index);
     return l;
 }
@@ -489,7 +541,8 @@ static struct lent *lend(struct shared *d, uint8_t *bytes, size_t size, uint64_t
 // (LENT), the driver's own to the pool.
 /*@ requires SHARED_OK(d);
     requires (uint32_t)held->user < d->held_cap && held == &d->held[(uint32_t)held->user] && held->bytes != \null;
-    assigns held->bytes, { d->lent[k].phase | integer k; held->lent != 0 && k == held->lent - 1 }, d->spare[0 .. CLASSES - 1], d->spare_bytes;
+    assigns held->bytes, { d->lent[k].phase | integer k; held->lent != 0 && k == held->lent - 1 },
+        d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
     ensures SHARED_OK(d);
     ensures held->bytes == \null;
     ensures \old(held->lent) != 0 ==> d->lent[\old(held->lent) - 1].phase == LENT;
@@ -505,9 +558,14 @@ static void release(struct shared *d, struct held *held) {
             d->held[j].lent != held->lent; */
     /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
             d->held[j].lent <= d->lent_cap; */
+    // The slot is freed first, so the pool takes the bytes back under the invariant.
+    uint8_t *bytes = held->bytes;
     if (held->lent) d->lent[held->lent - 1].phase = LENT;
-    else unpool(d, held->bytes, class_of(held->len + held->msg));
     held->bytes = NULL;
+    /*@ assert \forall integer i_; 0 <= i_ < CLASSES * SPARES ==> d->spare[i_] == \at(d->spare[i_], Pre); */
+    /*@ assert \forall integer k_; 0 <= k_ < CLASSES ==> d->spares[k_] == \at(d->spares[k_], Pre); */
+    //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
+    /*@ assert \forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + d->spares[k_] ==> spare_ok(d, k_, j_); */
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)\at(held->user, Pre) ==> d->held[j] == \at(d->held[j], Pre); */
     /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != \at(held->lent, Pre) - 1 ==> d->lent[j] == \at(d->lent[j], Pre); */
     //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
@@ -537,14 +595,17 @@ static void release(struct shared *d, struct held *held) {
             k != \at(held->lent, Pre) - 1 && d->lent[k] == \at(d->lent[k], Pre) &&
             (uint32_t)d->lent[k].user != (uint32_t)\at(held->user, Pre); */
     /*@ assert \forall integer k; 0 <= k < d->lent_cap ==> held_linked(d, k); */
+    if (!held->lent) unpool(d, bytes, held->class);
 }
 
 // The bytes an op's own OS call wrote: an output op's count, at most its buffer. The rest of
 // a reused buffer holds an earlier op's.
+/*@ logic integer arrived_of(struct held h) = h.output != 0 && h.result > 0 ? (h.result < h.len ? h.result : h.len) : 0;
+*/
 /*@ requires \valid_read(held);
     assigns \nothing;
     ensures \result <= held->len;
-    ensures \result == (held->output != 0 && held->result > 0 ? (held->result < held->len ? held->result : held->len) : 0);
+    ensures \result == arrived_of(*held);
 */
 static size_t arrived(const struct held *held) {
     size_t n = held->output && held->result > 0 ? (size_t)held->result : 0;
@@ -734,7 +795,8 @@ static void fill(uint8_t *bytes, enum data kind, uint32_t msg, struct mhead m, c
     requires (uint32_t)h.user < d->held_cap && held == &d->held[(uint32_t)h.user] && held->bytes == \null;
     requires h.bytes != \null && h.phase == IN_OS && h.opcode < RATIO_OPCODES && h.msg == OPCODES[h.opcode].head &&
         h.len <= RATIO_MAX_DATA && h.len + h.msg <= RATIO_MAX_DATA && h.lent <= d->lent_cap;
-    requires h.lent == 0 ==> buf_ok(d, h.bytes, h.len + h.msg);
+    requires h.lent == 0 ==> buf_ok(d, h.bytes, h.len + h.msg) && block(h.bytes, h.class) &&
+        h.len + h.msg <= 1 << (MIN_SHIFT + h.class) && buf_ok(d, h.bytes, 1 << (MIN_SHIFT + h.class));
     requires h.lent != 0 ==> h.msg == 0 && d->lent[h.lent - 1].phase == LENT && d->lent[h.lent - 1].bytes == h.bytes &&
         h.len <= d->lent[h.lent - 1].size;
     assigns *held, { d->lent[k].phase | integer k; h.lent != 0 && k == h.lent - 1 }, { d->lent[k].user | integer k; h.lent != 0 && k == h.lent - 1 };
@@ -747,11 +809,12 @@ static void hold(struct shared *d, struct held *held, struct held h) {
             (uint32_t)d->lent[k].user != (uint32_t)h.user && k != h.lent - 1; */
     /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
             d->held[j].lent != h.lent && j != (uint32_t)h.user && d->held[j].lent <= d->lent_cap; */
-    *held = h;
     if (h.lent) {
         d->lent[h.lent - 1].phase = HELD;
         d->lent[h.lent - 1].user = h.user;
     }
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre); */
+    *held = h;
     //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)h.user ==> d->held[j] == \at(d->held[j], Pre); */
     /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != h.lent - 1 ==> d->lent[j] == \at(d->lent[j], Pre); */
@@ -781,7 +844,7 @@ static void hold(struct shared *d, struct held *held, struct held h) {
 // The op push checked, of held length `len` and head m, queued: its held slot, its lent buffer,
 // the backend's room, then its held bytes. Apart from push for the proof, so that its goals and
 // push's stay small. It takes the op by value, so the proof knows the bytes it writes aren't it.
-// Its assigns is left out: it writes a pool buffer the invariant doesn't name yet.
+// Its assigns is left out: it writes a block pooled gives it, which the caller can't name.
 /*@ requires SHARED_OK(d) && \valid_read(m) && \separated(m, d);
     requires op.opcode < RATIO_OPCODES && len <= RATIO_MAX_DATA - OPCODES[op.opcode].head;
     requires KINDS[OPCODES[op.opcode].data].way != NOWHERE ==> !no_slot(op.user);
@@ -822,7 +885,7 @@ static int enqueue(struct shared *d, struct ratio_op op, const uint8_t *data, si
         //@ assert buf_ok(d, bytes, size + msg);
         fill(bytes, kind, msg, *m, lent || KINDS[kind].way != INWARD ? NULL : data, size);
         hold(d, held, (struct held){.user = op.user, .bytes = bytes, .len = size, .output = KINDS[kind].way == OUTWARD, .msg = msg,
-                                    .lent = lent ? (uint32_t)ID_INDEX(id) + 1 : 0, .opcode = op.opcode});
+                                    .lent = lent ? (uint32_t)ID_INDEX(id) + 1 : 0, .class = k, .opcode = op.opcode});
         //@ assert holds(d, op.user) && held->phase == IN_OS && \separated(held, held->bytes + (0 .. held_size(*held) - 1));
     }
     backend_queue(d, &op, held);
@@ -914,12 +977,19 @@ struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t fl
         live(handle) ==> caller(drv(handle), p, n) &&
             (holds(drv(handle), user) ==>
                 \separated(p + (0 .. n - 1), drv(handle)->held[(uint32_t)user].bytes + (0 .. held_size(drv(handle)->held[(uint32_t)user]) - 1)));
+    // The bytes a take of `user` on `handle` copies out, at most: min(out_len, arrived) of a reaped
+    // op, none otherwise. The rest of a reused buffer holds an earlier op's, and stays put.
+    logic integer took_of(struct shared *d, uint64_t user, integer out_len) =
+        \let h = d->held[(uint32_t)user];
+        holds(d, user) && h.phase == FREED ? (out_len < arrived_of(h) ? out_len : arrived_of(h)) : 0;
+    logic integer took(int64_t handle, uint64_t user, integer out_len) = live(handle) ? took_of(drv(handle), user, out_len) : 0;
 */
 /*@ requires table_ok && ids_left;
     requires out == \null || (\valid(out + (0 .. out_len - 1)) && take_out(handle, user, out, out_len));
     assigns out[0 .. out_len - 1], thread_id, last_thread_id,
-        drv(handle)->held[(uint32_t)user].bytes, drv(handle)->lent[0 .. RATIO_MAX_HELD - 1], drv(handle)->lent_free,
-        drv(handle)->spare[0 .. CLASSES - 1], drv(handle)->spare_bytes, table[(uint32_t)handle].returns;
+        drv(handle)->held[0 .. 2 * RATIO_MAX_HELD - 1].bytes, drv(handle)->lent[0 .. RATIO_MAX_HELD - 1], drv(handle)->lent_free,
+        drv(handle)->spare[0 .. CLASSES * SPARES - 1], drv(handle)->spares[0 .. CLASSES - 1], drv(handle)->spare_bytes,
+        table[(uint32_t)handle].returns;
     ensures live(handle) ==> SHARED_OK(drv(handle));
     ensures !live(handle) ==> \result == -RATIO_EBADF;
     ensures \result >= 0 ==> \result <= out_len;
@@ -953,32 +1023,79 @@ static void write_msg(const struct held *held, void *msg, size_t msg_len) {
     memcpy(msg, &m, size);
 }
 
+// take_msg's work once the owner is known: the op's arrived bytes, at most out_len, then its
+// message, then its slot freed. Apart from take_msg for the proof, so the handle table isn't in
+// its goals.
+/*@ requires SHARED_OK(d) && away(d) && d->slot < DRIVERS;
+    requires out == \null || (\valid(out + (0 .. out_len - 1)) && theirs(d, out, out_len));
+    requires msg == \null || (\valid((uint8_t *)msg + (0 .. msg_len - 1)) && theirs(d, (uint8_t *)msg, msg_len));
+    requires holds(d, user) ==> \let h = d->held[(uint32_t)user];
+        (out == \null || \separated(out + (0 .. out_len - 1), h.bytes + (0 .. held_size(h) - 1))) &&
+        (msg == \null || \separated((uint8_t *)msg + (0 .. msg_len - 1), h.bytes + (0 .. held_size(h) - 1)));
+    assigns out[0 .. took_of(d, user, out_len) - 1], ((uint8_t *)msg)[0 .. msg_len - 1],
+        { d->held[i].bytes | integer i; i == (uint32_t)user && i < d->held_cap },
+        d->lent[0 .. d->lent_cap - 1].phase, d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
+    ensures SHARED_OK(d) && d->slot == \old(d->slot);
+    ensures table[d->slot].driver == \old(table[d->slot].driver) && table[d->slot].generation == \old(table[d->slot].generation);
+    ensures !\old(holds(d, user)) <==> \result == -RATIO_ENOENT;
+    ensures \old(holds(d, user) && d->held[(uint32_t)user].phase != FREED) <==> \result == -RATIO_EBUSY;
+    ensures \result >= 0 || \result == -RATIO_ENOENT || \result == -RATIO_EBUSY;
+    ensures \result >= 0 ==> !holds(d, user);
+    ensures \result >= 0 && out != \null ==> \result == \old(took_of(d, user, out_len));
+    ensures \result >= 0 && out == \null ==> \result == 0;
+    ensures \result >= 0 && out != \null && (msg == \null || \separated(out + (0 .. out_len - 1), (uint8_t *)msg + (0 .. msg_len - 1))) ==>
+        \forall integer i; 0 <= i < \result ==> out[i] == \old(d->held[(uint32_t)user].bytes[d->held[(uint32_t)user].msg + i]);
+*/
+static int take_held(struct shared *d, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len) {
+    struct held *held = held_of(d, user);
+    if (!held) return -RATIO_ENOENT;
+    if (held->phase != FREED) return -RATIO_EBUSY;
+    //@ assert held_ok(d, (uint32_t)user) && \separated(held, d->held[(uint32_t)user].bytes + (0 .. held_size(*held) - 1));
+    size_t n = out_len < arrived(held) ? out_len : arrived(held);
+    if (n && out) copy_bytes(out, held->bytes + held->msg, n);
+    /*@ assert copied: out != \null ==>
+            \forall integer i; 0 <= i < n ==> out[i] == \at(d->held[(uint32_t)user].bytes[d->held[(uint32_t)user].msg + i], Pre); */
+    write_msg(held, msg, msg_len);
+    /*@ assert out != \null && (msg == \null || \separated(out + (0 .. out_len - 1), (uint8_t *)msg + (0 .. msg_len - 1))) ==>
+            \forall integer i; 0 <= i < n ==> out[i] == \at(d->held[(uint32_t)user].bytes[d->held[(uint32_t)user].msg + i], Pre); */
+    release(d, held);
+    return out ? (int)n : 0;
+}
+
 /*@ requires table_ok && ids_left;
     requires out == \null || (\valid(out + (0 .. out_len - 1)) && take_out(handle, user, out, out_len));
     requires msg == \null || (\valid((uint8_t *)msg + (0 .. msg_len - 1)) && take_out(handle, user, (uint8_t *)msg, msg_len));
-    assigns out[0 .. out_len - 1], ((uint8_t *)msg)[0 .. msg_len - 1], thread_id, last_thread_id,
-        drv(handle)->held[(uint32_t)user].bytes, drv(handle)->lent[0 .. RATIO_MAX_HELD - 1], drv(handle)->lent_free,
-        drv(handle)->spare[0 .. CLASSES - 1], drv(handle)->spare_bytes, table[(uint32_t)handle].returns;
+    assigns out[0 .. took(handle, user, out_len) - 1], ((uint8_t *)msg)[0 .. msg_len - 1], thread_id, last_thread_id,
+        drv(handle)->held[0 .. 2 * RATIO_MAX_HELD - 1].bytes, drv(handle)->lent[0 .. RATIO_MAX_HELD - 1], drv(handle)->lent_free,
+        drv(handle)->spare[0 .. CLASSES * SPARES - 1], drv(handle)->spares[0 .. CLASSES - 1], drv(handle)->spare_bytes,
+        table[(uint32_t)handle].returns;
     ensures live(handle) ==> SHARED_OK(drv(handle));
     ensures !live(handle) ==> \result == -RATIO_EBADF;
     ensures \result >= 0 ==> \result <= out_len && (out == \null ==> \result == 0);
     ensures \result >= 0 || \result == -RATIO_EBADF || \result == -RATIO_ENOENT || \result == -RATIO_EBUSY;
     ensures live(handle) && !\old(holds(drv(handle), user)) && \result != -RATIO_EBADF ==> \result == -RATIO_ENOENT;
     ensures \result >= 0 ==> \old(drv(handle)->held[(uint32_t)user].phase) == FREED && !holds(drv(handle), user);
+    ensures \result >= 0 && out != \null ==> \result == \old(took(handle, user, out_len));
+    ensures \result >= 0 && out != \null && (msg == \null || \separated(out + (0 .. out_len - 1), (uint8_t *)msg + (0 .. msg_len - 1))) ==>
+        \forall integer i; 0 <= i < \result ==> out[i] == \old(drv(handle)->held[(uint32_t)user].bytes[drv(handle)->held[(uint32_t)user].msg + i]);
 */
 int ratio_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t out_len, void *msg, size_t msg_len) {
     struct shared *d = owned(handle);
     if (!d) return -RATIO_EBADF;
-    //@ assert slot_ok((uint32_t)handle) && d == drv(handle) && live(handle) && SHARED_OK(d) && away(d);
-    struct held *held = held_of(d, user);
-    if (!held) return -RATIO_ENOENT;
-    if (held->phase != FREED) return -RATIO_EBUSY;
-    //@ assert held_ok(d, (uint32_t)user) && \separated(held, d->held[(uint32_t)user].bytes + (0 .. held_size(*held) - 1));
-    size_t n = out_len < arrived(held) ? out_len : arrived(held);
-    if (n && out) memcpy(out, held->bytes + held->msg, n);
-    write_msg(held, msg, msg_len);
-    release(d, held);
-    return out ? (int)n : 0;
+    //@ assert \at(live(handle), Pre) && d == \at(drv(handle), Pre);
+    /*@ assert d->held == \at(drv(handle)->held, Pre) && d->held_cap == \at(drv(handle)->held_cap, Pre) &&
+            d->lent == \at(drv(handle)->lent, Pre) && d->lent_cap == \at(drv(handle)->lent_cap, Pre); */
+    /*@ assert holds(d, user) ==> d->held[(uint32_t)user] == \at(drv(handle)->held[(uint32_t)user], Pre) &&
+            \at(holds(drv(handle), user), Pre); */
+    //@ assert \at(took(handle, user, out_len), Pre) == \at(took_of(drv(handle), user, out_len), Pre);
+    /*@ assert holds(d, user) ==> d->held[(uint32_t)user].phase == \at(drv(handle)->held[(uint32_t)user].phase, Pre) &&
+            arrived_of(d->held[(uint32_t)user]) == \at(arrived_of(drv(handle)->held[(uint32_t)user]), Pre); */
+    //@ assert took_of(d, user, out_len) == \at(took(handle, user, out_len), Pre) || !holds(d, user);
+    //@ check out != \null ==> theirs(d, out, out_len);
+    //@ check msg != \null ==> theirs(d, (uint8_t *)msg, msg_len);
+    int n = take_held(d, user, out, out_len, msg, msg_len);
+    //@ assert d == drv(handle) && live(handle);
+    return n;
 }
 
 int ratio_driver_take_buf(int64_t handle, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size) {
@@ -994,7 +1111,7 @@ int ratio_driver_take_buf_msg(int64_t handle, uint64_t user, uint64_t *id, uint8
     if (held->phase != FREED) return -RATIO_EBUSY;
     // Only plain bytes become a lent buffer: no head, no sockaddr, no time.
     if (!KINDS[OPCODES[held->opcode].data].plain) return -RATIO_EINVAL;
-    struct lent *lent = held->lent ? &d->lent[held->lent - 1] : lend(d, held->bytes, held->len, id);
+    struct lent *lent = held->lent ? &d->lent[held->lent - 1] : lend(d, held->bytes, held->len, held->class, id);
     if (!lent) return -RATIO_ENOMEM;
     if (held->lent) *id = LENT_ID(d, lent->serial, held->lent - 1);
     int n = (int)arrived(held);
@@ -1021,11 +1138,12 @@ int ratio_buf_alloc(int64_t handle, size_t len, uint64_t *id, uint8_t **ptr) {
     struct shared *d = owned(handle);
     if (!d) return -RATIO_EBADF;
     if (len > RATIO_MAX_DATA || !id || !ptr) return -RATIO_EINVAL;
-    uint8_t *bytes = pooled(d, class_of(len));
+    unsigned k = class_of(len);
+    uint8_t *bytes = pooled(d, k);
     if (!bytes) return -RATIO_ENOMEM;
-    struct lent *lent = lend(d, bytes, len, id);
+    struct lent *lent = lend(d, bytes, len, k, id);
     if (!lent) {
-        unpool(d, bytes, class_of(len));
+        unpool(d, bytes, k);
         return -RATIO_ENOMEM;
     }
     *ptr = bytes;
@@ -1040,7 +1158,7 @@ static int free_lent(struct shared *d, uint64_t id) {
     struct held *held = lent->phase == HELD ? held_of(d, lent->user) : NULL;
     if (held && held->phase != FREED) return -RATIO_EBUSY;
     if (held) release(d, held);
-    unpool(d, lent->bytes, class_of(lent->size));
+    unpool(d, lent->bytes, lent->class);
     *lent = (struct lent){.next = d->lent_free, .phase = UNLENT};
     d->lent_free = (uint32_t)(lent - d->lent);
     return 0;

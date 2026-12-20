@@ -130,11 +130,13 @@ int32_t file_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_
 int open_flags(uint64_t flags);
 
 // Op buffers come in size classes: class k holds 2^(MIN_SHIFT + k) bytes, up to
-// RATIO_MAX_DATA. take keeps up to SPARE_BYTES of them per driver for push to reuse,
-// which saves a malloc and a free per op. Only ops already reaped give theirs back.
+// RATIO_MAX_DATA. take keeps up to SPARE_BYTES of them per driver, and up to SPARES of each
+// class, for push to reuse, which saves a malloc and a free per op. Only ops already reaped
+// give theirs back.
 #define MIN_SHIFT 6
 #define CLASSES 21
 #define SPARE_BYTES (4u << 20)
+#define SPARES 256
 
 // An op with data's held bytes: the OS has them (IN_OS); its completion was reaped but the OS
 // still reads them (NOTIFYING: a SEND_ZC until its notification); or the OS let go (FREED),
@@ -154,6 +156,7 @@ struct held {
     int32_t result; // the op's result, once reaped: an output op's count of arrived bytes
     uint32_t op;    // the backend's own name for the op holding the bytes, if it needs one
     uint32_t lent;  // the bytes are lent buffer `lent - 1` (push_buf), or 0: the driver's own
+    uint32_t class; // the driver's own: their pool class
     uint32_t opcode;
     uint32_t flags; // RATIO_MSG_* of an op that reports them, from reaped
     // [uring] a SEND_ZC's notifications still to come: +1 for each CQE with IORING_CQE_F_MORE,
@@ -171,6 +174,7 @@ struct lent {
     size_t size;     // what the caller may use
     uint64_t serial; // the top of its id
     uint64_t user;   // HELD: the op's
+    uint32_t class;  // the bytes' pool class
     uint32_t next;   // UNLENT: the next free entry, or LENT_NONE
     enum lent_phase phase;
 };
@@ -186,8 +190,9 @@ struct shared {
     int fds[2]; // the driver's own fds, in the bitmap; a backend with one gives it twice
     struct held *held;
     size_t held_cap;
-    // Freed buffers by size class, linked through their first bytes, for push to reuse.
-    void *spare[CLASSES];
+    // Freed buffers by size class, a stack each, for push to reuse.
+    uint8_t *spare[CLASSES * SPARES]; // class k's from k * SPARES
+    uint32_t spares[CLASSES];
     size_t spare_bytes;
     // Lent buffers by entry, and the head of the UNLENT ones' list.
     struct lent *lent;
@@ -208,6 +213,7 @@ struct shared {
 // Held slot i and lent entry i of driver d, as macros, not predicates: inline, each states
 // its entry's value read from memory, which is the term a prover matches a write against.
 #define held_ok(d, i) held_val((d)->held[i], i, d, (d)->held, (d)->held_cap, (d)->lent, (d)->lent_cap)
+#define spare_ok(d, k, j) spare_val((d)->spare[j], k, d, (d)->held, (d)->held_cap, (d)->lent, (d)->lent_cap)
 #define lent_ok(d, i) lent_val((d)->lent[i], d, (d)->held, (d)->held_cap, (d)->lent, (d)->lent_cap)
 
 // A lent buffer is HELD exactly while the slot of op `user` names it: each names the other,
@@ -234,6 +240,11 @@ struct shared {
     // The bytes an op with data holds: its opcode's head first (OPCODES[].head), then len.
     logic integer held_size(struct held h) = h.len + h.msg;
 
+    // A whole block of pool class k from malloc: what the pool gives and takes back, so a buffer
+    // goes back to the class it came from.
+    predicate block(uint8_t *p, integer k) =
+        0 <= k < CLASSES && \offset(p) == 0 && \block_length(p) == 1 << (MIN_SHIFT + k);
+
     // Held slot i: free, or op `user`'s, with its user's low 32 bits as its index and its
     // bytes the driver's to write: its own, or lent buffer `lent - 1`'s.
     predicate held_val(struct held h, integer i, struct shared *d, struct held *hb, integer hc, struct lent *lb, integer lc) =
@@ -246,6 +257,8 @@ struct shared {
             h.len + h.msg <= RATIO_MAX_DATA &&
             h.lent <= lc &&
             (h.lent != 0 ==> h.msg == 0) &&
+            (h.lent == 0 ==> block(h.bytes, h.class) && held_size(h) <= \block_length(h.bytes) &&
+                buf_in(h.bytes, \block_length(h.bytes), d, hb, hc, lb, lc)) &&
             buf_in(h.bytes, held_size(h), d, hb, hc, lb, lc);
 
     // Lent entry: UNLENT and linked to an entry or none, or lent under a serial in
@@ -254,7 +267,9 @@ struct shared {
         (l.phase == UNLENT || l.phase == LENT || l.phase == HELD) &&
         (l.phase == UNLENT ==> l.next == LENT_NONE || l.next < lc) &&
         (l.phase != UNLENT ==>
-            1 <= l.serial <= LENT_SERIALS && l.size <= RATIO_MAX_DATA && buf_in(l.bytes, l.size, d, hb, hc, lb, lc));
+            1 <= l.serial <= LENT_SERIALS && l.size <= RATIO_MAX_DATA && block(l.bytes, l.class) &&
+            l.size <= \block_length(l.bytes) && buf_in(l.bytes, l.size, d, hb, hc, lb, lc) &&
+            buf_in(l.bytes, \block_length(l.bytes), d, hb, hc, lb, lc));
 
     predicate buf_ok(struct shared *d, uint8_t *p, integer n) =
         buf_in(p, n, d, d->held, d->held_cap, d->lent, d->lent_cap);
@@ -273,13 +288,18 @@ struct shared {
         d->slot < DRIVERS && d->lent_serial <= LENT_SERIALS &&
         (d->lent_free == LENT_NONE || d->lent_free < d->lent_cap);
 
+    // Spare buffer j, of class k: a whole block of that class, the driver's to write.
+    predicate spare_val(uint8_t *p, integer k, struct shared *d, struct held *hb, integer hc, struct lent *lb, integer lc) =
+        block(p, k) && buf_in(p, \block_length(p), d, hb, hc, lb, lc);
 */
 // What every function of common.c keeps true of a driver: its shape, each entry, and the links
 // between them. A macro, so each part is a hypothesis of its own, with no definition to unfold.
 #define SHARED_OK(d) (shape(d) && (\forall integer i_; 0 <= i_ < (d)->held_cap ==> held_ok(d, i_)) && \
                       (\forall integer i_; 0 <= i_ < (d)->lent_cap ==> lent_ok(d, i_)) && \
                       (\forall integer i_; 0 <= i_ < (d)->held_cap ==> lent_linked(d, i_)) && \
-                      (\forall integer i_; 0 <= i_ < (d)->lent_cap ==> held_linked(d, i_)))
+                      (\forall integer i_; 0 <= i_ < (d)->lent_cap ==> held_linked(d, i_)) && \
+                      (\forall integer k_; 0 <= k_ < CLASSES ==> (d)->spares[k_] <= SPARES) && \
+                      (\forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + (d)->spares[k_] ==> spare_ok(d, k_, j_)))
 /*@
 
     // Caller memory of `n` bytes at `p`: none of the driver's struct or tables.

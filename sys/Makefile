@@ -83,11 +83,11 @@ fuzz: $(OUT)/driver_fuzz
 # remembered. PROVE_FCT is each function whose contract WP checks; the rest of common.c is
 # trusted (docs/DRIVER_PROOFS.md names each part and why).
 PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned driver_fd held_of lent_of arrived \
-	release reaped ratio_driver_notify ratio_buf_bytes ratio_driver_take \
+	release reaped ratio_driver_notify ratio_buf_bytes ratio_driver_take ratio_driver_take_msg take_held pooled unpool \
 	check_opcode check_user check_len check_path check_flags push hold
 # These move structs in and out of bytes, which WP's Typed model refuses: they are proved in its
 # Bytes model, on the same contracts.
-PROVE_BYTES_FCT := check_addr fill
+PROVE_BYTES_FCT := check_addr fill write_msg
 # These have goals Alt-Ergo proves only split, one per path and conjunct (-wp-split).
 PROVE_SPLIT_FCT := enqueue
 comma := ,
