@@ -14,7 +14,7 @@
 # are every backend's, posix.c every one's but IOCP's.
 
 UNAME := $(shell uname -s)
-BACKEND_Linux := uring.c
+BACKEND_Linux := uring.c epoll.c
 BACKEND_Darwin := kqueue.c
 BACKEND_FreeBSD := kqueue.c
 BACKEND_OpenBSD := kqueue.c

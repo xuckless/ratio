@@ -12,7 +12,7 @@ cc_library(
     name = "driver",
     srcs = ["common.c", "common.h", "socket.c", "version.c"] + select(
         {
-            "@platforms//os:linux": ["uring.c", "posix.c"],
+            "@platforms//os:linux": ["uring.c", "epoll.c", "posix.c"],
             "@platforms//os:macos": ["kqueue.c", "posix.c"],
             "@platforms//os:freebsd": ["kqueue.c", "posix.c"],
             "@platforms//os:windows": ["iocp.c"],

@@ -2,6 +2,17 @@
 // the handles, held data and push's checks; this file is the ring.
 
 #define _GNU_SOURCE
+// Linux has two backends behind one ABI: epoll.c picks one at the first open, and calls
+// this file's hooks, its wait and its reap by these names (common.h's and driver.h's
+// declarations of them included).
+#define backend_open uring_open
+#define backend_close uring_close
+#define backend_notify uring_notify
+#define backend_room uring_room
+#define backend_queue uring_queue
+#define ratio_driver_wait uring_wait
+#define ratio_driver_wait_min uring_wait_min
+#define ratio_driver_reap uring_reap
 #include "common.h"
 
 #include <errno.h>

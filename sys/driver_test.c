@@ -825,6 +825,23 @@ static void lent_buffers(int64_t d) {
     free(ptrs[OTHER]);
 }
 
+#ifdef __linux__
+#include <errno.h>
+#include <sys/syscall.h>
+#include <linux/io_uring.h>
+// Whether the Linux driver runs on io_uring, as it chooses at its first open (CONTRACT.md,
+// "epoll"): unless RATIO_BACKEND forces epoll, or the OS refuses io_uring.
+static int on_uring(void) {
+    const char *forced = getenv("RATIO_BACKEND");
+    if (forced && strcmp(forced, "uring") == 0) return 1;
+    if (forced && strcmp(forced, "epoll") == 0) return 0;
+    struct io_uring_params params = {0};
+    int ring = (int)syscall(__NR_io_uring_setup, 2, &params);
+    if (ring >= 0) close(ring);
+    return ring >= 0 || (errno != ENOSYS && errno != EPERM);
+}
+#endif
+
 // SEND_ZC over TCP (Linux refuses zero copy on Unix sockets): the completion comes first and
 // counts the bytes; take_msg, or for a lent buffer take_buf_msg, gives -EBUSY until the OS let
 // go of the data ([uring]: the notification), then succeeds, and the peer gets the bytes as
@@ -891,7 +908,7 @@ static void send_zc(int64_t d) {
         }
         CHECK(name, r, 0);
 #ifdef __linux__
-        CHECK(name, msg.flags, rows[i].memlock ? RATIO_MSG_COPIED : 0);
+        CHECK(name, msg.flags, rows[i].memlock || !on_uring() ? RATIO_MSG_COPIED : 0);
 #else
         CHECK(name, msg.flags, RATIO_MSG_COPIED);
 #endif
@@ -1344,10 +1361,8 @@ static void close_races_router(void) {
 
 // ---- io_uring only -------------------------------------------------------------------
 // How the Linux backend meets the contract, not the contract itself: a binding may not
-// rely on these, and other backends skip them.
+// rely on these, and other backends skip them, epoll too.
 #ifdef __linux__
-#include <linux/io_uring.h>
-#include <sys/syscall.h>
 #ifdef RATIO_TEST_HOOKS
 extern int ratio_test_no_min_wait;
 #endif
@@ -1356,6 +1371,7 @@ extern int ratio_test_no_min_wait;
 // a power of two (two at least), and wait counts the ops it handed the kernel, the notify
 // read included. A CLOSE takes two SQEs: with one free it gives -EBUSY.
 static void uring_only(void) {
+    if (!on_uring()) return;
     static const struct {
         const char *name;
         uint32_t entries;
