@@ -60,6 +60,8 @@ The whole server, with a zero-copy variant over a `Lease`, is [examples/echo](ex
 
 ## Design
 
+Written in the [caveman-code](https://github.com/xuckless/caveman-code) style: behaviour as tables (opcodes, lifecycle transitions), every lifecycle one explicit state moved by one proved transition function (`src/lifecycle.rt`), and table-driven tests. It suits Rattle, since a table is also the easiest thing to specify and prove.
+
 | Layer | File | What it does |
 |---|---|---|
 | Driver API | `sys/driver.h` | Completion-based: `push` an op with its input bytes, `wait`, `reap` completions, `take` an op's output, `notify` from any thread. The driver owns all memory the kernel touches, drivers are integer handles, and every call is safe at any arguments on any thread, so Rattle can take these functions as true axioms. Specified in [sys/CONTRACT.md](sys/CONTRACT.md); version 2.2. |
