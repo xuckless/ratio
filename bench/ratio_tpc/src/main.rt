@@ -183,6 +183,45 @@ async fn serve(workload: Workload, stream: TcpStream, offload: bool) {
     }
 }
 
+/// A runtime shape: (shards, pool) of WORKERS, and whether `/work` goes to the pool.
+fn shape(mode: &str, workers: usize) -> Option<(usize, usize, bool)> {
+    let pool = (workers / 4).max(1).min(workers - 1);
+    match mode {
+        "ws" => Some((0, workers, false)),
+        "tpc" => Some((workers, 0, false)),
+        "hybrid" => Some((workers - pool, pool, true)),
+        _ => None,
+    }
+}
+
+/// One listener on the runtime, and a roaming task per connection.
+async fn roaming(workload: Workload, at: SocketAddr) {
+    let listener = TcpListener::bind(&at).expect("can't listen");
+    loop {
+        match listener.accept().await {
+            Ok(stream) => drop(ratio::spawn(serve(workload, stream, false))),
+            Err(error) => println!("accept failed: {}", error),
+        }
+    }
+}
+
+/// A listener on each shard, and a task pinned where each connection landed.
+async fn sharded(workload: Workload, at: SocketAddr, offload: bool) {
+    for shard in 0..ratio::shards() {
+        let at = at.clone();
+        drop(ratio::spawn_on(shard, async move {
+            let listener = TcpListener::bind_shard(&at).expect("can't listen");
+            loop {
+                match listener.accept().await {
+                    Ok(stream) => drop(ratio::spawn_local(serve(workload, stream, offload))),
+                    Err(error) => println!("accept failed: {}", error),
+                }
+            }
+        }));
+    }
+    core::future::pending::<()>().await;
+}
+
 #[unconfined]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -190,22 +229,17 @@ fn main() {
     let name = args.first().map(|path| path.rsplit('/').next().unwrap_or("").to_string()).unwrap_or_default();
     let found = WORKLOADS.iter().find(|row| row.0 == name).map(|row| row.1);
     let number = |at: usize| args.get(at).and_then(|arg| arg.parse::<usize>().ok());
+    let mode = args.get(3).map(|arg| arg.as_str()).unwrap_or("ws");
     let (Some(workload), Some(port), Some(workers)) = (found, number(1), number(2)) else { panic!("{}", usage) };
+    let Some((shards, pool, offload)) = shape(mode, workers) else { panic!("{}", usage) };
     let workload = match workload {
         Workload::Proxy(_) => Workload::Proxy(number(4).expect(usage) as u16),
         other => other,
     };
-    let mode = args.get(3).map(|arg| arg.as_str()).unwrap_or("ws");
-    if mode != "ws" {
-        panic!("{}", usage);
+    let at = SocketAddr::V4(LOCALHOST, port as u16);
+    if shards == 0 {
+        ratio::run(workers, roaming(workload, at));
+    } else {
+        ratio::Builder::new().shards(shards).pool(pool).run(sharded(workload, at, offload));
     }
-    ratio::run(workers, async move {
-        let listener = TcpListener::bind(&SocketAddr::V4(LOCALHOST, port as u16)).expect("can't listen");
-        loop {
-            match listener.accept().await {
-                Ok(stream) => drop(ratio::spawn(serve(workload, stream, false))),
-                Err(error) => println!("accept failed: {}", error),
-            }
-        }
-    });
 }
