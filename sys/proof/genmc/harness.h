@@ -25,6 +25,19 @@ static void *byte_set(void *to, int c, size_t n) {
     return to;
 }
 #define memset byte_set
+// And a constant-length copy into a pointer it can't type (check_addr's into *dgram): a byte
+// loop, front to back or back to front, so it is memmove too.
+static void *byte_copy(void *to, const void *from, size_t n) {
+    uint8_t *t = to;
+    const uint8_t *f = from;
+    for (size_t i = 0; i < n; i++) {
+        size_t k = t < f ? i : n - 1 - i;
+        t[k] = f[k];
+    }
+    return to;
+}
+#define memcpy byte_copy
+#define memmove byte_copy
 
 #define BLOCKS 12
 static struct block {
