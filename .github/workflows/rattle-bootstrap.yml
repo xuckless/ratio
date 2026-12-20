@@ -1,0 +1,76 @@
+# One part of the Rattle bootstrap, for rattle-toolchain.yml: it goes on from the last part's
+# build/ folder (the artifact rattle-build) for at most 5 hours, then hands build/ on, or caches the
+# compiler once it's made.
+name: rattle-bootstrap
+
+on:
+  workflow_call:
+    inputs:
+      part:
+        type: number
+        required: true
+    outputs:
+      built:
+        description: "true once the compiler is made and cached, false if the next part goes on"
+        value: ${{ jobs.part.outputs.built }}
+
+jobs:
+  part:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      built: ${{ steps.bootstrap.outputs.built }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Make room
+        run: .github/rattle.sh room
+      - name: Check out Rattle
+        id: pin
+        run: |
+          .github/rattle.sh fetch
+          echo "commit=$(.github/rattle.sh commit)" >> "$GITHUB_OUTPUT"
+      - name: Take the last part's build/
+        if: inputs.part > 1
+        uses: actions/download-artifact@v8
+        with:
+          name: rattle-build
+          path: ${{ runner.temp }}
+      - name: Unpack it
+        if: inputs.part > 1
+        run: |
+          zstd -dc "$RUNNER_TEMP/rattle-build.tar.zst" | tar -C ~/rattle/rattle -xf -
+          rm "$RUNNER_TEMP/rattle-build.tar.zst"
+          ls ~/rattle/rattle/build
+      - name: Bootstrap for 5 hours at most
+        id: bootstrap
+        run: |
+          if .github/rattle.sh bootstrap 300; then
+            echo built=true >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            [ $status = 3 ] || exit $status
+            # rattle-toolchain.yml chains four parts.
+            [ ${{ inputs.part }} -lt 4 ] || { echo "::error::four parts of 5 hours didn't finish the bootstrap"; exit 1; }
+            echo "::notice::part ${{ inputs.part }} ran out of time; the next part goes on"
+            echo built=false >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache the compiler
+        if: steps.bootstrap.outputs.built == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/rattle/rattle/build/rattle
+          key: rattle-${{ steps.pin.outputs.commit }}
+      - name: Pack build/
+        if: steps.bootstrap.outputs.built == 'false'
+        run: |
+          tar -C ~/rattle/rattle -cf - build | zstd -T0 -3 > "$RUNNER_TEMP/rattle-build.tar.zst"
+          ls -l "$RUNNER_TEMP/rattle-build.tar.zst"
+      - name: Hand build/ to the next part
+        if: steps.bootstrap.outputs.built == 'false'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rattle-build
+          path: ${{ runner.temp }}/rattle-build.tar.zst
+          compression-level: 0
+          overwrite: true
+          retention-days: 3

@@ -1,0 +1,102 @@
+# The Rattle side of ratio: the proof loop and the build that gives the verdict, the runtime's tests
+# under both Linux backends, and the examples. It needs the compiler that rattle-toolchain.yml
+# caches; without it the test job is skipped, with a warning that says so.
+name: rattle
+
+on:
+  push:
+    paths: &paths
+      - "src/**"
+      - "specs/**"
+      - "proofs/**"
+      - "examples/**"
+      - "bench/**"
+      - "sys/**"
+      - "BUILD.bazel"
+      - "MODULE.bazel"
+      - "MODULE.bazel.lock"
+      - ".bazelrc"
+      - ".bazelversion"
+      - ".github/rattle.sh"
+      - ".github/workflows/rattle.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+  # Once the toolchain is built; and twice a week, which also keeps its cache, as GitHub drops a
+  # cache that no run has read for 7 days.
+  workflow_run:
+    workflows: [rattle-toolchain]
+    types: [completed]
+  schedule:
+    - cron: "23 4 * * 1,4"
+
+jobs:
+  toolchain:
+    # Not after a toolchain run that failed: the cache can't have changed.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.pin.outputs.commit }}
+      cached: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: pin
+        run: echo "commit=$(.github/rattle.sh commit)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/rattle/rattle/build/rattle
+          key: rattle-${{ steps.pin.outputs.commit }}
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: echo "::warning title=Rattle checks skipped::no Rattle compiler is cached for ${{ steps.pin.outputs.commit }}; run the rattle-toolchain workflow (gh workflow run rattle-toolchain.yml)"
+
+  test:
+    needs: toolchain
+    if: needs.toolchain.outputs.cached == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache/restore@v5
+        with:
+          path: ~/rattle/rattle/build/rattle
+          key: rattle-${{ needs.toolchain.outputs.commit }}
+          fail-on-cache-miss: true
+      - name: Set up Rattle and Bazel
+        run: |
+          .github/rattle.sh room
+          .github/rattle.sh fetch
+          ln -s ~/rattle/rattle .rattle
+          cat > ~/.bazelrc <<EOF
+          common --repository_cache=$HOME/.cache/bazel-repo
+          build --disk_cache=$HOME/.cache/bazel-disk
+          build --experimental_disk_cache_gc_max_size=4G --experimental_disk_cache_gc_idle_delay=0s
+          EOF
+      - id: bazel-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cache/bazel-repo
+            ~/.cache/bazel-disk
+          key: bazel-${{ needs.toolchain.outputs.commit }}-${{ github.run_id }}
+          restore-keys: bazel-${{ needs.toolchain.outputs.commit }}-
+      - name: bazel run //:ratio.dev
+        run: bazel run //:ratio.dev
+      - name: bazel build //:ratio
+        run: bazel build //:ratio
+      - name: bazel test //:ratio_test (io_uring)
+        run: bazel test //:ratio_test --test_env=RATIO_BACKEND=uring
+      - name: bazel test //:ratio_test (epoll)
+        run: bazel test //:ratio_test --test_env=RATIO_BACKEND=epoll
+      - name: bazel test //examples/...
+        run: bazel test //examples/...
+      # main's runs only, so a pull request can't fill the cache that main's runs read.
+      - name: Save Bazel's caches
+        if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cache/bazel-repo
+            ~/.cache/bazel-disk
+          key: ${{ steps.bazel-cache.outputs.cache-primary-key }}

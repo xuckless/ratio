@@ -1,0 +1,55 @@
+# Builds the Rattle compiler that .github/rattle.sh pins and caches it (key rattle-COMMIT) for
+# rattle.yml. bootstrap.sh takes 4-6 hours on 12 cores, more than a job's 6 on a 4-core runner,
+# so it runs in up to four chained parts of 5 hours. Nothing runs if the compiler is cached already.
+name: rattle-toolchain
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/rattle.sh", ".github/workflows/rattle-toolchain.yml", ".github/workflows/rattle-bootstrap.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: rattle-toolchain
+  cancel-in-progress: false
+
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    outputs:
+      cached: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: pin
+        run: echo "commit=$(.github/rattle.sh commit)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/rattle/rattle/build/rattle
+          key: rattle-${{ steps.pin.outputs.commit }}
+          lookup-only: true
+
+  part1:
+    needs: pin
+    if: needs.pin.outputs.cached != 'true'
+    uses: ./.github/workflows/rattle-bootstrap.yml
+    with:
+      part: 1
+  part2:
+    needs: part1
+    if: needs.part1.outputs.built == 'false'
+    uses: ./.github/workflows/rattle-bootstrap.yml
+    with:
+      part: 2
+  part3:
+    needs: part2
+    if: needs.part2.outputs.built == 'false'
+    uses: ./.github/workflows/rattle-bootstrap.yml
+    with:
+      part: 3
+  part4:
+    needs: part3
+    if: needs.part3.outputs.built == 'false'
+    uses: ./.github/workflows/rattle-bootstrap.yml
+    with:
+      part: 4
