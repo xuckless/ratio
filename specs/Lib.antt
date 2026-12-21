@@ -15,7 +15,7 @@ from Rattle.ratio.types use lifecycle-JoinPhase, Empty, Filled, Taken, Dropped, 
 from Rattle.ratio.types use lifecycle-JoinEvent, Fill, Claim, Detach, Abandon
 from Rattle.ratio.types use lifecycle-ChanPhase, Open, Shut, Deserted
 from Rattle.ratio.types use lifecycle-ChanEvent, Push, Close, Hangup, Leave
-from Rattle.ratio.types use lifecycle-DequeCall, Put, Pop, Steal
+from Rattle.ratio.types use lifecycle-DequeCall, Put, Steal
 from Rattle.ratio.types use lifecycle-DequeResult, Fine, Again, Busy, Invalid
 from Rattle.ratio.types use lifecycle-DequeStep, Kept, Overflow, Run, Retry, Nothing
 from Prim.Native.Nat use suc, zero

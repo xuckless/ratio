@@ -1502,21 +1502,17 @@ fn every_submit_transition_matches_its_row() {
 #[test]
 fn every_deque_step_matches_its_row() {
     use crate::lifecycle::{deque_next, deque_result, DequeCall, DequeResult, DequeStep};
-    use DequeCall::{Pop, Put, Steal};
+    use DequeCall::{Put, Steal};
     use DequeResult::{Again, Busy, Fine, Invalid};
     use DequeStep::{Kept, Nothing, Overflow, Retry, Run};
     // (call, result, step): every cell, the ones a call never gives included.
-    let rows: [(DequeCall, DequeResult, DequeStep); 12] = [
+    let rows: [(DequeCall, DequeResult, DequeStep); 8] = [
         (Put, Fine, Kept),
         (Put, Again, Overflow),
         (Put, Busy, Overflow),
         (Put, Invalid, Overflow),
-        (Pop, Fine, Run),
-        // A thief took the last id first: the owner moves on, the thief runs it.
-        (Pop, Again, Nothing),
-        (Pop, Busy, Nothing),
-        (Pop, Invalid, Nothing),
         (Steal, Fine, Run),
+        // Another took the last id first: this one moves on, that one runs it.
         (Steal, Again, Nothing),
         (Steal, Busy, Retry),
         (Steal, Invalid, Nothing),
@@ -1536,18 +1532,16 @@ fn a_deque_gives_each_id_once() {
     #[derive(Clone, Copy, Debug)]
     enum Step {
         Push(u64, DequeResult),
-        Pop(DequeResult, u64),
         Steal(DequeResult, u64),
     }
-    use Step::{Pop, Push, Steal};
+    use Step::{Push, Steal};
     // (name, capacity, steps, each with what it gives): one thread, so no Busy.
-    let rows: [(&str, u32, &[Step]); 6] = [
-        ("the owner pops newest first", 4, &[Push(1, Fine), Push(2, Fine), Push(3, Fine), Pop(Fine, 3), Pop(Fine, 2), Pop(Fine, 1), Pop(Again, 0)]),
-        ("a thief steals oldest first", 4, &[Push(1, Fine), Push(2, Fine), Push(3, Fine), Steal(Fine, 1), Steal(Fine, 2), Steal(Fine, 3), Steal(Again, 0)]),
-        ("a full deque refuses", 2, &[Push(1, Fine), Push(2, Fine), Push(3, Again), Steal(Fine, 1), Push(3, Fine), Pop(Fine, 3), Pop(Fine, 2)]),
-        ("an empty deque gives nothing", 1, &[Pop(Again, 0), Steal(Again, 0), Push(9, Fine), Pop(Fine, 9), Steal(Again, 0)]),
-        ("the last id goes once", 1, &[Push(7, Fine), Steal(Fine, 7), Pop(Again, 0), Push(8, Fine), Pop(Fine, 8), Steal(Again, 0)]),
-        ("any id is kept as given", 4, &[Push(0, Fine), Push(u64::MAX, Fine), Steal(Fine, 0), Pop(Fine, u64::MAX)]),
+    let rows: [(&str, u32, &[Step]); 5] = [
+        ("oldest first", 4, &[Push(1, Fine), Push(2, Fine), Push(3, Fine), Steal(Fine, 1), Steal(Fine, 2), Steal(Fine, 3), Steal(Again, 0)]),
+        ("a full deque refuses", 2, &[Push(1, Fine), Push(2, Fine), Push(3, Again), Steal(Fine, 1), Push(3, Fine), Steal(Fine, 2), Steal(Fine, 3)]),
+        ("an empty deque gives nothing", 1, &[Steal(Again, 0), Push(9, Fine), Steal(Fine, 9), Steal(Again, 0)]),
+        ("the last id goes once", 1, &[Push(7, Fine), Steal(Fine, 7), Steal(Again, 0), Push(8, Fine), Steal(Fine, 8), Steal(Again, 0)]),
+        ("any id is kept as given", 4, &[Push(0, Fine), Push(u64::MAX, Fine), Steal(Fine, 0), Steal(Fine, u64::MAX)]),
     ];
     for (name, cap, steps) in rows {
         let deque = Deque::new(cap).ok().expect("a deque");
@@ -1555,12 +1549,11 @@ fn a_deque_gives_each_id_once() {
             let mut id = 0u64;
             let got = match *step {
                 Push(given, _) => (deque.push(given), 0),
-                Pop(..) => (deque.pop(&mut id), id),
                 Steal(..) => (deque.steal(&mut id), id),
             };
             let want = match *step {
                 Push(_, result) => (result, 0),
-                Pop(result, id) | Steal(result, id) => (result, id),
+                Steal(result, id) => (result, id),
             };
             assert_eq!(got, want, "{}: step {} {:?}", name, i, step);
         }
@@ -1569,8 +1562,8 @@ fn a_deque_gives_each_id_once() {
     for cap in [0u32, 3, (1 << 24) + 1] {
         assert_eq!(Deque::new(cap).err(), Some(-22), "capacity {}", cap);
     }
-    // One owner pushes and pops while thieves steal, losing races (Busy) and trying again:
-    // every id is taken exactly once.
+    // One owner pushes and takes while thieves steal, each losing races (Busy) and trying
+    // again: every id is taken exactly once.
     let ids: u64 = 200_000;
     let deque = Arc::new(Deque::new(256).ok().expect("a deque"));
     let taken: Arc<Vec<AtomicUsize>> = Arc::new((0..ids).map(|_| AtomicUsize::new(0)).collect());
@@ -1595,7 +1588,7 @@ fn a_deque_gives_each_id_once() {
         .collect();
     let mut next = 0u64;
     while next < ids {
-        // A burst of pushes, then pops of about half, so the thieves meet the owner at the end.
+        // A burst of pushes, then takes of about half, so the thieves meet the owner at the end.
         for _ in 0..32 {
             if next < ids && deque.push(next) == Fine {
                 next += 1;
@@ -1603,17 +1596,21 @@ fn a_deque_gives_each_id_once() {
         }
         for _ in 0..16 {
             let mut id = 0u64;
-            if deque.pop(&mut id) == Fine {
+            if deque.steal(&mut id) == Fine {
                 taken[id as usize].fetch_add(1, Ordering::Relaxed);
             }
         }
     }
+    // Then until empty: Busy is a thief's win, so only Again ends it.
     loop {
         let mut id = 0u64;
-        if deque.pop(&mut id) != Fine {
-            break;
+        match deque.steal(&mut id) {
+            Fine => {
+                taken[id as usize].fetch_add(1, Ordering::Relaxed);
+            }
+            Again => break,
+            _ => {}
         }
-        taken[id as usize].fetch_add(1, Ordering::Relaxed);
     }
     done.store(1, Ordering::Release);
     for thief in thieves {

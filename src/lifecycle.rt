@@ -613,9 +613,7 @@ pub fn deque_result(got: i32) -> DequeResult
 pub enum DequeCall {
     /// The owner queues a task.
     Put,
-    /// The owner takes its newest task.
-    Pop,
-    /// Any worker takes the oldest.
+    /// A worker, the owner or a thief, takes the oldest.
     Steal,
 }
 
@@ -643,8 +641,9 @@ pub fn deque_next(call: DequeCall, got: DequeResult) -> DequeStep
     ensures put_never_drops { call ≡ types.Put → result ≡ types.Kept ⊎ result ≡ types.Overflow }
     // Only an id the deque gave runs.
     ensures runs_only_given { result ≡ types.Run → got ≡ types.Fine }
-    // The owner's pop that a thief beat to the last id moves on: the thief runs that task.
-    ensures last_race_decided { call ≡ types.Pop → got ≡ types.Again → result ≡ types.Nothing }
+    // When the owner and a thief reach for the last id, the loser's retry finds it gone and
+    // moves on: the winner runs that task.
+    ensures last_race_decided { call ≡ types.Steal → got ≡ types.Again → result ≡ types.Nothing }
     // Only a steal that lost a race tries again.
     ensures only_lost_steals_retry { result ≡ types.Retry → (call ≡ types.Steal × got ≡ types.Busy) }
 {

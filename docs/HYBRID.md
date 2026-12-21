@@ -16,7 +16,7 @@ shards, and a shard sends CPU-heavy steps to the pool with `spawn`.
 
 | | roaming task (`spawn`) | pinned task (`spawn_local`, `spawn_on`) |
 |---|---|---|
-| where it queues, woken on its own worker | the worker's run queue (`Mutex<VecDeque>`), and if the queue can spare it, a `wake_one` | the worker's `pinned` deque, a `RefCell` only its thread touches: no lock, no wake |
+| where it queues, woken on its own worker | the worker's run queue (a lock-free deque, "Run queue order"), and if the queue can spare it, a `wake_one` | the worker's `pinned` deque, a `RefCell` only its thread touches: no lock, no wake |
 | woken from another thread | the waker's worker's queue, or the injector | the home worker's inbox (a locked queue), and a notify only if that worker sleeps |
 | where it runs | any worker that steals it | only its home worker, proved |
 | its ops | on the ring of the worker that polls it | on its home's ring, so each completion is reaped by the worker that polls the task |
@@ -171,3 +171,40 @@ in throughput at less CPU per MB; the hybrid gives cold connections the best tai
 measured (p99 697 µs, p999 839) and costs 11–24% of throughput when nothing is skewed; noise on a shard's CPU hurts
 every pinned design, the hybrid's shards included; and ratio still trails the Rust per-core runtimes per request,
 by the per-op costs of THROUGHPUT_NERFS #2, #3 and #25 (#32 and #33 are this design's own).
+
+## Run queue order
+
+Each worker's run queue is libratev's lock-free deque of ids (`ratev_deque`, `src/sys.rt` `Deque`), the ids naming
+slots of a per-worker table that holds the tasks (`src/runtime.rt` `RunQueue`); a full deque sends the task to the
+injector, and every call's outcome is a row of `lifecycle::deque_next`. Two orders were built on it and measured:
+
+- **A, newest first** (Chase–Lev as written, tokio's request): the owner pops the task it pushed last; thieves
+  steal the oldest. The task a run's ops woke at once is pushed last, so it runs next, with no bound.
+- **B, oldest first plus a front slot** (tokio's actual design, and ratio's order before the deque): owner and
+  thieves alike take the oldest (a steal, one CAS); the task a run's ops woke at once goes in a one-task slot only
+  its worker sees, at most `FRONT_RUNS` (4) runs in a row, as tokio's LIFO slot stops after 3.
+
+`tpc.py bin 5` with a copy of its server table listing each variant in ws, tpc and hybrid mode (and the mutex
+queue, 956d186, built alike), interleaved round by round: every run in `bench/results-deque.csv`. Medians, 8
+workers on CPUs 0–7, the machine at load 3–4. Work stealing (ws), where the run queue is busiest:
+
+| workload | mutex | A, newest first | B, oldest first + slot |
+|---|---|---|---|
+| echo-tput idle, MB/s · ms/MB · spread | 8907 · 0.736 · 1.20 | 8818 · 0.759 · 1.28 | 8953 · 0.732 · 1.25 |
+| echo-tput busy | 7946 · 0.605 · 1.24 | 7726 · 0.631 · 1.39 | 7907 · 0.608 · 1.29 |
+| proxy-tput idle | 3762 · 1.364 · 2.49 | 3768 · 1.416 · 3.51 | 3715 · 1.373 · 2.68 |
+| http idle, req/s · p99/p999 µs · µs/req | 764k · 675/881 · 6.66 | 751k · 813/1441 · 6.82 | 752k · 697/875 · 6.80 |
+| http busy | 645k · 3300/5796 · 5.72 | 639k · 3350/5756 · 5.81 | 635k · 3432/5620 · 5.85 |
+| http skew | 659k · 1510/1692 · 8.40 | 648k · 1505/1742 · 8.61 | 650k · 1509/1713 · 8.57 |
+
+In tpc and hybrid mode the three are within noise of each other (a connection there is a pinned task, which never
+uses the deque), the deque a little ahead in hybrid (echo-tput idle 9130 mutex, 9245 A, 9253 B MB/s).
+
+**Kept: B.** Against A it has the better tail (http idle p999 875 against 1441 µs), the fairer spread under
+load (echo busy 1.29 against 1.39, proxy 2.68 against 3.51) and less CPU per MB in every ws throughput row:
+newest first is THROUGHPUT_NERFS #23's unbounded depth-first order again, which the cap of 4 was there to stop.
+Against the mutex queue neither wins in ws: within 1–2.5%, B's CPU per request 2% higher on http. At 8 workers the
+mutex was rarely contended, and the deque's push and steal plus the slot's own uncontended lock cost about what
+one lock pair did. What the deque buys is that a thief never blocks an owner (libratev's `deque_bench`: the owner
+keeps 5–20 times a locked ring's rate under 1–7 thieves), which these workloads, with stealing rare, don't reach.
+The owner's newest-first pop isn't bound at all, so its axiom isn't assumed.

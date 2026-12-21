@@ -5,9 +5,9 @@
 //! - A worker is `LOOKING` in its loop and `POLLING` while it polls a task (`Remote::activity`).
 //!   A thief may take what a queue can spare (`steal::kept`): all but one task, and while the
 //!   owner is `POLLING` all of them, so a task never waits out a long poll. A `LOOKING` owner
-//!   is about to pop its newest task, so a thief leaves it one. Thieves take the oldest, one
-//!   steal each; when an owner and a thief reach for a queue's last task together, the
-//!   deque's CAS gives it to one, and the other moves on (`lifecycle::deque_next`).
+//!   is about to take a task, so a thief leaves it one. Owner and thieves alike take the
+//!   oldest, one steal each; when two reach for a queue's last task together, the deque's
+//!   CAS gives it to one, and the other moves on (`lifecycle::deque_next`).
 //! - Only stealable work wakes a parked worker. A worker that queues a task its queue can
 //!   spare wakes one, and so does a worker that starts polling with tasks still queued. A
 //!   task on the injector always wakes one. `wake_one` never picks the worker calling it,
@@ -22,8 +22,8 @@
 //!   I/O completes or it is notified, unless it sees stealable work, its own remote
 //!   submissions, or the runtime stopping.
 //! - A task run that submitted ops hands them to the ring at once, and if one completes on
-//!   submit, its task is queued newest, after the others it woke (at most `FRONT_RUNS` runs
-//!   in a row), and runs next, while its socket is in cache. This only reorders our own queue; what is
+//!   submit, its task goes in the worker's front slot (at most `FRONT_RUNS` runs in a row)
+//!   and runs next, while its socket is in cache. This only reorders our own queue; what is
 //!   stealable and who wakes for it is as above. An enter at once that wakes nobody (a
 //!   receive in a request and reply exchange) stops them until the next batch: the queued
 //!   tasks' ops then go in together, one enter for all (`lifecycle::submit_next`).
@@ -78,8 +78,8 @@ const REAP_BATCH: usize = 64;
 /// so neither starves behind a busy local queue.
 const FAIRNESS_INTERVAL: u32 = 61;
 /// After a task run that submitted ops, the worker hands them to the ring at once, and if
-/// that wakes the task, it is put first, up to this many runs of it in a row; past that it
-/// is queued as any woken task is. So a task whose op completes on submit runs again while
+/// that wakes the task, it goes in the front slot, up to this many runs of it in a row; the
+/// next goes to the back of the run queue. So a task whose op completes on submit runs again while
 /// its socket and buffer are still in cache, and still can't hold back the queue for long.
 // 4 is a fairness bound, not a size tuned to a cache: it is how long one connection may go
 // first before the rest get a turn. Rejected (bench/README.md): 16, whose per-connection
@@ -153,8 +153,9 @@ impl<T: Drop> Queue<T> {
     }
 }
 
-/// A worker's run queue: ids on a lock-free deque (`sys::Deque`) that only its owner pushes
-/// and pops, newest first, and that any worker steals from, oldest first. An id names a slot
+/// A worker's run queue: ids on a lock-free deque (`sys::Deque`) that only its owner pushes,
+/// and that every worker, the owner too, takes from oldest first (docs/HYBRID.md, "Run queue
+/// order"). An id names a slot
 /// of `tasks`, which holds its task: the owner fills an empty slot before it pushes the id,
 /// and the push happens before the take that gives it, so the taker finds the task there.
 /// The deque gives each pushed id to one taker, so no two take one slot's task, and the
@@ -212,17 +213,12 @@ impl RunQueue {
         }
     }
 
-    /// The task of one `Pop` (owner only: the newest) or `Steal` (any worker: the oldest),
-    /// or the step that gave none.
-    fn take(&self, call: DequeCall) -> Result<Queued, DequeStep>
+    /// Any worker: the oldest task, or the step that gave none.
+    fn steal(&self) -> Result<Queued, DequeStep>
         panics_only_if { ⊥ }
     {
         let mut id = 0u64;
-        let got = match call {
-            DequeCall::Pop => self.deque.pop(&mut id),
-            _ => self.deque.steal(&mut id),
-        };
-        match lifecycle::deque_next(call, got) {
+        match lifecycle::deque_next(DequeCall::Steal, self.deque.steal(&mut id)) {
             DequeStep::Run => match self.tasks.get(id as usize).and_then(|slot| panics_only_if { ⊥ } { slot.lock().take() }) {
                 Some(task) => Ok(task),
                 // The deque gives only ids we pushed, each with its task in its slot.
@@ -314,6 +310,10 @@ struct Local {
     row: Row,
     /// Pinned tasks ready to run here: only this thread touches them, so no lock.
     pinned: RefCell<VecDeque<Queued>>,
+    /// The roaming task to run next, ahead of the run queue: the one a run's ops woke at
+    /// once (`FRONT_RUNS`). Only this thread touches it, so nobody steals it; it is filled
+    /// only after a run, while the worker is `LOOKING`, and taken by the next `next_task`.
+    front: RefCell<Option<Queued>>,
     /// The CPU this worker's thread is pinned to first, or a -errno if it isn't.
     cpu: i32,
     shared: Arc<Shared>,
@@ -648,7 +648,7 @@ impl Local {
         };
         let hit = front.is_some();
         // Pinned ones to our deque, the rest to our run queue; `front` first in whichever it
-        // joins: the run queue's newest, as it pops newest first.
+        // joins: our front slot for a roaming one.
         let mut stealable = false;
         while let Some(task) = woken.pop_front() {
             match task.home() {
@@ -658,7 +658,13 @@ impl Local {
         }
         if let Some(task) = front {
             match task.home() {
-                Home::Roaming => stealable |= self.keep(task),
+                Home::Roaming => match self.front.try_borrow_mut() {
+                    Ok(mut slot) => match &mut *slot {
+                        empty @ None => *empty = Some(task),
+                        Some(_) => stealable |= self.keep(task),
+                    },
+                    Err(_) => stealable |= self.keep(task),
+                },
                 Home::Pinned(_) => match self.pinned.try_borrow_mut() {
                     Ok(mut pinned) => pinned.push_front(task),
                     Err(_) => self.own.inbox.push(task),
@@ -691,7 +697,23 @@ impl Local {
                 Err(_) => None,
             }
         };
-        let own = || panics_only_if { ⊥ } { self.own.queue.take(DequeCall::Pop).ok() };
+        // Our front slot, then our run queue's oldest task. A thief that takes it first only
+        // moves the queue on, so a lost race tries again, at most once per task it can hold.
+        let own = || panics_only_if { ⊥ } {
+            if let Ok(mut front) = self.front.try_borrow_mut() {
+                if let Some(task) = front.take() {
+                    return Some(task);
+                }
+            }
+            let mut tries = DEQUE_CAP;
+            loop {
+                match self.own.queue.steal() {
+                    Ok(task) => return Some(task),
+                    Err(DequeStep::Retry) if tries > 0 => tries -= 1,
+                    Err(_) => return None,
+                }
+            }
+        };
         let injected = || panics_only_if { ⊥ } { if injected { self.shared.injector.pop() } else { None } };
         let steal = || panics_only_if { ⊥ } { self.steal() };
         let found = if fair {
@@ -731,7 +753,7 @@ impl Local {
             let mut first: Option<Queued> = None;
             while tries > 0 {
                 tries -= 1;
-                match victim.queue.take(DequeCall::Steal) {
+                match victim.queue.steal() {
                     Ok(task) => match (&mut first, task.home()) {
                         (empty @ None, _) => *empty = Some(task),
                         (Some(_), Home::Roaming) => {
@@ -847,6 +869,7 @@ where
         own,
         row,
         pinned: RefCell::new(VecDeque::new()),
+        front: RefCell::new(None),
         cpu,
         shared,
         driver: RefCell::new(driver),
@@ -862,7 +885,7 @@ where
     let mut search = Search::Uncounted;
     let mut mode = SubmitMode::AtOnce;
     // The task that last ran and submitted, and how many such runs of it came in a row:
-    // up to FRONT_RUNS of them may put it first, the next one is queued with the rest it woke.
+    // up to FRONT_RUNS of them may put it first, the next one goes to the back.
     let (mut last, mut runs): (usize, u32) = (0, 0);
     let output = loop {
         if let Some(output) = stopped(&local.shared) {
@@ -894,7 +917,7 @@ where
         if local.pushed.get() && mode == SubmitMode::AtOnce {
             runs = if id == last { runs % (FRONT_RUNS + 1) + 1 } else { 1 };
             last = id;
-            // Past FRONT_RUNS the task isn't put first whatever completes: no Hit or Miss.
+            // Past FRONT_RUNS the task goes to the back whatever completes: no Hit or Miss.
             let front = runs <= FRONT_RUNS;
             let (_, woke) = local.poll_io(0, if front { id } else { 0 });
             if front {

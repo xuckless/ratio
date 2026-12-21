@@ -18,7 +18,7 @@
 //! true because of how this module makes and spends a `Lease`; see `Lease`. `ratev_buf_return`
 //! (driver 2.4) frees a `Lease`'s buffer from any thread; its axiom is the others' kind.
 //!
-//! The run queues' deque (`ratev_deque.h`, libratev's docs/DEQUE.md) adds five imports whose
+//! The run queues' deque (`ratev_deque.h`, libratev's docs/DEQUE.md) adds four imports whose
 //! axiom is that page's contract: see `Deque`.
 
 use core::sync::atomic::AtomicU64;
@@ -260,18 +260,14 @@ unsafe extern "C" {
     pub safe fn ratev_set_option(fd: i32, option: u32, value: i32) -> i32;
     pub safe fn ratev_close(fd: i32) -> i32;
 
-    // axiom (deque), for each of the five: libratev's DEQUE.md contract, at the addresses a
-    // live `Deque` gives (see there), with one owner. Every id whose push gave 0 is given by
-    // exactly one pop or steal that gives 0; a pop or steal that gives 0 gives only such an
-    // id, and the push happens before it; each gives only the results its clause lists, and
-    // never panics. Only the result sets are clauses: nothing here can name the deque's ids.
-    safe fn ratev_deque_init(q: u64, slots: u64, cap: u32) -> i32
-        ensures { result ≡ pos 0 ⊎ result ≡ pos 0 -ℤ pos 22 }
-        panics_only_if { ⊥ };
+    // axiom (deque): libratev's DEQUE.md contract, at the addresses a live `Deque` gives (see
+    // there), with one owner. Every id whose push gave 0 is given by exactly one steal that
+    // gives 0 (no pop is bound); a steal that gives 0 gives only such an id, and the push
+    // happens before it; push, steal and len give only the results their clauses list, and
+    // never panic. Only the result sets are clauses: nothing here can name the deque's ids.
+    // init has no clause: `Deque::new` reads only whether it was refused.
+    safe fn ratev_deque_init(q: u64, slots: u64, cap: u32) -> i32;
     safe fn ratev_deque_push(q: u64, id: u64) -> i32
-        ensures { result ≡ pos 0 ⊎ result ≡ pos 0 -ℤ pos 11 ⊎ result ≡ pos 0 -ℤ pos 22 }
-        panics_only_if { ⊥ };
-    safe fn ratev_deque_pop(q: u64, id: &mut u64) -> i32
         ensures { result ≡ pos 0 ⊎ result ≡ pos 0 -ℤ pos 11 ⊎ result ≡ pos 0 -ℤ pos 22 }
         panics_only_if { ⊥ };
     safe fn ratev_deque_steal(q: u64, id: &mut u64) -> i32
@@ -288,7 +284,8 @@ unsafe extern "C" {
 struct DequeLine(AtomicU64, AtomicU64);
 
 /// A lock-free work-stealing deque of ids (libratev's `ratev_deque`): only one thread at a
-/// time, its owner, may `push` and `pop`; any may `steal`.
+/// time, its owner, may `push`; any may `steal`. Its owner's newest-first `pop` isn't bound:
+/// the run queues take oldest first (docs/HYBRID.md, "Run queue order").
 ///
 /// Its memory is ours: atomics, boxed so they never move, that only C touches. A header
 /// type can't be aligned or hold atomics, so the imports take their addresses as integers.
@@ -324,14 +321,6 @@ impl Deque {
         panics_only_if { ⊥ }
     {
         lifecycle::deque_result(ratev_deque_push(self.at(), id))
-    }
-
-    /// Owner only. Takes the id pushed last into `id`: Fine, or Again when empty or when a
-    /// thief took the last id first.
-    pub fn pop(&self, id: &mut u64) -> DequeResult
-        panics_only_if { ⊥ }
-    {
-        lifecycle::deque_result(ratev_deque_pop(self.at(), id))
     }
 
     /// Any thread. Takes the id pushed first into `id`: Fine, Again when empty, or Busy when
