@@ -7,6 +7,7 @@ use core::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use ratio::Lease;
 use ratio::net::{SocketAddr, TcpListener, TcpStream};
 
 const BUFFER: usize = 16384;
@@ -72,42 +73,18 @@ fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
     bytes.windows(what.len()).position(|window| window == what)
 }
 
-async fn echo(stream: TcpStream) {
-    let mut buffer = vec![0u8; BUFFER];
-    loop {
-        let (read, filled) = stream.read(buffer).await;
-        let Ok(count) = read else { return };
-        if count == 0 {
-            return;
-        }
-        let mut reply = filled;
-        reply.truncate(count);
-        let (written, mut sent) = stream.write_all(reply).await;
-        if written.is_err() {
-            return;
-        }
-        sent.resize(BUFFER, 0);
-        buffer = sent;
-    }
-}
-
-/// Copies `from` to `to` until `from` ends or either fails.
+/// Copies `from` to `to` until `from` ends or either fails, through one lease: what a read
+/// lends back goes straight into the write, with no copy either way (THROUGHPUT_NERFS.md #3).
+/// The echo is a copy from a stream to itself.
 async fn copy(from: &TcpStream, to: &TcpStream) {
-    let mut buffer = vec![0u8; BUFFER];
+    let Ok(mut lease) = Lease::new(BUFFER) else { return };
     loop {
-        let (read, filled) = from.read(buffer).await;
-        let Ok(count) = read else { return };
-        if count == 0 {
+        let Ok(filled) = from.read_lease(lease).await else { return };
+        if filled.len() == 0 {
             return;
         }
-        let mut chunk = filled;
-        chunk.truncate(count);
-        let (written, mut sent) = to.write_all(chunk).await;
-        if written.is_err() {
-            return;
-        }
-        sent.resize(BUFFER, 0);
-        buffer = sent;
+        let Ok(sent) = to.write_all_lease(filled).await else { return };
+        lease = sent;
     }
 }
 
@@ -136,7 +113,9 @@ async fn proxy(client: TcpStream, upstream: u16) {
     Race { a: Box::pin(copy(&client, &server)), b: Box::pin(copy(&server, &client)) }.await;
 }
 
-/// Answers each whole request in what has arrived, in order, with one write per read.
+/// Answers each whole request in what has arrived, in order, with one write per read. With
+/// copies, not a lease: requests and replies are under 100 bytes, and a lease measured no
+/// better here (bench/README.md, "Leases in the thread-per-core servers").
 async fn http(stream: TcpStream, offload: bool) {
     let mut pending: Vec<u8> = Vec::new();
     let mut buffer = vec![0u8; BUFFER];
@@ -177,7 +156,7 @@ async fn http(stream: TcpStream, offload: bool) {
 
 async fn serve(workload: Workload, stream: TcpStream, offload: bool) {
     match workload {
-        Workload::Echo => echo(stream).await,
+        Workload::Echo => copy(&stream, &stream).await,
         Workload::Proxy(upstream) => proxy(stream, upstream).await,
         Workload::Http => http(stream, offload).await,
     }
