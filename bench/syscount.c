@@ -1,7 +1,7 @@
 // Counts a server's syscalls, for PROFILE.md: an LD_PRELOAD library that wraps glibc's
 // syscall (so io_uring_enter, with the SQEs it submits and whether it waits), read, write,
-// send and recv. The counters live in the file named by $SHIM_OUT, so they can be read while
-// the server runs, before and after a load: ten little-endian u64s, in the enum's order.
+// send and recv, and epoll_wait and epoll_ctl (for the epoll servers: tokio, the C epoll echo). The counters live in the file named by $SHIM_OUT, so they can be read while
+// the server runs, before and after a load: N little-endian u64s, in the enum's order.
 //
 //   cc -O2 -shared -fPIC -o syscount.so bench/syscount.c -ldl
 //   SHIM_OUT=/tmp/counts LD_PRELOAD=$PWD/syscount.so taskset -c 2 ./ratio_echo 7100 &
@@ -10,11 +10,13 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <stdlib.h>
-enum { ENTER, ENTER_SUBMIT, ENTER_WAIT, SUBMITTED, WRITE, READ, SEND, RECV, OTHER_SYSCALL, WRITEV, N };
+enum { ENTER, ENTER_SUBMIT, ENTER_WAIT, SUBMITTED, WRITE, READ, SEND, RECV, OTHER_SYSCALL, WRITEV, EPOLL_WAIT, EPOLL_CTL, N };
 static volatile uint64_t *c;
 __attribute__((constructor)) static void init(void) {
     const char *p = getenv("SHIM_OUT");
@@ -42,3 +44,6 @@ WRAP(ssize_t, write, WRITE, (int fd, const void *b, size_t n), (fd, b, n), int, 
 WRAP(ssize_t, read, READ, (int fd, void *b, size_t n), (fd, b, n), int, void *, size_t)
 WRAP(ssize_t, send, SEND, (int fd, const void *b, size_t n, int f), (fd, b, n, f), int, const void *, size_t, int)
 WRAP(ssize_t, recv, RECV, (int fd, void *b, size_t n, int f), (fd, b, n, f), int, void *, size_t, int)
+WRAP(int, epoll_wait, EPOLL_WAIT, (int fd, struct epoll_event *e, int n, int t), (fd, e, n, t), int, struct epoll_event *, int, int)
+WRAP(int, epoll_ctl, EPOLL_CTL, (int fd, int op, int f, struct epoll_event *e), (fd, op, f, e), int, int, int, struct epoll_event *)
+WRAP(ssize_t, writev, WRITEV, (int fd, const struct iovec *v, int n), (fd, v, n), int, const struct iovec *, int)

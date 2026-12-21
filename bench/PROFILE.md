@@ -1,5 +1,9 @@
 # Where ratio's echo spends its CPU (1 worker, 64 conns × 16 KB)
 
+## HTTP per request at thread per core, against tokio, monoio and glommio (2026-12-20)
+
+In `docs/IO_URING.md`, "Where the time goes first": `decompose.py http256` (now taking HTTP and a CPU set), user, system and softirq µs per request, syscalls per request (`syscount.c` now counts `epoll_wait` and `writev` too) and a user-cycle profile by group. Short version: at a4ac5ba ratio-tpc made 2.06 `io_uring_enter` calls per request against monoio's 0.19, one per task run that submitted, and that was most of its system-time excess; `lifecycle::submit_next` took it to under 0.1 and the request's CPU down 14–16%.
+
 ## Multishot recv with a provided buffer ring: tried, not landed (2026-12-20)
 
 **The question.** Does io_uring's multishot RECV (`IORING_RECV_MULTISHOT` from a buffer ring registered with `IORING_REGISTER_PBUF_RING`) close the driver's gap to `epoll-r4` at equal fairness? It saves the RECV SQE after every send.
