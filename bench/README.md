@@ -22,6 +22,80 @@ asking for `/work/1000` (0.8 ms of CPU). 3 rounds, medians [min–max], every ru
 | http, requests/s | 785 k [783 k–789 k] | 683 k [642 k–688 k] | 716 k [654 k–722 k] |
 | http p50/p99/p999 µs (cold, skew) | 261/697/861 | 248/2948/4120 | 291/1341/2318 |
 
+## Thread per core after submit_next, leases and MSG_RING (9e5d92d, one session)
+
+`tpc.py bin 5` as in the section below, with every change of the next section in (every run in `results-tpc-uring.csv`). This session was quieter than that one (the Frama-C job alone), so absolute numbers are higher for every server. Compare within a column, and the ratios between sessions.
+
+Throughput (MB/s; http requests/s), medians of 5:
+
+| workload, condition | ratio-ws | ratio-tpc | ratio-hybrid | tokio-mt | tokio-tpc | monoio | glommio | epoll |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| echo, idle | 7795 | 8704 | 7396 | 8874 | 9266 | 9447 | 9542 | **9633** |
+| echo, busy | 8438 | 10 483 | 8918 | 12 415 | 11 994 | 11 203 | 11 868 | **12 690** |
+| echo, latency load, busy | 6315 | 7888 | 7238 | 4952 | 7760 | 7572 | 7322 | **7898** |
+| proxy, idle | 3945 | 4177 | 3684 | 4727 | **4870** | 3972 | 4725 | |
+| proxy, busy | 3625 | 4173 | 3463 | 4318 | **4903** | 4129 | 4888 | |
+| http, idle | 750 k | 891 k | 757 k | 917 k | **1042 k** | 1028 k | 970 k | |
+| http, busy | 653 k | 828 k | 677 k | 779 k | **1043 k** | 1040 k | 968 k | |
+| http, skew | 696 k | 798 k | 769 k | 847 k | 948 k | **968 k** | 887 k | |
+
+Latency, p50 / p99 / p999 µs (http skew: the 254 cold connections only):
+
+| workload, condition | ratio-ws | ratio-tpc | ratio-hybrid | tokio-mt | tokio-tpc | monoio | glommio | epoll |
+|---|---|---|---|---|---|---|---|---|
+| echo, idle | 160/378/690 | 112/**239**/2236 | 125/226/1770 | 140/249/2061 | 112/256/**559** | 112/259/2313 | 132/248/1719 | 112/258/1100 |
+| echo, busy | 150/574/1930 | 106/973/1245 | 123/821/3151 | 169/447/**584** | 95/985/1332 | 96/1004/1228 | 117/818/3226 | 115/**273**/1817 |
+| proxy, idle | 322/687/880 | 264/568/741 | 272/568/638 | 298/605/1308 | 232/**410/506** | 235/546/643 | 273/430/576 | |
+| proxy, busy | 280/2193/4008 | 240/1055/3450 | 254/3222/3543 | 330/**773/995** | 219/1858/3338 | 218/1059/3446 | 256/999/3323 | |
+| http, idle | 320/689/886 | 282/686/978 | 348/508/**637** | 259/652/1331 | 232/**426**/1304 | 233/429/3100 | 252/870/1575 | |
+| http, skew (cold) | 323/1459/1644 | 254/1399/2464 | 323/**474/578** | 287/620/846 | 212/1297/1434 | 207/1325/1633 | 230/1308/1535 | |
+
+Server CPU per unit (ms per MB; http µs per request):
+
+| workload, condition | ratio-ws | ratio-tpc | ratio-hybrid | tokio-mt | tokio-tpc | monoio | glommio | epoll |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| echo, idle | 0.854 | 0.704 | 0.605 | 0.691 | **0.507** | 0.536 | 0.574 | 0.512 |
+| proxy, idle | 1.324 | 1.299 | 1.081 | 1.092 | **1.054** | 1.167 | 1.085 | |
+| http, idle | 6.78 | 5.14 | 4.48 | 4.31 | **3.91** | 3.98 | 4.47 | |
+| http, busy | 5.64 | 5.03 | 4.38 | 3.55 | 3.54 | **3.54** | 4.06 | |
+
+Where ratio wins and where it loses, honestly:
+
+- **HTTP gap halved in CPU, not closed.** ratio-tpc spends 29% more CPU per request than monoio (5.14 against 3.98 µs) where it spent 52% at a4ac5ba (8.00 against 5.27), and moves 13% fewer requests idle (22% before) and 20% fewer busy (21–32%). It now beats tokio's work stealing under noise (828 k against 779 k). The rest is user work per request (THROUGHPUT_NERFS.md: locks #2 and #32, wakers #25) and kernel time no io_uring feature here reduced (`docs/IO_URING.md`, "What is left").
+- **The hybrid's skew result holds and is the best tail in the table**: the 254 cold connections' p99 and p999 are 474 and 578 µs, against 1297–1459 / 1434–2464 for every per-core runtime and 620/846 for tokio's work stealing. Idle, its http p999 (637 µs) is also the lowest.
+- **Echo under a latency load: a tie at the top.** ratio-tpc moves 7888 MB/s busy against 7760 (tokio-tpc), 7572 (monoio), 7322 (glommio), with the same tails; idle its p99 is the lowest (239 µs). These are within the spread, so: equal, not ahead.
+- **Proxy: level with monoio, behind tokio and glommio.** Throughput 4177 / 4173 MB/s against monoio's 3972 / 4129, but 12–15% under tokio-tpc and glommio. Busy, ratio-tpc's p99 (1055 µs) matches monoio's and beats tokio-tpc's (1858).
+- **Echo throughput: 6–10% behind idle, 6–16% busy**, at 23–39% more CPU per MB. Loopback echo is mostly kernel time, so the user-side cost shows most when the machine is busy.
+- **Work stealing (ratio-ws) trails its own thread-per-core mode everywhere but spread**, as before; its http is now 750 k idle against tokio-mt's 917 k.
+
+Thread per core, submit_next and leases together made ratio competitive on latency-bound echo and proxy and gave it the best skew tail of anything measured, but on throughput per core it is still 6–20% behind the Rust io_uring runtimes, and on CPU 23–39% heavier. None of these changes gave up safety: the driver still owns every buffer the kernel sees, handles are still generation-checked, and the Rattle proofs and C model checks hold.
+
+## Submit policy, leases and MSG_RING (2026-12-20)
+
+What `docs/IO_URING.md` measured before the comparison below, each switched on and off on one build (`decompose.py`, 5 interleaved rounds, medians; servers on CPUs 0-7 or one P-core, clients on the E-cores).
+
+**Submit policy** (`lifecycle::submit_next`): enter at once after a task run that submitted only until such an enter wakes nobody, then batch until the next park or fair turn. HTTP keep-alive, CPU per request: 7.29 → 6.15 µs at 1 worker (−16%), 14.47 → 12.51 at 8 (−14%), requests/s +15%; `io_uring_enter` per request 2.06 → under 0.1. Echo 64 × 16 KB: 0.305 → 0.303 ms/MB at 1 worker, equal at 8. Batching everything (no enter at once) is a little cheaper still on HTTP but costs echo 13% of its throughput at 1 worker, which is why the policy switches.
+
+### Leases in the thread-per-core servers
+
+`ratio_tpc`'s echo and proxy copy through one `Lease` (`copy(from, to)`; echo is `copy(&stream, &stream)`); its http keeps `Vec` copies.
+
+| server, 64 × 16 KB | MB/s copy → lease | ms per MB copy → lease | user kcycles per MB |
+|---|---:|---:|---:|
+| tpc, 8 shards | 7288 → 7332 | 0.788 → 0.688 (−13%) | 742 → 529 |
+| tpc, 1 shard | 2475 → 2624 (+6%) | 0.404 → 0.381 (−6%) | 377 → 266 |
+| work stealing, 8 workers, before the fix below | 6230 → 3885 | 1.016 → 2.024 (+99%) | 1039 → 3328 |
+| work stealing, 8 workers, fixed | 6230 → 6050 | 1.016 → 0.993 (−2%) | 1039 → 936 |
+| http, 8 shards, µs per request | | 10.0 → 10.4 (equal within the spread) | |
+
+The work-stealing row found a bug: a lease used on another worker's ring went as a plain copy, and its completion lent back a buffer of the bytes sent, so each send shrank the lease to its last message. Echo's reads then shrank to TCP's short reads: 741 SQEs per MB instead of 125, a spread of 18. A moved lease now becomes one of the new worker's, of the same size (`runtime::submit`), and the moved-lease test checks the size.
+
+For an application author: a reply built from static bytes still has to be copied into a lease. A lease doesn't grow, so a request that spans reads needs its own pending `Vec` beside it. A failed read or write consumes the lease, so the loop has to make a new one. HTTP's 40-byte requests gain nothing from leases, so the http server copies.
+
+**MSG_RING notify** (driver, `RATIO_URING_OFF=msg_ring` to turn off): a cross-thread wake costs 27% less CPU in `notify_pingpong` (`bench/notify_pingpong.c`: 2 drivers, 200k round trips, 8 rounds each way: 267k against 222k round trips/s, 3.3 against 4.6 µs of CPU per round trip). In the HTTP servers wakes are too rare to show: 9.88 against 9.79 µs per request in work stealing, 7.57 against 7.55 in the hybrid.
+
+**Rejected after building them:** a registered ring fd and `IORING_SETUP_NO_SQARRAY`. Each was switched on and off on one build and stayed within noise on HTTP (13.04 → 13.12 and 13.27 µs per request off), on echo (0.838 → 0.820 and 0.838 ms/MB) and on the ping-pong. `IORING_SETUP_SQPOLL` (`uring_proto p`, its thread on its own P-core) cost 5% more CPU per MB, lost 3% of MB/s and kept a second core busy.
+
 ## Thread per core and the hybrid, against tokio, monoio and glommio (one session)
 
 `tpc.py bin 5` (every run in `results-tpc.csv`), as the baseline above: server on CPUs 0-7, 8 workers. ratio-ws
