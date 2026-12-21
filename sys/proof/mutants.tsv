@@ -85,3 +85,8 @@ take_buf_index	split:take_buf_held	killed	: held->lent - 1;	: held->lent;
 take_buf_arrived	split:take_buf_held	killed	int n = (int)arrived(held);	int n = (int)held->len;
 take_buf_len	split:take_buf_held	killed	lend(d, own, held->len, held->class)	lend(d, own, held->len / 2, held->class)
 take_buf_msg_null	ratio_driver_take_buf_msg	killed	if (!id || !ptr || !size) return -RATIO_EINVAL;	if (!id || !ptr) return -RATIO_EINVAL;
+returns_skip	free_returns	killed	        r = next;	        r = next ? next->next : NULL;
+returns_then	free_returns	killed	__atomic_exchange_n(&table[d->slot].returns, then,	__atomic_exchange_n(&table[d->slot].returns, NULL,
+returns_closed	free_returns	killed	        free_node(r);\n        r = next;	        free_node(CLOSED);\n        r = next;
+returns_id	free_returns	killed	if (free_lent(d, r->id))	if (free_lent(d, r->id + 1))
+free_frame	split:free_lent	killed	    unlend(d, index);\n	    unlend(d, index);\n    if (index && d->lent[0].phase == LENT) d->lent[0].size = 0;\n

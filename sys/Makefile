@@ -84,7 +84,7 @@ fuzz: $(OUT)/driver_fuzz
 # trusted (docs/DRIVER_PROOFS.md names each part and why).
 PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned driver_fd held_of lent_of arrived \
 	release reaped ratio_driver_notify ratio_buf_bytes ratio_driver_take ratio_driver_take_msg take_held pooled unpool \
-	unlend ratio_buf_free lend lend_out ratio_driver_take_buf ratio_driver_take_buf_msg \
+	unlend ratio_buf_free lend lend_out ratio_driver_take_buf ratio_driver_take_buf_msg free_returns \
 	check_opcode check_user check_len check_path check_flags push hold
 # These move structs in and out of bytes, which WP's Typed model refuses: they are proved in its
 # Bytes model, on the same contracts.

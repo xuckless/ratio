@@ -100,7 +100,9 @@ static struct {
     // once, so the lent table stays the owner's alone. CLOSED from close to the next open.
     struct returned *returns;
 } table[DRIVERS];
-#define CLOSED ((struct returned *)&table)
+// The stack of a closed driver: a node of its own, so no give-back's malloc is ever it.
+static struct returned closed_stack;
+#define CLOSED (&closed_stack)
 #ifdef _WIN32
 // An SRW lock: winpthreads' mutex makes a handle the first time it is contended, which
 // would look like a new driver's fd to the tests.
@@ -180,7 +182,7 @@ static uint64_t lent_serials[DRIVERS];
     // the id of no owner.
     predicate ids_left = last_thread_id < UINT64_MAX;
     // A driver's memory is none of the handle table's or its lock's, the globals whose
-    // address C takes (CLOSED, pthread_mutex_lock).
+    // address C takes (the atomics, pthread_mutex_lock).
     predicate away(struct shared *d) =
         \separated(d, &table[0 .. DRIVERS - 1], &table_lock) &&
         \separated(d->held + (0 .. d->held_cap - 1), &table[0 .. DRIVERS - 1], &table_lock) &&
@@ -206,6 +208,30 @@ static uint64_t lent_serials[DRIVERS];
     predicate caller(struct shared *d, uint8_t *p, integer n) =
         theirs(d, p, n) &&
         (\forall integer t; 0 <= t < DRIVERS && table[t].driver != \null ==> theirs(table[t].driver, p, n));
+
+    // A return stack's nodes from its head: node i is returned_at(head, i), for i below
+    // returned_len(head). Named, not defined: a stack is a finite list, and its nodes are what
+    // returns_ok says of them.
+    axiomatic Returned {
+        logic integer returned_len(struct returned *head) reads \nothing;
+        logic struct returned *returned_at(struct returned *head, integer i) reads \nothing;
+    }
+    // Node i of the stack from `head`: a whole malloc block, never CLOSED, apart from the handle
+    // table and from driver d's struct and tables, which free_lent writes; its `next` the next
+    // node, the last's NULL.
+    predicate node_ok(struct returned *head, integer i, struct shared *d) =
+        \let r = returned_at(head, i);
+        \valid(r) && \offset(r) == 0 && r != CLOSED &&
+        \separated(r, &table[0 .. DRIVERS - 1]) && \separated(r, d) && \separated(r, d->held + (0 .. d->held_cap - 1)) &&
+        \separated(r, d->lent + (0 .. d->lent_cap - 1)) &&
+        (i + 1 < returned_len(head) ? r->next == returned_at(head, i + 1) : r->next == \null);
+    // The stack other threads gave d's lent buffers back on: empty, or a NULL-terminated list of
+    // good nodes, fewer than size_t counts (each is a malloc block). Never CLOSED while d is the
+    // slot's.
+    predicate returns_ok(struct returned *head, struct shared *d) =
+        head != CLOSED &&
+        (head != \null ==> 1 <= returned_len(head) <= SIZE_MAX && returned_at(head, 0) == head &&
+            \forall integer i; 0 <= i < returned_len(head) ==> node_ok(head, i, d));
 */
 
 /*@ // A handle the table calls live: in range, its slot open under its generation.
@@ -213,6 +239,10 @@ static uint64_t lent_serials[DRIVERS];
     predicate live(int64_t handle) =
         handle >= 0 && (uint32_t)handle < DRIVERS && drv(handle) != \null &&
         table[(uint32_t)handle].generation == handle / 0x100000000;
+    // A live handle's return stack is a good list (returns_ok). Other threads build it
+    // (ratio_buf_return), outside WP's sequential world, so each owner call takes it as given;
+    // GenMC checks the pushes (returns.c).
+    predicate returns_live(int64_t handle) = live(handle) ==> returns_ok(table[(uint32_t)handle].returns, drv(handle));
 */
 
 // The calling thread's id, given on its first call.
@@ -225,11 +255,13 @@ static uint64_t self(void) {
     return thread_id;
 }
 
-// Trusted, not proved (docs/DRIVER_PROOFS.md): it swaps a stack other threads push on, which
-// is the model checker's to check, then frees each id with free_lent.
+// Trusted, not proved (docs/DRIVER_PROOFS.md): its work is free_returns', proved, which frees
+// each id with free_lent; what is trusted is that this keeps table_ok, as it writes the slot's
+// stack and d's tables alone, a frame over every other driver that Alt-Ergo can't follow in time.
 // free_lent releases the held slot of a HELD buffer the OS let go of, and gives bytes back to
 // the pool: a slot that still holds after is untouched.
 /*@ requires table_ok && d != \null && d->slot < DRIVERS && table[d->slot].driver == d;
+    requires returns_ok(table[d->slot].returns, d);
     assigns table[d->slot].returns, d->lent[0 .. d->lent_cap - 1], d->lent_free, d->held[0 .. d->held_cap - 1].bytes,
         d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
     ensures table_ok;
@@ -241,7 +273,7 @@ static uint64_t self(void) {
 */
 static void take_returns(struct shared *d, struct returned *then);
 
-/*@ requires table_ok && ids_left;
+/*@ requires table_ok && ids_left && returns_live(handle);
     assigns thread_id, last_thread_id, table[(uint32_t)handle].returns,
         table[(uint32_t)handle].driver->lent[0 .. RATIO_MAX_HELD - 1], table[(uint32_t)handle].driver->lent_free,
         table[(uint32_t)handle].driver->held[0 .. 2 * RATIO_MAX_HELD - 1].bytes,
@@ -271,6 +303,7 @@ struct shared *owned(int64_t handle) {
     //@ assert d != \null && d->slot == slot;
     //@ assert away(d);
     //@ assert \separated(&table[slot], d) && \separated(&table[slot], d->held + (0 .. d->held_cap - 1));
+    //@ assert returns_ok(table[slot].returns, d);
     take_returns(d, NULL);
     //@ assert table[slot].driver == d && table[slot].generation == generation && table[slot].owner == thread_id;
     return d;
@@ -437,9 +470,15 @@ uint8_t *new_block(struct shared *d, size_t size);
     assigns \nothing;
 */
 void free_block(uint8_t *bytes);
+// And a node of a return stack (ratio_buf_return's malloc).
+/*@ requires \offset(r) == 0 && r != CLOSED;
+    assigns \nothing;
+*/
+void free_node(struct returned *r);
 #else
 #define new_block(d, size) malloc(size)
 #define free_block free
+#define free_node free
 #define copy_bytes memcpy
 #endif
 
@@ -465,6 +504,7 @@ static uint8_t *pooled(struct shared *d, unsigned k) {
 // all, else freed.
 /*@ requires SHARED_OK(d) && block(bytes, k) && buf_ok(d, bytes, 1 << (MIN_SHIFT + k));
     assigns d->spare[k * SPARES .. k * SPARES + SPARES - 1], d->spares[k], d->spare_bytes;
+    ensures \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \old(d->lent[j]);
     ensures SHARED_OK(d);
 */
 static void unpool(struct shared *d, uint8_t *bytes, unsigned k) {
@@ -612,6 +652,7 @@ static uint32_t lend(struct shared *d, uint8_t *bytes, size_t size, unsigned k) 
     ensures \old(held->lent) == 0 ==> \result == \old(held->bytes) && block(\result, held->class) &&
         buf_ok(d, \result, 1 << (MIN_SHIFT + held->class)) && \old(held_size(*held)) <= \block_length(\result);
     ensures \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \old(d->held[i]);
+    ensures \forall integer k; 0 <= k < d->lent_cap && k + 1 != \old(held->lent) ==> d->lent[k] == \old(d->lent[k]);
 */
 static uint8_t *release(struct shared *d, struct held *held) {
     /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
@@ -1054,7 +1095,7 @@ struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t fl
         holds(d, user) && h.phase == FREED ? (out_len < arrived_of(h) ? out_len : arrived_of(h)) : 0;
     logic integer took(int64_t handle, uint64_t user, integer out_len) = live(handle) ? took_of(drv(handle), user, out_len) : 0;
 */
-/*@ requires table_ok && ids_left;
+/*@ requires table_ok && ids_left && returns_live(handle);
     requires out == \null || (\valid(out + (0 .. out_len - 1)) && take_out(handle, user, out, out_len));
     assigns out[0 .. out_len - 1], thread_id, last_thread_id,
         drv(handle)->held[0 .. 2 * RATIO_MAX_HELD - 1].bytes, drv(handle)->lent[0 .. RATIO_MAX_HELD - 1], drv(handle)->lent_free,
@@ -1134,7 +1175,7 @@ static int take_held(struct shared *d, uint64_t user, uint8_t *out, size_t out_l
     return out ? (int)n : 0;
 }
 
-/*@ requires table_ok && ids_left;
+/*@ requires table_ok && ids_left && returns_live(handle);
     requires out == \null || (\valid(out + (0 .. out_len - 1)) && take_out(handle, user, out, out_len));
     requires msg == \null || (\valid((uint8_t *)msg + (0 .. msg_len - 1)) && take_out(handle, user, (uint8_t *)msg, msg_len));
     assigns out[0 .. took(handle, user, out_len) - 1], ((uint8_t *)msg)[0 .. msg_len - 1], thread_id, last_thread_id,
@@ -1220,7 +1261,7 @@ static void lend_out(struct shared *d, uint32_t index, uint64_t *id, uint8_t **p
 
 // UNLENT to LENT: a new buffer of `len` bytes, all the caller's, under a new id. Its assigns is
 // left out: a grown lent table is new memory, which no clause can name before the call.
-/*@ requires table_ok && ids_left;
+/*@ requires table_ok && ids_left && returns_live(handle);
     requires id != \null ==> \valid(id) && \separated(id, &table[0 .. DRIVERS - 1]) && \separated(id, drv(handle)) &&
         \separated(id, drv(handle)->held + (0 .. drv(handle)->held_cap - 1)) && \separated(id, drv(handle)->lent + (0 .. drv(handle)->lent_cap - 1));
     requires ptr != \null ==> \valid(ptr) && \separated(ptr, &table[0 .. DRIVERS - 1]) && \separated(ptr, drv(handle)) &&
@@ -1316,7 +1357,7 @@ static int take_buf_held(struct shared *d, uint64_t user, uint64_t *id, uint8_t 
     return n;
 }
 
-/*@ requires table_ok && ids_left;
+/*@ requires table_ok && ids_left && returns_live(handle);
     requires id != \null && ptr != \null && size != \null ==>
         \separated(&table[0 .. DRIVERS - 1], id, ptr, size) && (live(handle) ==> buf_outs(drv(handle), id, ptr, size));
     ensures live(handle) ==> SHARED_OK(drv(handle));
@@ -1329,7 +1370,7 @@ int ratio_driver_take_buf(int64_t handle, uint64_t user, uint64_t *id, uint8_t *
     return ratio_driver_take_buf_msg(handle, user, id, ptr, size, NULL, 0);
 }
 
-/*@ requires table_ok && ids_left;
+/*@ requires table_ok && ids_left && returns_live(handle);
     requires id != \null && ptr != \null && size != \null ==>
         \separated(&table[0 .. DRIVERS - 1], id, ptr, size) && (live(handle) ==> buf_outs(drv(handle), id, ptr, size));
     requires msg != \null ==> \valid((uint8_t *)msg + (0 .. msg_len - 1)) && (live(handle) ==> theirs(drv(handle), (uint8_t *)msg, msg_len));
@@ -1405,7 +1446,9 @@ static void unlend(struct shared *d, uint32_t index) {
     assigns d->lent[0 .. d->lent_cap - 1], d->lent_free, d->held[0 .. d->held_cap - 1].bytes,
         d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
     ensures SHARED_OK(d) && d->slot == \old(d->slot);
+    ensures d->held == \old(d->held) && d->lent == \old(d->lent);
     ensures table[d->slot].driver == \old(table[d->slot].driver) && table[d->slot].generation == \old(table[d->slot].generation);
+    ensures table[d->slot].returns == \old(table[d->slot].returns);
     ensures \result == 0 || \result == -RATIO_ENOENT || \result == -RATIO_EBUSY;
     ensures \result == -RATIO_ENOENT ==> !lends(d, id);
     ensures \result == -RATIO_EBUSY ==> lends(d, id) && busy(d, id);
@@ -1413,6 +1456,12 @@ static void unlend(struct shared *d, uint32_t index) {
     ensures \old(lends(d, id) && busy(d, id)) <==> \result == -RATIO_EBUSY;
     ensures \result == 0 ==> d->lent[id % RATIO_MAX_HELD].phase == UNLENT && d->lent_free == id % RATIO_MAX_HELD;
     ensures \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \old(d->held[i]);
+    // Only the freed entry changes; on an error, none. So no id becomes lent, and a buffer the OS
+    // has stays so.
+    ensures \forall integer k; 0 <= k < d->lent_cap && (k != id % RATIO_MAX_HELD || \result != 0) ==> d->lent[k] == \old(d->lent[k]);
+    ensures \forall integer k; 0 <= k < d->lent_cap && d->lent[k].phase != UNLENT ==> d->lent[k] == \old(d->lent[k]);
+    ensures \forall integer k; 0 <= k < d->lent_cap && \old(d->lent[k].phase == HELD && d->held[(uint32_t)d->lent[k].user].phase != FREED) ==>
+        d->lent[k] == \old(d->lent[k]) && d->held[(uint32_t)d->lent[k].user].phase == \old(d->held[(uint32_t)d->lent[k].user].phase);
 */
 static int free_lent(struct shared *d, uint64_t id) {
     struct lent *lent = lent_of(d, id);
@@ -1422,23 +1471,36 @@ static int free_lent(struct shared *d, uint64_t id) {
     //@ assert lent_ok(d, index) && held_linked(d, index);
     struct held *held = lent->phase == HELD ? held_of(d, lent->user) : NULL;
     if (held && held->phase != FREED) return -RATIO_EBUSY;
+    //@ assert held != \null ==> held->lent == index + 1;
     if (held) release(d, held);
+    //@ assert \forall integer k; 0 <= k < d->lent_cap && k != index ==> d->lent[k] == \at(d->lent[k], Pre);
     //@ assert \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \at(d->held[i], Pre);
-    //@ assert away(d) && d->slot == \at(d->slot, Pre) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre);
+    //@ assert away(d) && d->slot == \at(d->slot, Pre) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre) && table[d->slot].returns == \at(table[d->slot].returns, Pre);
     //@ assert lent->phase == LENT && lent_ok(d, index);
     uint8_t *bytes = lent->bytes;
     unsigned k = lent->class;
     unlend(d, index);
+    //@ assert \forall integer k; 0 <= k < d->lent_cap && k != index ==> d->lent[k] == \at(d->lent[k], Pre);
     //@ assert \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \at(d->held[i], Pre);
-    //@ assert away(d) && d->slot == \at(d->slot, Pre) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre);
+    //@ assert away(d) && d->slot == \at(d->slot, Pre) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre) && table[d->slot].returns == \at(table[d->slot].returns, Pre);
     unpool(d, bytes, k);
-    //@ assert d->slot == \at(d->slot, Pre) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre);
+    //@ assert \forall integer k; 0 <= k < d->lent_cap && k != index ==> d->lent[k] == \at(d->lent[k], Pre);
+    //@ assert d->slot == \at(d->slot, Pre) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre) && table[d->slot].returns == \at(table[d->slot].returns, Pre);
     //@ assert \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \at(d->held[i], Pre);
+    // Freed, so it was no buffer the OS has; every other entry and the held slot of each HELD one
+    // are as they were.
+    //@ assert d->lent[index].phase == UNLENT && !\at(busy(d, id), Pre);
+    /*@ assert \forall integer k; 0 <= k < d->lent_cap && k != index && \at(d->lent[k].phase, Pre) == HELD ==>
+            d->held[(uint32_t)d->lent[k].user] == \at(d->held[(uint32_t)d->lent[k].user], Pre); */
+    //@ assert d->lent_cap == \at(d->lent_cap, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->held == \at(d->held, Pre);
+    //@ assert \forall integer k; 0 <= k < d->lent_cap && d->lent[k].phase != UNLENT ==> d->lent[k] == \at(d->lent[k], Pre);
+    /*@ assert \forall integer k; 0 <= k < d->lent_cap && \at(d->lent[k].phase == HELD && d->held[(uint32_t)d->lent[k].user].phase != FREED, Pre) ==>
+            d->lent[k] == \at(d->lent[k], Pre) && d->held[(uint32_t)d->lent[k].user].phase == \at(d->held[(uint32_t)d->lent[k].user].phase, Pre); */
     return 0;
 }
 
 // axiom: a buffer the OS still has is never freed: -EBUSY, and it stays HELD (CONTRACT.md §6).
-/*@ requires table_ok && ids_left;
+/*@ requires table_ok && ids_left && returns_live(handle);
     assigns thread_id, last_thread_id, table[(uint32_t)handle].returns,
         drv(handle)->held[0 .. 2 * RATIO_MAX_HELD - 1].bytes, drv(handle)->lent[0 .. RATIO_MAX_HELD - 1], drv(handle)->lent_free,
         drv(handle)->spare[0 .. CLASSES * SPARES - 1], drv(handle)->spares[0 .. CLASSES - 1], drv(handle)->spare_bytes;
@@ -1466,18 +1528,70 @@ uint64_t ratio_test_dropped_returns;
 #define DROPPED_RETURN() ((void)0)
 #endif
 
-// The owner frees what other threads gave back, with ratio_buf_free's checks: a stale, double
-// or busy id is dropped (and counted in test builds). Every owner call runs it, in owned(), and
-// close leaves `then` CLOSED.
+// Takes the slot's return stack, leaving `then`, and frees each id on it with ratio_buf_free's
+// checks, and its node: a stale, double or busy id is dropped (and counted in test builds).
+// Apart from take_returns for the proof: without the handle table in its goals they fit the
+// prover.
+/*@ requires SHARED_OK(d) && away(d) && returns_ok(table[d->slot].returns, d);
+    assigns table[d->slot].returns, d->lent[0 .. d->lent_cap - 1], d->lent_free, d->held[0 .. d->held_cap - 1].bytes,
+        d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
+    ensures SHARED_OK(d) && table[d->slot].returns == then;
+    ensures d->held == \old(d->held) && d->lent == \old(d->lent);
+    ensures \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \old(d->held[i]);
+    // Every id given back is freed, unless it names no lent buffer or the OS still has it.
+    ensures \let h = \old(table[d->slot].returns); h != \null ==>
+        \forall integer j; 0 <= j < returned_len(h) ==> \let id = \old(returned_at(h, j)->id); !lends(d, id) || busy(d, id);
+*/
+static void free_returns(struct shared *d, struct returned *then) {
+    struct returned *r = __atomic_exchange_n(&table[d->slot].returns, then, __ATOMIC_ACQUIRE);
+    // The exchange wrote the table alone.
+    //@ assert d->held == \at(d->held, Pre) && d->lent == \at(d->lent, Pre);
+    //@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
+    //@ assert \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \at(d->lent[j], Pre);
+    //@ assert \forall integer j; 0 <= j < CLASSES * SPARES ==> d->spare[j] == \at(d->spare[j], Pre);
+    //@ ghost size_t i = 0;
+    /*@ loop invariant SHARED_OK(d);
+        loop invariant table[d->slot].returns == then;
+        loop invariant d->held == \at(d->held, Pre);
+        loop invariant d->held_cap == \at(d->held_cap, Pre);
+        loop invariant d->lent == \at(d->lent, Pre);
+        loop invariant d->lent_cap == \at(d->lent_cap, Pre);
+        loop invariant \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null ==> d->held[j] == \at(d->held[j], Pre);
+        loop invariant \let h = \at(table[d->slot].returns, Pre);
+            r == \null || (h != \null && i < returned_len(h) && r == returned_at(h, i));
+        loop invariant \let h = \at(table[d->slot].returns, Pre); h != \null ==>
+            \forall integer j; 0 <= j < i && j < returned_len(h) ==> \let id = \at(returned_at(h, j)->id, Pre); !lends(d, id) || busy(d, id);
+        loop invariant \let h = \at(table[d->slot].returns, Pre); r == \null && h != \null ==> i >= returned_len(h);
+        loop assigns r, i, \at(d->lent, Pre)[0 .. \at(d->lent_cap, Pre) - 1], d->lent_free,
+            \at(d->held, Pre)[0 .. \at(d->held_cap, Pre) - 1].bytes,
+            d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
+        loop variant returned_len(\at(table[d->slot].returns, Pre)) - i;
+    */
+    while (r) {
+        // Each node as it was: only the table and the driver's tables were written, apart from
+        // every node.
+        //@ assert \let k = (integer)i; \at(node_ok(table[d->slot].returns, k, d), Pre);
+        //@ assert \let p = r; p->next == \at(p->next, Pre);
+        //@ assert \let p = r; p->id == \at(p->id, Pre);
+        struct returned *next = r->next;
+        //@ assert \let h = \at(table[d->slot].returns, Pre); \let k = (integer)i; k + 1 < returned_len(h) ==> \at(node_ok(h, k + 1, d), Pre);
+        //@ assert \let h = \at(table[d->slot].returns, Pre); \let k = (integer)i; next == \null ==> k + 1 >= returned_len(h);
+        if (free_lent(d, r->id)) DROPPED_RETURN();
+        // No id became lent, a buffer the OS has stays so, and this one is freed unless it is one.
+        //@ assert \forall uint64_t x; !\at(lends(d, x), LoopCurrent) ==> !lends(d, x);
+        //@ assert \forall uint64_t x; \at(lends(d, x) && busy(d, x), LoopCurrent) ==> lends(d, x) && busy(d, x);
+        //@ assert \let p = r; !lends(d, p->id) || busy(d, p->id);
+        free_node(r);
+        r = next;
+        //@ ghost i++;
+    }
+}
+
+// The owner frees what other threads gave back. Every owner call runs it, in owned(), and close
+// leaves `then` CLOSED.
 static void take_returns(struct shared *d, struct returned *then) {
     if (!then && !__atomic_load_n(&table[d->slot].returns, __ATOMIC_RELAXED)) return;
-    struct returned *r = __atomic_exchange_n(&table[d->slot].returns, then, __ATOMIC_ACQUIRE);
-    while (r) {
-        struct returned *next = r->next;
-        if (free_lent(d, r->id)) DROPPED_RETURN();
-        free(r);
-        r = next;
-    }
+    free_returns(d, then);
 }
 
 int ratio_buf_return(uint64_t id) {
@@ -1494,7 +1608,7 @@ int ratio_buf_return(uint64_t id) {
     // Taking the whole stack at once makes this push ABA-free: a head seen again is a live one.
     for (;;) {
         if (r->next == CLOSED) {
-            free(r);
+            free_node(r);
             return -RATIO_EBADF;
         }
         if (__atomic_compare_exchange_n(&table[slot].returns, &r->next, r, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 0;
