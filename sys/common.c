@@ -187,11 +187,15 @@ static uint64_t lent_serials[DRIVERS];
         \separated(d, &table[0 .. DRIVERS - 1], &table_lock) &&
         \separated(d->held + (0 .. d->held_cap - 1), &table[0 .. DRIVERS - 1], &table_lock) &&
         \separated(d->lent + (0 .. d->lent_cap - 1), &table[0 .. DRIVERS - 1], &table_lock);
+    // A slot: free, or a sound driver in it, whose fds are in the bitmap's range (open's check)
+    // and whose tables are whole blocks (realloc's), as close frees them.
     predicate slot_ok(integer s) =
         table[s].generation <= INT32_MAX &&
         (table[s].owner != 0 ==> table[s].driver != \null) &&
         (table[s].driver != \null ==>
-            SHARED_OK(table[s].driver) && away(table[s].driver) && table[s].driver->slot == s && table[s].generation >= 1);
+            SHARED_OK(table[s].driver) && away(table[s].driver) && table[s].driver->slot == s && table[s].generation >= 1 &&
+            0 <= table[s].driver->fds[0] < DRIVER_FDS && 0 <= table[s].driver->fds[1] < DRIVER_FDS &&
+            \offset(table[s].driver->held) == 0 && \offset(table[s].driver->lent) == 0);
     // Two live drivers share none of their struct and tables.
     predicate apart(struct shared *d, struct shared *e) =
         \separated(d, e) && \separated(d, e->held + (0 .. e->held_cap - 1)) && \separated(d, e->lent + (0 .. e->lent_cap - 1)) &&
@@ -270,6 +274,7 @@ static uint64_t self(void) {
     ensures table[d->slot].generation == \old(table[d->slot].generation) && table[d->slot].owner == \old(table[d->slot].owner);
     ensures d->held == \old(d->held) && d->held_cap == \old(d->held_cap) && d->lent == \old(d->lent) && d->lent_cap == \old(d->lent_cap);
     ensures \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \old(d->held[i]);
+    ensures table[d->slot].returns == then;
 */
 static void take_returns(struct shared *d, struct returned *then);
 
@@ -291,6 +296,7 @@ static void take_returns(struct shared *d, struct returned *then);
     ensures \result == \null || \result == table[(uint32_t)handle].driver;
     ensures \result != \null ==> handle >= 0 && (uint32_t)handle < DRIVERS && table[(uint32_t)handle].generation == handle / 0x100000000;
     ensures \result != \null ==> table[(uint32_t)handle].owner == thread_id;
+    ensures \result != \null ==> table[(uint32_t)handle].returns == \null;
 */
 struct shared *owned(int64_t handle) {
     if (handle < 0) return NULL;
@@ -319,23 +325,119 @@ static int driver_fd(const struct shared *d, int fd) {
     return fd == d->fds[0] || fd == d->fds[1];
 }
 
-// Frees the spare buffers, the held data the OS let go of, and the held table, then the
-// backend's part. Held buffers the OS may still use leak, though their list doesn't
-// (CONTRACT.md §11). LENT buffers leak too: a binding may still hold their pointers.
+#ifdef __FRAMAC__
+// libc as WP's Typed model can use it. The pool's malloc and free, which WP doesn't follow: a new
+// block of `size` bytes is none of the driver's memory, and free takes a whole block of a class.
+// And take's memcpy, whose libc contract is over char, a type the Typed model keeps apart from
+// uint8_t.
+/*@ requires \valid(dst + (0 .. n - 1)) && \valid_read(src + (0 .. n - 1)) && \separated(dst + (0 .. n - 1), src + (0 .. n - 1));
+    assigns dst[0 .. n - 1];
+    ensures \forall integer i; 0 <= i < n ==> dst[i] == \old(src[i]);
+*/
+void copy_bytes(uint8_t *dst, const uint8_t *src, size_t n);
+/*@ assigns \nothing;
+    ensures \result == \null || (\offset(\result) == 0 && \block_length(\result) == size && buf_ok(d, \result, size));
+*/
+uint8_t *new_block(struct shared *d, size_t size);
+/*@ requires \exists integer k; block(bytes, k);
+    assigns \nothing;
+*/
+void free_block(uint8_t *bytes);
+// And a driver's held and lent tables (held_slot's and lent_room's realloc).
+/*@ requires \offset(held) == 0;
+    assigns \nothing;
+*/
+void free_held(struct held *held);
+/*@ requires \offset(lent) == 0;
+    assigns \nothing;
+*/
+void free_lents(struct lent *lent);
+// And a node of a return stack (ratio_buf_return's malloc).
+/*@ requires \offset(r) == 0 && r != CLOSED;
+    assigns \nothing;
+*/
+void free_node(struct returned *r);
+#else
+#define new_block(d, size) malloc(size)
+#define free_block free
+#define free_held free
+#define free_lents free
+#define free_node free
+#define copy_bytes memcpy
+#endif
+
+#ifdef __FRAMAC__
+// The backend's close: its fds and records, and the driver's struct, which common.c doesn't model.
+/*@ requires \valid(d);
+    assigns \nothing;
+*/
+void backend_close(struct shared *d);
+// The backend's wake: a write to its own fd or port, which common.c doesn't model.
+/*@ requires SHARED_OK(d);
+    assigns \nothing;
+    ensures \result <= 0;
+*/
+int backend_notify(struct shared *d);
+// The backend's queue: its own records, which common.c doesn't model, and the op's `op` field
+// and the OS's records in its head (uring's msghdr).
+/*@ requires SHARED_OK(d) && \valid_read(op);
+    assigns \nothing;
+    ensures \result == 0 || \result == -RATIO_EBUSY || \result == -RATIO_ENOMEM;
+*/
+int backend_room(struct shared *d, const struct ratio_op *op);
+/*@ requires SHARED_OK(d) && \valid_read(op);
+    requires held != \null ==> \valid(held) && \valid(held->bytes + (0 .. held_size(*held) - 1));
+    ensures SHARED_OK(d);
+    behavior none:
+        assumes held == \null;
+        assigns \nothing;
+    behavior some:
+        assumes held != \null;
+        assigns held->op, held->bytes[0 .. held_size(*held) - 1];
+    complete behaviors;
+    disjoint behaviors;
+*/
+void backend_queue(struct shared *d, const struct ratio_op *op, struct held *held);
+#endif
+
+// Frees the spare buffers, the held data the OS let go of, and the tables, then the backend's
+// part. Held buffers the OS may still use leak, though their list doesn't (CONTRACT.md §11).
+// LENT buffers leak too: a binding may still hold their pointers.
+/*@ requires SHARED_OK(d) && \offset(d->held) == 0 && \offset(d->lent) == 0;
+    assigns \nothing;
+*/
 static void destroy(struct shared *d) {
+    /*@ loop invariant 0 <= k <= CLASSES;
+        loop assigns k;
+        loop variant CLASSES - k; */
     for (unsigned k = 0; k < CLASSES; k++) {
-        while (d->spares[k]) free(d->spare[k * SPARES + --d->spares[k]]);
+        /*@ loop invariant 0 <= j <= d->spares[k];
+            loop assigns j;
+            loop variant d->spares[k] - j; */
+        for (uint32_t j = 0; j < d->spares[k]; j++) {
+            //@ assert spare_ok(d, k, k * SPARES + j);
+            free_block(d->spare[k * SPARES + j]);
+        }
     }
     // Reaped and not taken: no OS has the bytes, and no caller a pointer to them (a HELD lent
-    // buffer's pointer must not be used), so they go, the lent ones' bytes too.
+    // buffer's pointer must not be used), so they go, the lent ones' too: the entry's bytes,
+    // which hold made the slot's.
+    /*@ loop invariant 0 <= i <= d->held_cap;
+        loop assigns i;
+        loop variant d->held_cap - i; */
     for (size_t i = 0; i < d->held_cap; i++) {
-        if (d->held[i].bytes && d->held[i].phase == FREED) free(d->held[i].bytes);
+        struct held *h = &d->held[i];
+        if (h->bytes && h->phase == FREED) {
+            //@ assert reaped: h->phase == FREED;
+            //@ assert held_ok(d, i) && lent_linked(d, i);
+            //@ assert h->lent != 0 ==> lent_ok(d, h->lent - 1);
+            free_block(h->lent ? d->lent[h->lent - 1].bytes : h->bytes);
+        }
     }
-    free(d->lent);
-    free(d->held);
+    free_lents(d->lent);
+    free_held(d->held);
     backend_close(d);
 }
-
 
 // Open and close make and drop the fds under `table_lock`, so ratio_close and a pushed
 // CLOSE never see a driver's fd unmarked while it is the driver's.
@@ -368,50 +470,81 @@ int64_t ratio_driver_open(uint32_t entries) {
     return handle;
 }
 
+static void free_returns(struct shared *d, struct returned *then);
+
+// Close's drain: the owner goes first, so other threads give back no more, then the stack is
+// drained and left CLOSED. Apart from shut for the proof: in a small context the prover sees that
+// the slot's other fields stay.
+/*@ requires SHARED_OK(d) && away(d) && table[d->slot].returns == \null;
+    assigns table[d->slot].owner, table[d->slot].returns, d->lent[0 .. d->lent_cap - 1], d->lent_free,
+        d->held[0 .. d->held_cap - 1].bytes, d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
+    ensures SHARED_OK(d) && d->slot == \old(d->slot) && d->held == \old(d->held) && d->lent == \old(d->lent);
+    ensures table[d->slot].returns == CLOSED;
+    ensures table[d->slot].owner == 0;
+    ensures table[d->slot].generation == \old(table[d->slot].generation);
+*/
+static void drain_closed(struct shared *d) {
+    __atomic_store_n(&table[d->slot].owner, 0, __ATOMIC_RELEASE);
+    // The store wrote the table alone.
+    //@ assert d->slot == \at(d->slot, Pre) && d->held == \at(d->held, Pre) && d->lent == \at(d->lent, Pre);
+    //@ assert d->held_cap == \at(d->held_cap, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
+    //@ assert d->lent_free == \at(d->lent_free, Pre) && d->lent_serial == \at(d->lent_serial, Pre);
+    //@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
+    //@ assert \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \at(d->lent[j], Pre);
+    //@ assert \forall integer j; 0 <= j < CLASSES * SPARES ==> d->spare[j] == \at(d->spare[j], Pre);
+    //@ assert \forall integer k; 0 <= k < CLASSES ==> d->spares[k] == \at(d->spares[k], Pre);
+    //@ assert SHARED_OK(d) && away(d) && returns_ok(table[d->slot].returns, d);
+    // What was given back up to now is freed; from now on a give-back sees CLOSED.
+    free_returns(d, CLOSED);
+}
+
+// Close's work once the owner is known, under `table_lock`: the owner goes, the stack is drained
+// and left CLOSED, the driver's fds leave the bitmap, d is freed, and the slot lets go of it.
+// Apart from close for the proof: without the handle table's invariant in its goals they fit the
+// prover.
+/*@ requires SHARED_OK(d) && away(d) && table[d->slot].driver == d && table[d->slot].returns == \null;
+    requires 0 <= d->fds[0] < DRIVER_FDS && 0 <= d->fds[1] < DRIVER_FDS && \offset(d->held) == 0 && \offset(d->lent) == 0;
+    assigns table[d->slot], driver_fds[0 .. DRIVER_FDS / 64 - 1], lent_serials[d->slot],
+        d->lent[0 .. d->lent_cap - 1], d->lent_free, d->held[0 .. d->held_cap - 1].bytes,
+        d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
+    ensures table[\old(d->slot)].owner == 0 && table[\old(d->slot)].driver == \null && table[\old(d->slot)].returns == CLOSED;
+    ensures table[\old(d->slot)].generation == \old(table[d->slot].generation);
+    ensures lent_serials[\old(d->slot)] == \old(d->lent_serial);
+*/
+static void shut(struct shared *d) {
+    uint32_t slot = d->slot;
+    lent_serials[slot] = d->lent_serial;
+    drain_closed(d);
+    mark_driver_fds(d, 0);
+    destroy(d);
+    table[slot].driver = NULL;
+}
+
+/*@ requires table_ok && ids_left && returns_live(handle);
+    assigns thread_id, last_thread_id, table_lock, driver_fds[0 .. DRIVER_FDS / 64 - 1], lent_serials[(uint32_t)handle],
+        table[(uint32_t)handle],
+        table[(uint32_t)handle].driver->lent[0 .. RATIO_MAX_HELD - 1], table[(uint32_t)handle].driver->lent_free,
+        table[(uint32_t)handle].driver->held[0 .. 2 * RATIO_MAX_HELD - 1].bytes,
+        table[(uint32_t)handle].driver->spare[0 .. CLASSES * SPARES - 1],
+        table[(uint32_t)handle].driver->spares[0 .. CLASSES - 1], table[(uint32_t)handle].driver->spare_bytes;
+    ensures \result == 0 || \result == -RATIO_EBADF;
+    ensures !\old(live(handle)) ==> \result == -RATIO_EBADF;
+    ensures \result == 0 ==> slot_ok((uint32_t)handle);
+    // Closed: the handle is dead, nothing gives back onto its stack any more, and the slot's next
+    // driver lends on from this one's serial, so this one's ids miss its buffers.
+    ensures \result == 0 ==> \old(live(handle)) && !live(handle) && table[(uint32_t)handle].owner == 0 &&
+        table[(uint32_t)handle].returns == CLOSED && lent_serials[(uint32_t)handle] == \old(drv(handle)->lent_serial);
+*/
 int ratio_driver_close(int64_t handle) {
     struct shared *d = owned(handle);
     if (!d) return -RATIO_EBADF;
     lock_table();
-    uint32_t slot = (uint32_t)handle;
-    __atomic_store_n(&table[slot].owner, 0, __ATOMIC_RELEASE);
-    table[slot].driver = NULL;
-    mark_driver_fds(d, 0);
-    // What was given back up to now is freed; from now on a give-back sees CLOSED.
-    take_returns(d, CLOSED);
-    lent_serials[slot] = d->lent_serial;
-    destroy(d);
+    //@ assert slot_ok((uint32_t)handle);
+    shut(d);
     unlock_table();
     return 0;
 }
 
-#ifdef __FRAMAC__
-// The backend's wake: a write to its own fd or port, which common.c doesn't model.
-/*@ requires SHARED_OK(d);
-    assigns \nothing;
-    ensures \result <= 0;
-*/
-int backend_notify(struct shared *d);
-// The backend's queue: its own records, which common.c doesn't model, and the op's `op` field
-// and the OS's records in its head (uring's msghdr).
-/*@ requires SHARED_OK(d) && \valid_read(op);
-    assigns \nothing;
-    ensures \result == 0 || \result == -RATIO_EBUSY || \result == -RATIO_ENOMEM;
-*/
-int backend_room(struct shared *d, const struct ratio_op *op);
-/*@ requires SHARED_OK(d) && \valid_read(op);
-    requires held != \null ==> \valid(held) && \valid(held->bytes + (0 .. held_size(*held) - 1));
-    ensures SHARED_OK(d);
-    behavior none:
-        assumes held == \null;
-        assigns \nothing;
-    behavior some:
-        assumes held != \null;
-        assigns held->op, held->bytes[0 .. held_size(*held) - 1];
-    complete behaviors;
-    disjoint behaviors;
-*/
-void backend_queue(struct shared *d, const struct ratio_op *op, struct held *held);
-#endif
 
 
 /*@ requires table_ok;
@@ -453,34 +586,6 @@ static struct held *held_slot(struct shared *d, uint64_t user) {
     return &d->held[index];
 }
 
-#ifdef __FRAMAC__
-// libc as WP's Typed model can use it. The pool's malloc and free, which WP doesn't follow: a new
-// block of `size` bytes is none of the driver's memory, and free takes a whole block. And take's
-// memcpy, whose libc contract is over char, a type the Typed model keeps apart from uint8_t.
-/*@ requires \valid(dst + (0 .. n - 1)) && \valid_read(src + (0 .. n - 1)) && \separated(dst + (0 .. n - 1), src + (0 .. n - 1));
-    assigns dst[0 .. n - 1];
-    ensures \forall integer i; 0 <= i < n ==> dst[i] == \old(src[i]);
-*/
-void copy_bytes(uint8_t *dst, const uint8_t *src, size_t n);
-/*@ assigns \nothing;
-    ensures \result == \null || (\offset(\result) == 0 && \block_length(\result) == size && buf_ok(d, \result, size));
-*/
-uint8_t *new_block(struct shared *d, size_t size);
-/*@ requires \offset(bytes) == 0;
-    assigns \nothing;
-*/
-void free_block(uint8_t *bytes);
-// And a node of a return stack (ratio_buf_return's malloc).
-/*@ requires \offset(r) == 0 && r != CLOSED;
-    assigns \nothing;
-*/
-void free_node(struct returned *r);
-#else
-#define new_block(d, size) malloc(size)
-#define free_block free
-#define free_node free
-#define copy_bytes memcpy
-#endif
 
 // A whole block of class k: a spare one, or a new one. NULL when memory is out.
 /*@ requires SHARED_OK(d) && k < CLASSES;
@@ -1446,7 +1551,7 @@ static void unlend(struct shared *d, uint32_t index) {
     assigns d->lent[0 .. d->lent_cap - 1], d->lent_free, d->held[0 .. d->held_cap - 1].bytes,
         d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
     ensures SHARED_OK(d) && d->slot == \old(d->slot);
-    ensures d->held == \old(d->held) && d->lent == \old(d->lent);
+    ensures d->held == \old(d->held) && d->lent == \old(d->lent) && d->held_cap == \old(d->held_cap) && d->lent_cap == \old(d->lent_cap);
     ensures table[d->slot].driver == \old(table[d->slot].driver) && table[d->slot].generation == \old(table[d->slot].generation);
     ensures table[d->slot].returns == \old(table[d->slot].returns);
     ensures \result == 0 || \result == -RATIO_ENOENT || \result == -RATIO_EBUSY;
@@ -1578,8 +1683,10 @@ static void free_returns(struct shared *d, struct returned *then) {
         //@ assert \let h = \at(table[d->slot].returns, Pre); \let k = (integer)i; next == \null ==> k + 1 >= returned_len(h);
         if (free_lent(d, r->id)) DROPPED_RETURN();
         // No id became lent, a buffer the OS has stays so, and this one is freed unless it is one.
-        //@ assert \forall uint64_t x; !\at(lends(d, x), LoopCurrent) ==> !lends(d, x);
+        /*@ assert \forall uint64_t x; \let k = x % RATIO_MAX_HELD; \at(lends(d, x) && busy(d, x), LoopCurrent) ==>
+                d->lent[k] == \at(d->lent[k], LoopCurrent) && d->held[(uint32_t)d->lent[k].user].phase == \at(d->held[(uint32_t)d->lent[k].user].phase, LoopCurrent); */
         //@ assert \forall uint64_t x; \at(lends(d, x) && busy(d, x), LoopCurrent) ==> lends(d, x) && busy(d, x);
+        //@ assert \forall uint64_t x; !\at(lends(d, x), LoopCurrent) ==> !lends(d, x);
         //@ assert \let p = r; !lends(d, p->id) || busy(d, p->id);
         free_node(r);
         r = next;
@@ -1587,8 +1694,8 @@ static void free_returns(struct shared *d, struct returned *then) {
     }
 }
 
-// The owner frees what other threads gave back. Every owner call runs it, in owned(), and close
-// leaves `then` CLOSED.
+// The owner frees what other threads gave back. Every owner call runs it, in owned(); close
+// drains with free_returns itself (drain_closed), leaving CLOSED.
 static void take_returns(struct shared *d, struct returned *then) {
     if (!then && !__atomic_load_n(&table[d->slot].returns, __ATOMIC_RELAXED)) return;
     free_returns(d, then);

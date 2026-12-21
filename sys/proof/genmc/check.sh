@@ -65,7 +65,7 @@ mutant() {
 mutant returns common.c 's/r, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 0;/r, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 0;/' "give-back's CAS relaxed"
 mutant returns common.c 's/__atomic_exchange_n(&table\[d->slot\].returns, then, __ATOMIC_ACQUIRE)/__atomic_exchange_n(\&table[d->slot].returns, then, __ATOMIC_RELAXED)/' "owner's exchange relaxed"
 mutant returns common.c 's/if (r->next == CLOSED) {/if (0) {/' "give-back ignores CLOSED"
-mutant returns common.c 's/take_returns(d, CLOSED);/take_returns(d, NULL);/' "close leaves the stack open"
+mutant returns common.c 's/free_returns(d, CLOSED);/free_returns(d, NULL);/' "close leaves the stack open"
 mutant notify common.c '/^int ratio_driver_notify/,/^}/{/lock_table();/d;}' "notify without the table lock"
 mutant notify common.c 's/d \&\& table\[slot\].generation == generation ? backend_notify/d ? backend_notify/' "notify skips the generation"
 mutant notify memory_backend.h 's/wakes, 1, __ATOMIC_SEQ_CST/wakes, 1, __ATOMIC_RELAXED/' "the model's wake relaxed (OS side)"

@@ -90,3 +90,13 @@ returns_then	free_returns	killed	__atomic_exchange_n(&table[d->slot].returns, th
 returns_closed	free_returns	killed	        free_node(r);\n        r = next;	        free_node(CLOSED);\n        r = next;
 returns_id	free_returns	killed	if (free_lent(d, r->id))	if (free_lent(d, r->id + 1))
 free_frame	split:free_lent	killed	    unlend(d, index);\n	    unlend(d, index);\n    if (index && d->lent[0].phase == LENT) d->lent[0].size = 0;\n
+destroy_phase	destroy	killed	if (h->bytes && h->phase == FREED) {	if (h->bytes) {
+destroy_null	destroy	killed	if (h->bytes && h->phase == FREED) {	if (h->phase == FREED) {
+destroy_spares	destroy	killed	j < d->spares[k]; j++	j <= d->spares[k]; j++
+destroy_table	destroy	killed	free_lents(d->lent);	free_lents(d->lent + 1);
+destroy_entry	destroy	killed	d->lent[h->lent - 1].bytes	d->lent[h->lent].bytes
+drain_owner	split:drain_closed	killed	    __atomic_store_n(&table[d->slot].owner, 0, __ATOMIC_RELEASE);\n	
+drain_open	split:drain_closed	killed	free_returns(d, CLOSED);	free_returns(d, NULL);
+shut_driver	shut	killed	    table[slot].driver = NULL;\n	
+shut_serial	shut	killed	    lent_serials[slot] = d->lent_serial;\n	
+close_owner	ratio_driver_close	killed	    if (!d) return -RATIO_EBADF;\n    lock_table();\n    //@ assert slot_ok	    lock_table();\n    //@ assert slot_ok
