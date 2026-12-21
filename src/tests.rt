@@ -1048,7 +1048,8 @@ fn a_lease_receives_datagrams_and_says_when_one_was_cut() {
 fn a_lease_dropped_in_flight_stays_the_drivers_until_its_completion() {
     // A read with nothing to read times out, so its future and the lease in it are dropped
     // while the kernel has the buffer. The cancel's completion frees it; the stream and a new
-    // lease still work after. A lease made on one worker and used on another is copied.
+    // lease still work after. A lease made on one worker and used on another is copied, into
+    // one of that worker's of the same size: a send gives it back holding 1 byte of 64.
     for workers in WORKER_COUNTS {
         let got = run(workers, async move {
             let listener = TcpListener::bind(&SocketAddr::V4(LOCALHOST, 0)).expect("bind");
@@ -1070,10 +1071,13 @@ fn a_lease_dropped_in_flight_stays_the_drivers_until_its_completion() {
             let mut tasks = Vec::new();
             for _ in 0..32 {
                 let (lease, a) = (lease_of(64, b"x"), a.clone());
-                tasks.push(spawn(async move { a.send_lease(lease).await.expect("send_lease").1.bytes().to_vec() }));
+                tasks.push(spawn(async move {
+                    let (_, sent) = a.send_lease(lease).await.expect("send_lease");
+                    (sent.bytes().to_vec(), sent.capacity())
+                }));
             }
             for task in tasks {
-                assert_eq!(task.await, b"x".to_vec());
+                assert_eq!(task.await, (b"x".to_vec(), 64));
                 let got = b.recv_lease(Lease::new(8).expect("lease")).await.expect("recv_lease");
                 assert_eq!(got.bytes(), b"x");
             }

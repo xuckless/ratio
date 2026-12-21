@@ -1072,9 +1072,9 @@ pub fn cpu() -> Option<i32>
 /// and keeps `entry` in the slab until its completion. Gives the worker's index and the key,
 /// or the -errno that refused it (EAGAIN for a full slab) with `entry` and `lease` back.
 ///
-/// Another worker's lease (its task moved here) can't go to this ring: the op takes a copy
-/// of its bytes instead, or room for `op.len` (`push` ignores `data` for output), and the
-/// lease's drop gives it back to its own driver. The op's completion is then a lease of this one's.
+/// Another worker's lease (its task moved here) can't go to this ring: the op takes a lease
+/// of this one's holding a copy of its bytes (or, with none to lend, a plain copy), and the
+/// old lease's drop gives it back to its own driver. The op's completion is then a lease of this one's.
 pub fn submit(mut op: sys::Op, data: &[u8], lease: Option<sys::Lease>, entry: op::Submitted) -> Result<(usize, u64), (i32, op::Submitted, Option<sys::Lease>)>
     ensures { elim result [ Ok _ ↦ ⊤ | Err it ↦ it.1 ≡ entry ] }
     panics_only_if { ⊥ }
@@ -1089,7 +1089,22 @@ pub fn submit(mut op: sys::Op, data: &[u8], lease: Option<sys::Lease>, entry: op
         None => driver.push(&op, data),
         Some(lease) => match driver.push_lease(&op, lease) {
             Ok(()) => 0,
-            Err((refusal, lease)) if refusal == -sys::ENOENT => driver.push(&op, lease.bytes()),
+            // Moved here: the bytes go into a lease of this driver's of the same size, so
+            // the next op is zero copy again and a send doesn't shrink it to what it sent.
+            Err((refusal, lease)) if refusal == -sys::ENOENT => match driver.lease(lease.capacity()) {
+                Ok(mut own) => {
+                    let bytes = lease.bytes();
+                    let room = own.buffer();
+                    let n = if bytes.len() < room.len() { bytes.len() } else { room.len() };
+                    room[..n].copy_from_slice(&bytes[..n]);
+                    own.set_len(n);
+                    match driver.push_lease(&op, own) {
+                        Ok(()) => 0,
+                        Err((refusal, own)) => return Err((refusal, entry, Some(own))),
+                    }
+                }
+                Err(_) => driver.push(&op, lease.bytes()),
+            },
             Err((refusal, lease)) => return Err((refusal, entry, Some(lease))),
         },
     };
