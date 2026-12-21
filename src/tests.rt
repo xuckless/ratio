@@ -1500,6 +1500,168 @@ fn every_submit_transition_matches_its_row() {
 }
 
 #[test]
+fn every_deque_step_matches_its_row() {
+    use crate::lifecycle::{deque_next, deque_result, DequeCall, DequeResult, DequeStep};
+    use DequeCall::{Pop, Put, Steal};
+    use DequeResult::{Again, Busy, Fine, Invalid};
+    use DequeStep::{Kept, Nothing, Overflow, Retry, Run};
+    // (call, result, step): every cell, the ones a call never gives included.
+    let rows: [(DequeCall, DequeResult, DequeStep); 12] = [
+        (Put, Fine, Kept),
+        (Put, Again, Overflow),
+        (Put, Busy, Overflow),
+        (Put, Invalid, Overflow),
+        (Pop, Fine, Run),
+        // A thief took the last id first: the owner moves on, the thief runs it.
+        (Pop, Again, Nothing),
+        (Pop, Busy, Nothing),
+        (Pop, Invalid, Nothing),
+        (Steal, Fine, Run),
+        (Steal, Again, Nothing),
+        (Steal, Busy, Retry),
+        (Steal, Invalid, Nothing),
+    ];
+    for (i, (call, result, step)) in rows.into_iter().enumerate() {
+        assert_eq!(deque_next(call, result), step, "row {}", i);
+    }
+    for (number, result) in [(0, Fine), (-11, Again), (-16, Busy), (-22, Invalid)] {
+        assert_eq!(deque_result(number), result, "{}", number);
+    }
+}
+
+#[test]
+fn a_deque_gives_each_id_once() {
+    use crate::lifecycle::DequeResult::{self, Again, Fine};
+    use crate::sys::Deque;
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Push(u64, DequeResult),
+        Pop(DequeResult, u64),
+        Steal(DequeResult, u64),
+    }
+    use Step::{Pop, Push, Steal};
+    // (name, capacity, steps, each with what it gives): one thread, so no Busy.
+    let rows: [(&str, u32, &[Step]); 6] = [
+        ("the owner pops newest first", 4, &[Push(1, Fine), Push(2, Fine), Push(3, Fine), Pop(Fine, 3), Pop(Fine, 2), Pop(Fine, 1), Pop(Again, 0)]),
+        ("a thief steals oldest first", 4, &[Push(1, Fine), Push(2, Fine), Push(3, Fine), Steal(Fine, 1), Steal(Fine, 2), Steal(Fine, 3), Steal(Again, 0)]),
+        ("a full deque refuses", 2, &[Push(1, Fine), Push(2, Fine), Push(3, Again), Steal(Fine, 1), Push(3, Fine), Pop(Fine, 3), Pop(Fine, 2)]),
+        ("an empty deque gives nothing", 1, &[Pop(Again, 0), Steal(Again, 0), Push(9, Fine), Pop(Fine, 9), Steal(Again, 0)]),
+        ("the last id goes once", 1, &[Push(7, Fine), Steal(Fine, 7), Pop(Again, 0), Push(8, Fine), Pop(Fine, 8), Steal(Again, 0)]),
+        ("any id is kept as given", 4, &[Push(0, Fine), Push(u64::MAX, Fine), Steal(Fine, 0), Pop(Fine, u64::MAX)]),
+    ];
+    for (name, cap, steps) in rows {
+        let deque = Deque::new(cap).ok().expect("a deque");
+        for (i, step) in steps.iter().enumerate() {
+            let mut id = 0u64;
+            let got = match *step {
+                Push(given, _) => (deque.push(given), 0),
+                Pop(..) => (deque.pop(&mut id), id),
+                Steal(..) => (deque.steal(&mut id), id),
+            };
+            let want = match *step {
+                Push(_, result) => (result, 0),
+                Pop(result, id) | Steal(result, id) => (result, id),
+            };
+            assert_eq!(got, want, "{}: step {} {:?}", name, i, step);
+        }
+        assert_eq!(deque.len(), 0, "{}: emptied", name);
+    }
+    for cap in [0u32, 3, (1 << 24) + 1] {
+        assert_eq!(Deque::new(cap).err(), Some(-22), "capacity {}", cap);
+    }
+    // One owner pushes and pops while thieves steal, losing races (Busy) and trying again:
+    // every id is taken exactly once.
+    let ids: u64 = 200_000;
+    let deque = Arc::new(Deque::new(256).ok().expect("a deque"));
+    let taken: Arc<Vec<AtomicUsize>> = Arc::new((0..ids).map(|_| AtomicUsize::new(0)).collect());
+    let done = Arc::new(AtomicUsize::new(0));
+    let thieves: Vec<_> = (0..7)
+        .map(|_| {
+            let (deque, taken, done) = (deque.clone(), taken.clone(), done.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let mut id = 0u64;
+                    match deque.steal(&mut id) {
+                        Fine => {
+                            taken[id as usize].fetch_add(1, Ordering::Relaxed);
+                        }
+                        DequeResult::Busy => {}
+                        _ if done.load(Ordering::Acquire) == 1 => return,
+                        _ => {}
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut next = 0u64;
+    while next < ids {
+        // A burst of pushes, then pops of about half, so the thieves meet the owner at the end.
+        for _ in 0..32 {
+            if next < ids && deque.push(next) == Fine {
+                next += 1;
+            }
+        }
+        for _ in 0..16 {
+            let mut id = 0u64;
+            if deque.pop(&mut id) == Fine {
+                taken[id as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    loop {
+        let mut id = 0u64;
+        if deque.pop(&mut id) != Fine {
+            break;
+        }
+        taken[id as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    done.store(1, Ordering::Release);
+    for thief in thieves {
+        thief.join();
+    }
+    let wrong: Vec<usize> = (0..ids as usize).filter(|&i| taken[i].load(Ordering::Relaxed) != 1).collect();
+    assert!(wrong.is_empty(), "{} ids not taken exactly once, the first {:?}", wrong.len(), &wrong[..wrong.len().min(8)]);
+}
+
+#[test]
+fn a_burst_past_the_run_queue_runs_every_task_once() {
+    // (name, workers, tasks, pinned): the root spawns more tasks at once than a run queue
+    // holds (256), so the rest overflow to the injector; pinned ones wait on their home's own
+    // deque and never leave it. Each task counts its runs, and a pinned one where it ran.
+    let rows: [(&str, usize, usize, bool); 5] = [
+        ("one worker", 1, 2000, false),
+        ("two workers", 2, 2000, false),
+        ("eight workers", 8, 5000, false),
+        ("pinned on one", 1, 2000, true),
+        ("pinned among eight", 8, 2000, true),
+    ];
+    for (name, workers, tasks, pinned) in rows {
+        let (runs, strays) = run(workers, async move {
+            let runs: Arc<Vec<AtomicUsize>> = Arc::new((0..tasks).map(|_| AtomicUsize::new(0)).collect());
+            let home = worker().expect("on a worker");
+            let mut handles = Vec::new();
+            for i in 0..tasks {
+                let runs = runs.clone();
+                let task = async move {
+                    runs[i].fetch_add(1, Ordering::Relaxed);
+                    (worker() != Some(home)) as usize
+                };
+                handles.push(if pinned { spawn_local(task) } else { spawn(task) });
+            }
+            let mut strays = 0;
+            for handle in handles {
+                strays += handle.await;
+            }
+            (runs.iter().map(|count| count.load(Ordering::Relaxed)).collect::<Vec<_>>(), strays)
+        });
+        assert!(runs.iter().all(|&count| count == 1), "{}: runs {:?}", name, runs.iter().filter(|&&count| count != 1).count());
+        if pinned {
+            assert_eq!(strays, 0, "{}", name);
+        }
+    }
+}
+
+#[test]
 fn every_ring_transition_matches_its_row() {
     use crate::lifecycle::{RingEvent, RingPhase, ring_next, settled};
     use RingEvent::{Emptied, Expired, Stop};

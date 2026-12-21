@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # Proved except the modules listed: each stage of docs/VERIFICATION.md takes some off the list.
 rattle_library(
     name = "ratio",
-    cc_deps = ["@libratev//:ratev"],
+    cc_deps = ["@libratev//:deque", "@libratev//:ratev"],
     const_eval = True,
     unproved_tests = ["tests"],
     visibility = ["//visibility:public"],

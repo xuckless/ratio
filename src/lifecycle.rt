@@ -582,3 +582,77 @@ pub fn chan_next(phase: ChanPhase, event: ChanEvent) -> Option<ChanPhase>
         _ => None,
     }
 }
+
+/// What a call on a run queue's deque gave (`sys::Deque`, ratev_deque.h): 0, -EAGAIN (full,
+/// or empty), -EBUSY (another took the id first), or -EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum DequeResult {
+    Fine,
+    Again,
+    Busy,
+    Invalid,
+}
+
+/// A deque call's result by its number. The deque's axiom (`sys`) says it gives no other, so
+/// a number outside the four can't reach here.
+#[total]
+pub fn deque_result(got: i32) -> DequeResult
+    requires { got ≡ pos 0 ⊎ got ≡ pos 0 -ℤ pos 11 ⊎ got ≡ pos 0 -ℤ pos 16 ⊎ got ≡ pos 0 -ℤ pos 22 }
+{
+    match got {
+        0 => DequeResult::Fine,
+        -11 => DequeResult::Again,
+        -16 => DequeResult::Busy,
+        -22 => DequeResult::Invalid,
+        _ => unreachable!(),
+    }
+}
+
+/// A call on a run queue's deque (`runtime::RunQueue`).
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum DequeCall {
+    /// The owner queues a task.
+    Put,
+    /// The owner takes its newest task.
+    Pop,
+    /// Any worker takes the oldest.
+    Steal,
+}
+
+/// What the run queue does next.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum DequeStep {
+    /// The task is queued.
+    Kept,
+    /// The task goes back to its caller, for the injector.
+    Overflow,
+    /// The id names a task to run.
+    Run,
+    /// Another worker took that id: try again.
+    Retry,
+    /// Nothing to take.
+    Nothing,
+}
+
+/// call × result → step. Every outcome of a run queue's deque is an arm here: add a call or
+/// an arm, never a branch in `runtime`.
+#[total]
+pub fn deque_next(call: DequeCall, got: DequeResult) -> DequeStep
+    ensures table { result ≡ specs.deque_table call got }
+    // A push the deque refuses gives its task back: no task is dropped.
+    ensures put_never_drops { call ≡ types.Put → result ≡ types.Kept ⊎ result ≡ types.Overflow }
+    // Only an id the deque gave runs.
+    ensures runs_only_given { result ≡ types.Run → got ≡ types.Fine }
+    // The owner's pop that a thief beat to the last id moves on: the thief runs that task.
+    ensures last_race_decided { call ≡ types.Pop → got ≡ types.Again → result ≡ types.Nothing }
+    // Only a steal that lost a race tries again.
+    ensures only_lost_steals_retry { result ≡ types.Retry → (call ≡ types.Steal × got ≡ types.Busy) }
+{
+    match (call, got) {
+        (DequeCall::Put, DequeResult::Fine) => DequeStep::Kept,
+        (DequeCall::Put, _) => DequeStep::Overflow,
+        (_, DequeResult::Fine) => DequeStep::Run,
+        (DequeCall::Steal, DequeResult::Busy) => DequeStep::Retry,
+        _ => DequeStep::Nothing,
+    }
+}
