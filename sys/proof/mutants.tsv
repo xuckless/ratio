@@ -67,3 +67,11 @@ free_release	split:free_lent	killed	    if (held) release(d, held);\n
 unlend_phase	unlend	killed	{.next = d->lent_free, .phase = UNLENT}	{.next = d->lent_free, .phase = LENT}
 unlend_head	unlend	killed	    d->lent_free = index;\n	
 buf_free_id	ratio_buf_free	killed	    int r = free_lent(d, id);	    int r = free_lent(d, id + 1);
+lend_check	lend	killed	d->lent_free = next != LENT_NONE && d->lent[next].phase == UNLENT ? next : LENT_NONE;	d->lent_free = next;
+lend_serial	lend	killed	    d->lent_serial = d->lent_serial % LENT_SERIALS + 1;\n	
+lend_phase	lend	killed	.next = LENT_NONE, .phase = LENT}	.next = LENT_NONE, .phase = UNLENT}
+lend_out_serial	lend_out	killed	*id = LENT_ID(d, d->lent[index].serial, index);	*id = LENT_ID(d, d->lent[index].serial + 1, index);
+lend_out_ptr	lend_out	killed	*ptr = d->lent[index].bytes;	*ptr = d->lent[d->lent_free].bytes;
+buf_alloc_room	split:ratio_buf_alloc	killed	    if (lent_room(d)) {\n	    if (0) {\n
+buf_alloc_len	split:ratio_buf_alloc	killed	if (len > RATIO_MAX_DATA || !id || !ptr) return -RATIO_EINVAL;	if (!id || !ptr) return -RATIO_EINVAL;
+release_frame	release	killed	    held->bytes = NULL;\n	    held->bytes = NULL;\n    d->held[0].bytes = NULL;\n

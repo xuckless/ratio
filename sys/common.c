@@ -457,6 +457,7 @@ static uint8_t *pooled(struct shared *d, unsigned k) {
     uint8_t *bytes = d->spare[k * SPARES + --d->spares[k]];
     //@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
     //@ assert \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \at(d->lent[j], Pre);
+    //@ assert free_head(d);
     return bytes;
 }
 
@@ -476,6 +477,7 @@ static void unpool(struct shared *d, uint8_t *bytes, unsigned k) {
     d->spare_bytes += size;
     //@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
     //@ assert \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \at(d->lent[j], Pre);
+    //@ assert free_head(d);
     //@ assert spare_ok(d, k, k * SPARES + d->spares[k] - 1);
     /*@ assert \forall integer j; 0 <= j < CLASSES * SPARES && j != k * SPARES + d->spares[k] - 1 ==>
             d->spare[j] == \at(d->spare[j], Pre); */
@@ -494,16 +496,16 @@ struct held *held_of(struct shared *d, uint64_t user) {
 // spec does; compilers emit the same shifts and masks.
 #define ID_INDEX(id) ((id) % RATIO_MAX_HELD)
 #define ID_SLOT(id) ((id) / RATIO_MAX_HELD % DRIVERS)
-#define ID_SERIAL(id) ((id) / ((uint64_t)RATIO_MAX_HELD * DRIVERS))
-#define LENT_ID(d, serial, index) ((uint64_t)(serial) * RATIO_MAX_HELD * DRIVERS + (uint64_t)(d)->slot * RATIO_MAX_HELD + (index))
+#define ID_SERIAL(id) ((id) / RATIO_MAX_HELD / DRIVERS)
+#define LENT_ID(d, serial, index) (((uint64_t)(serial) * DRIVERS + (d)->slot) * RATIO_MAX_HELD + (index))
 
 // The entry lent under `id` (LENT or HELD), or NULL for an id of no lent buffer of this driver.
 /*@ // Id `id` names entry `id % 2^20` of driver d, lent under serial `id / 2^30`, on d's slot:
     // an id of another slot, an old serial or an unlent entry names nothing.
-    predicate lends(struct shared *d, uint64_t id) =
+    predicate lends(struct shared *d, integer id) =
         id % RATIO_MAX_HELD < d->lent_cap && d->lent[id % RATIO_MAX_HELD].phase != UNLENT &&
         id / RATIO_MAX_HELD % DRIVERS == d->slot &&
-        d->lent[id % RATIO_MAX_HELD].serial == id / (RATIO_MAX_HELD * DRIVERS);
+        d->lent[id % RATIO_MAX_HELD].serial == id / RATIO_MAX_HELD / DRIVERS;
 */
 /*@ requires SHARED_OK(d);
     assigns \nothing;
@@ -516,25 +518,82 @@ static struct lent *lent_of(struct shared *d, uint64_t id) {
     return l->phase != UNLENT && l->serial == ID_SERIAL(id) ? l : NULL;
 }
 
-// Lends `bytes` of `size`, a block of class k, under a new id, written to *id: its entry, or NULL
-// when memory is out.
-static struct lent *lend(struct shared *d, uint8_t *bytes, size_t size, unsigned k, uint64_t *id) {
-    if (d->lent_free == LENT_NONE) {
-        size_t cap = d->lent_cap ? 2 * d->lent_cap : 64;
-        struct lent *grown = cap <= RATIO_MAX_HELD ? realloc(d->lent, cap * sizeof *grown) : NULL;
-        if (!grown) return NULL;
-        for (size_t i = d->lent_cap; i < cap; i++) grown[i] = (struct lent){.next = i + 1 < cap ? (uint32_t)i + 1 : LENT_NONE};
-        d->lent = grown;
-        d->lent_free = (uint32_t)d->lent_cap;
-        d->lent_cap = cap;
+// A free lent entry, the table grown when none is left: 0, or -RATIO_ENOMEM when memory is out
+// or the table is full. Trusted, not proved (docs/DRIVER_PROOFS.md), as WP doesn't follow
+// realloc: a moved table is new memory, apart from all that was valid before.
+/*@ requires SHARED_OK(d) && away(d);
+    assigns d->lent, d->lent_cap, d->lent_free;
+    ensures SHARED_OK(d) && away(d);
+    ensures \result == 0 || \result == -RATIO_ENOMEM;
+    ensures \result == 0 <==> d->lent_free != LENT_NONE;
+    ensures d->lent_cap >= \old(d->lent_cap) && \forall integer i; 0 <= i < \old(d->lent_cap) ==> d->lent[i] == \old(d->lent[i]);
+    ensures \forall uint64_t *p; \valid{Pre}(p) && \separated(p, \old(d->lent) + (0 .. \old(d->lent_cap) - 1)) ==>
+        \separated(p, d->lent + (0 .. d->lent_cap - 1));
+    ensures \forall uint8_t **p; \valid{Pre}(p) && \separated(p, \old(d->lent) + (0 .. \old(d->lent_cap) - 1)) ==>
+        \separated(p, d->lent + (0 .. d->lent_cap - 1));
+*/
+static int lent_room(struct shared *d) {
+    if (d->lent_free != LENT_NONE) return 0;
+    size_t cap = d->lent_cap ? 2 * d->lent_cap : 64;
+    struct lent *grown = cap <= RATIO_MAX_HELD ? realloc(d->lent, cap * sizeof *grown) : NULL;
+    if (!grown) return -RATIO_ENOMEM;
+    for (size_t i = d->lent_cap; i < cap; i++) {
+        grown[i] = (struct lent){.next = i + 1 < cap ? (uint32_t)i + 1 : LENT_NONE};
     }
-    uint32_t index = d->lent_free;
-    struct lent *l = &d->lent[index];
-    d->lent_free = l->next;
+    d->lent = grown;
+    d->lent_free = (uint32_t)d->lent_cap;
+    d->lent_cap = cap;
+    return 0;
+}
+
+/*@ // The id of entry `index` lent under `serial` on handle slot `slot`: LENT_ID's value, whose
+    // fields lends reads back by Euclid's division, once per field.
+    logic integer lent_id(integer serial, integer slot, integer index) = (serial * DRIVERS + slot) * RATIO_MAX_HELD + index;
+    lemma lent_id_index: \forall integer serial, slot, index; 1 <= serial <= LENT_SERIALS && 0 <= slot < DRIVERS && 0 <= index < RATIO_MAX_HELD ==>
+        lent_id(serial, slot, index) <= UINT64_MAX && lent_id(serial, slot, index) % RATIO_MAX_HELD == index;
+    lemma lent_id_high: \forall integer serial, slot, index; 1 <= serial <= LENT_SERIALS && 0 <= slot < DRIVERS && 0 <= index < RATIO_MAX_HELD ==>
+        lent_id(serial, slot, index) / RATIO_MAX_HELD == serial * DRIVERS + slot;
+    lemma euclid_slot: \forall integer q, r; q >= 0 && 0 <= r < DRIVERS ==> (q * DRIVERS + r) / DRIVERS == q && (q * DRIVERS + r) % DRIVERS == r;
+*/
+// Lends `bytes` of `size`, a block of class k, from the free list's head, which lent_room made
+// sure of: UNLENT to LENT under the next serial. Its entry's index.
+/*@ requires SHARED_OK(d) && d->lent_free != LENT_NONE;
+    requires block(bytes, k) && buf_ok(d, bytes, 1 << (MIN_SHIFT + k)) && size <= 1 << (MIN_SHIFT + k) && size <= RATIO_MAX_DATA;
+    assigns d->lent[d->lent_free], d->lent_free, d->lent_serial;
+    ensures SHARED_OK(d);
+    ensures \result == \old(d->lent_free) && \old(d->lent[d->lent_free].phase) == UNLENT;
+    ensures d->lent_serial == \old(d->lent_serial) % LENT_SERIALS + 1;
+    ensures \let l = d->lent[\result]; l.phase == LENT && l.bytes == bytes && l.size == size && l.serial == d->lent_serial;
+    ensures lends(d, lent_id(d->lent_serial, d->slot, \result));
+    ensures \forall integer j; 0 <= j < d->lent_cap && j != \result ==> d->lent[j] == \old(d->lent[j]);
+*/
+static uint32_t lend(struct shared *d, uint8_t *bytes, size_t size, unsigned k) {
+    uint32_t index = d->lent_free, next = d->lent[index].next;
+    //@ assert lent_ok(d, index) && d->lent[index].phase == UNLENT;
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->held[j].lent != index + 1 && d->held[j].lent <= d->lent_cap; */
     d->lent_serial = d->lent_serial % LENT_SERIALS + 1;
-    *l = (struct lent){.bytes = bytes, .size = size, .serial = d->lent_serial, .class = k, .next = LENT_NONE, .phase = LENT};
-    *id = LENT_ID(d, d->lent_serial, index);
-    return l;
+    d->lent[index] = (struct lent){.bytes = bytes, .size = size, .serial = d->lent_serial, .class = k, .next = LENT_NONE, .phase = LENT};
+    // The next entry is always UNLENT. Checked all the same: the proof rests on this check, as
+    // no prover could keep an invariant over the whole list (docs/DRIVER_PROOFS.md).
+    d->lent_free = next != LENT_NONE && d->lent[next].phase == UNLENT ? next : LENT_NONE;
+    //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != index ==> d->lent[j] == \at(d->lent[j], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==>
+            held_val(\at(d->held[j], Pre), j, d, d->held, d->held_cap, d->lent, d->lent_cap); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> held_ok(d, j); */
+    //@ assert lent_ok(d, index);
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != index ==>
+            lent_val(\at(d->lent[j], Pre), d, d->held, d->held_cap, d->lent, d->lent_cap); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap ==> lent_ok(d, j); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->lent[d->held[j].lent - 1] == \at(d->lent[d->held[j].lent - 1], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> lent_linked(d, j); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap ==> held_linked(d, j); */
+    /*@ assert \forall integer i_; 0 <= i_ < CLASSES * SPARES ==> d->spare[i_] == \at(d->spare[i_], Pre); */
+    /*@ assert \forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + d->spares[k_] ==> spare_ok(d, k_, j_); */
+    return index;
 }
 
 // Frees a held slot whose op the OS is done with: a lent buffer goes back to its caller
@@ -546,8 +605,11 @@ static struct lent *lend(struct shared *d, uint8_t *bytes, size_t size, unsigned
     ensures SHARED_OK(d);
     ensures held->bytes == \null;
     ensures \old(held->lent) != 0 ==> d->lent[\old(held->lent) - 1].phase == LENT;
+    ensures \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \old(d->held[i]);
 */
 static void release(struct shared *d, struct held *held) {
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->held[j].lent <= d->lent_cap; */
     //@ assert held_ok(d, (uint32_t)held->user);
     //@ assert \separated(held, d) && \separated(held, d->lent + (0 .. d->lent_cap - 1));
     //@ assert held->lent != 0 ==> lent_ok(d, held->lent - 1);
@@ -556,8 +618,6 @@ static void release(struct shared *d, struct held *held) {
             j == (uint32_t)held->user; */
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)held->user && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
             d->held[j].lent != held->lent; */
-    /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
-            d->held[j].lent <= d->lent_cap; */
     // The slot is freed first, so the pool takes the bytes back under the invariant.
     uint8_t *bytes = held->bytes;
     if (held->lent) d->lent[held->lent - 1].phase = LENT;
@@ -569,6 +629,7 @@ static void release(struct shared *d, struct held *held) {
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)\at(held->user, Pre) ==> d->held[j] == \at(d->held[j], Pre); */
     /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != \at(held->lent, Pre) - 1 ==> d->lent[j] == \at(d->lent[j], Pre); */
     //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
+    //@ assert free_head(d);
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)\at(held->user, Pre) ==>
             held_val(\at(d->held[j], Pre), j, d, d->held, d->held_cap, d->lent, d->lent_cap); */
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)\at(held->user, Pre) ==> held_ok(d, j); */
@@ -818,6 +879,7 @@ static void hold(struct shared *d, struct held *held, struct held h) {
     //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)h.user ==> d->held[j] == \at(d->held[j], Pre); */
     /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != h.lent - 1 ==> d->lent[j] == \at(d->lent[j], Pre); */
+    //@ assert free_head(d);
     //@ assert held_ok(d, (uint32_t)h.user);
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)h.user ==>
             held_val(\at(d->held[j], Pre), j, d, d->held, d->held_cap, d->lent, d->lent_cap); */
@@ -836,6 +898,8 @@ static void hold(struct shared *d, struct held *held, struct held h) {
             d->lent[d->held[j].lent - 1] == \at(d->lent[d->held[j].lent - 1], Pre); */
     /*@ assert \forall integer j; 0 <= j < d->held_cap ==> lent_linked(d, j); */
     /*@ assert \forall integer k; 0 <= k < d->lent_cap ==> held_linked(d, k); */
+    /*@ assert \forall integer i_; 0 <= i_ < CLASSES * SPARES ==> d->spare[i_] == \at(d->spare[i_], Pre); */
+    /*@ assert \forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + d->spares[k_] ==> spare_ok(d, k_, j_); */
 }
 
 /*@ predicate opens_ok(struct ratio_op op, uint8_t *data, integer data_len) =
@@ -1111,9 +1175,10 @@ int ratio_driver_take_buf_msg(int64_t handle, uint64_t user, uint64_t *id, uint8
     if (held->phase != FREED) return -RATIO_EBUSY;
     // Only plain bytes become a lent buffer: no head, no sockaddr, no time.
     if (!KINDS[OPCODES[held->opcode].data].plain) return -RATIO_EINVAL;
-    struct lent *lent = held->lent ? &d->lent[held->lent - 1] : lend(d, held->bytes, held->len, held->class, id);
-    if (!lent) return -RATIO_ENOMEM;
-    if (held->lent) *id = LENT_ID(d, lent->serial, held->lent - 1);
+    if (!held->lent && lent_room(d)) return -RATIO_ENOMEM;
+    uint32_t index = held->lent ? held->lent - 1 : lend(d, held->bytes, held->len, held->class);
+    struct lent *lent = &d->lent[index];
+    *id = LENT_ID(d, lent->serial, index);
     int n = (int)arrived(held);
     write_msg(held, msg, msg_len);
     lent->phase = LENT;
@@ -1134,19 +1199,69 @@ struct ratio_bytes ratio_buf_bytes(const struct ratio_lent *lent) {
     return lent && lent->ptr ? (struct ratio_bytes){lent->ptr, (size_t)lent->size} : (struct ratio_bytes){none, 0};
 }
 
+// Gives lent buffer `index` to the caller: its id to *id, its bytes to *ptr. Apart for the proof:
+// a store into the caller's memory keeps the invariant only in a small context.
+/*@ requires SHARED_OK(d) && index < d->lent_cap && d->lent[index].phase != UNLENT;
+    requires \valid(id) && \valid(ptr) && \separated(id, ptr) && \separated(id, d) && \separated(ptr, d);
+    requires \separated(id, d->held + (0 .. d->held_cap - 1)) && \separated(ptr, d->held + (0 .. d->held_cap - 1));
+    requires \separated(id, d->lent + (0 .. d->lent_cap - 1)) && \separated(ptr, d->lent + (0 .. d->lent_cap - 1));
+    assigns *id, *ptr;
+    ensures SHARED_OK(d);
+    ensures *id == lent_id(d->lent[index].serial, d->slot, index) && lends(d, *id) && *ptr == d->lent[index].bytes;
+*/
+static void lend_out(struct shared *d, uint32_t index, uint64_t *id, uint8_t **ptr) {
+    //@ assert lent_ok(d, index);
+    *id = LENT_ID(d, d->lent[index].serial, index);
+    *ptr = d->lent[index].bytes;
+    //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
+    //@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
+    //@ assert \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \at(d->lent[j], Pre);
+    //@ assert \forall integer i_; 0 <= i_ < CLASSES * SPARES ==> d->spare[i_] == \at(d->spare[i_], Pre);
+    /*@ assert \forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + d->spares[k_] ==> spare_ok(d, k_, j_); */
+    //@ assert *id == lent_id(d->lent[index].serial, d->slot, index);
+}
+
+// UNLENT to LENT: a new buffer of `len` bytes, all the caller's, under a new id. Its assigns is
+// left out: a grown lent table is new memory, which no clause can name before the call.
+/*@ requires table_ok && ids_left;
+    requires id != \null ==> \valid(id) && \separated(id, &table[0 .. DRIVERS - 1]) && \separated(id, drv(handle)) &&
+        \separated(id, drv(handle)->held + (0 .. drv(handle)->held_cap - 1)) && \separated(id, drv(handle)->lent + (0 .. drv(handle)->lent_cap - 1));
+    requires ptr != \null ==> \valid(ptr) && \separated(ptr, &table[0 .. DRIVERS - 1]) && \separated(ptr, drv(handle)) &&
+        \separated(ptr, drv(handle)->held + (0 .. drv(handle)->held_cap - 1)) &&
+        \separated(ptr, drv(handle)->lent + (0 .. drv(handle)->lent_cap - 1)) && \separated(id, ptr);
+    ensures live(handle) ==> SHARED_OK(drv(handle));
+    ensures !live(handle) ==> \result == -RATIO_EBADF;
+    ensures \result == 0 || \result == -RATIO_EBADF || \result == -RATIO_EINVAL || \result == -RATIO_ENOMEM;
+    ensures \result != -RATIO_EBADF && (len > RATIO_MAX_DATA || id == \null || ptr == \null) ==> \result == -RATIO_EINVAL;
+    ensures \result == 0 ==> drv(handle)->lent_serial == \old(drv(handle)->lent_serial) % LENT_SERIALS + 1 &&
+        lends(drv(handle), *id) && *id / RATIO_MAX_HELD / DRIVERS == drv(handle)->lent_serial;
+    ensures \result == 0 ==> \let l = drv(handle)->lent[*id % RATIO_MAX_HELD]; l.phase == LENT && l.bytes == *ptr && l.size == len;
+*/
 int ratio_buf_alloc(int64_t handle, size_t len, uint64_t *id, uint8_t **ptr) {
     struct shared *d = owned(handle);
     if (!d) return -RATIO_EBADF;
+    //@ assert away(d) && d == drv(handle) && live(handle) && d->lent_serial == \at(drv(handle)->lent_serial, Pre);
     if (len > RATIO_MAX_DATA || !id || !ptr) return -RATIO_EINVAL;
+    //@ assert \valid(id) && \separated(id, d->lent + (0 .. d->lent_cap - 1)) && \valid(ptr) && \separated(ptr, d->lent + (0 .. d->lent_cap - 1));
+    if (lent_room(d)) {
+        //@ assert d == drv(handle) && live(handle) && SHARED_OK(d);
+        return -RATIO_ENOMEM;
+    }
+    //@ assert d == drv(handle) && live(handle) && d->lent_serial == \at(drv(handle)->lent_serial, Pre);
+    //@ assert \separated(id, d->lent + (0 .. d->lent_cap - 1)) && \separated(ptr, d->lent + (0 .. d->lent_cap - 1));
     unsigned k = class_of(len);
     uint8_t *bytes = pooled(d, k);
     if (!bytes) return -RATIO_ENOMEM;
-    struct lent *lent = lend(d, bytes, len, k, id);
-    if (!lent) {
-        unpool(d, bytes, k);
-        return -RATIO_ENOMEM;
-    }
-    *ptr = bytes;
+    //@ assert d == drv(handle) && live(handle) && away(d) && d->lent_free < d->lent_cap;
+    //@ assert \separated(&table[(uint32_t)handle].driver, d->lent + d->lent_free) && \separated(&table[(uint32_t)handle].generation, d->lent + d->lent_free);
+    uint32_t index = lend(d, bytes, len, k);
+    //@ assert d->lent_serial == \at(drv(handle)->lent_serial, Pre) % LENT_SERIALS + 1;
+    //@ assert d == drv(handle) && live(handle);
+    //@ assert \separated(id, d->lent + (0 .. d->lent_cap - 1)) && \separated(ptr, d->lent + (0 .. d->lent_cap - 1));
+    /*@ assert \separated(&table[(uint32_t)handle].driver, id) && \separated(&table[(uint32_t)handle].generation, id) &&
+            \separated(&table[(uint32_t)handle].driver, ptr) && \separated(&table[(uint32_t)handle].generation, ptr); */
+    lend_out(d, index, id, ptr);
+    //@ assert d == drv(handle) && live(handle);
     return 0;
 }
 

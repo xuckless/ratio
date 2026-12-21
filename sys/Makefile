@@ -84,13 +84,13 @@ fuzz: $(OUT)/driver_fuzz
 # trusted (docs/DRIVER_PROOFS.md names each part and why).
 PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned driver_fd held_of lent_of arrived \
 	release reaped ratio_driver_notify ratio_buf_bytes ratio_driver_take ratio_driver_take_msg take_held pooled unpool \
-	unlend ratio_buf_free \
+	unlend ratio_buf_free lend lend_out \
 	check_opcode check_user check_len check_path check_flags push hold
 # These move structs in and out of bytes, which WP's Typed model refuses: they are proved in its
 # Bytes model, on the same contracts.
 PROVE_BYTES_FCT := check_addr fill write_msg
 # These have goals Alt-Ergo proves only split, one per path and conjunct (-wp-split).
-PROVE_SPLIT_FCT := enqueue free_lent
+PROVE_SPLIT_FCT := enqueue free_lent ratio_buf_alloc
 comma := ,
 list = $(subst $(eval) ,$(comma),$(strip $(1)))
 # -wp-alias-vars=table keeps the handle table in WP's heap. Kept as a plain logic value, as WP
@@ -101,21 +101,24 @@ PROVE_TIMEOUT ?= 60
 PROVE_PAR ?= 6
 FRAMA_C := frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -wp -wp-rte -wp-init-const -wp-alias-vars=table \
 	-wp-prover alt-ergo -wp-timeout $(PROVE_TIMEOUT) -wp-par $(PROVE_PAR) -wp-memlimit 1500 -wp-cache none
-# Each run with functions: name:functions. Its WP options by name, in PROVE_Name.
-PROVE_RUNS = $(foreach r,Typed Bytes Split,$(if $(strip $(PROVE_$(r)_FCT)),$(r):$(call list,$(PROVE_$(r)_FCT))))
+# Each run with functions: name:functions. Its WP options by name, in PROVE_Name. The lemmas,
+# which -wp-fct leaves out, are a run of their own with no functions (PROVE_LEMMAS= drops it).
+PROVE_LEMMAS ?= Lemma:
+PROVE_RUNS = $(foreach r,Typed Bytes Split,$(if $(strip $(PROVE_$(r)_FCT)),$(r):$(call list,$(PROVE_$(r)_FCT)))) $(PROVE_LEMMAS)
 PROVE_Typed_FCT = $(PROVE_FCT)
 PROVE_Bytes_FCT = $(PROVE_BYTES_FCT)
 PROVE_Split_FCT = $(PROVE_SPLIT_FCT)
 PROVE_Typed := -wp-model Typed
 PROVE_Bytes := -wp-model Bytes
 PROVE_Split := -wp-model Typed -wp-split
+PROVE_Lemma := -wp-model Typed -wp-prop=@lemma
 
 prove: | $(OUT)
 	test -n "$(PROVE_RUNS)" || exit 1; rm -f $(OUT)/prove-*.log; status=0; \
 	for run in $(PROVE_RUNS); do \
 		log=$(OUT)/prove-$${run%%:*}.log; \
-		case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; esac; \
-		$(FRAMA_C) $$o common.c -wp-fct $${run#*:} > $$log 2>&1 || status=1; \
+		case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; Lemma:*) o='$(PROVE_Lemma)';; esac; \
+		fct=$${run#*:}; $(FRAMA_C) $$o common.c $${fct:+-wp-fct $$fct} > $$log 2>&1 || status=1; \
 		grep -E '^\[wp\] \[(Timeout|Unknown|Failure|Unsuccess)|Proved goals|^\[kernel\].*[Ee]rror' $$log; \
 		grep -Eq 'Proved goals: +([0-9]+) / \1$$' $$log || status=1; \
 	done; test $$status = 0
@@ -123,7 +126,7 @@ prove: | $(OUT)
 # Each proved function's requires must be satisfiable: WP must fail to prove `assert \false`
 # first in its body (proof/vacuity.sh).
 prove-vacuity: | $(OUT)
-	for run in $(PROVE_RUNS); do \
+	for run in $(filter-out Lemma:,$(PROVE_RUNS)); do \
 		case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; esac; \
 		proof/vacuity.sh $(OUT)/$${run%%:*} $(FRAMA_C) $$o -- $$(echo $${run#*:} | tr , ' ') || exit 1; \
 	done

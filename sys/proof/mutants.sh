@@ -29,7 +29,7 @@ export MAKE_ARGS="$*"
 cut -d' ' -f1 "$out/list" | xargs -P "$par" -I{} sh -c '
     set -- $(grep "^{} " "$0/list")
     m=$0/$1
-    make -s -C "$m" prove OUT=build "$4" "$5" "$6" $MAKE_ARGS >/dev/null 2>&1 || true
+    make -s -C "$m" prove OUT=build "$4" "$5" "$6" PROVE_LEMMAS= $MAKE_ARGS >/dev/null 2>&1 || true
     goals=$(cat "$m"/build/prove-*.log 2>/dev/null | sed -n "s/.*Proved goals: *//p")
     case "$goals" in
     *" / "*) [ "${goals%% /*}" = "${goals##*/ }" ] && got=survived || got=killed;;

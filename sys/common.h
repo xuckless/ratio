@@ -224,6 +224,8 @@ struct shared {
 #define held_linked(d, k) ((d)->lent[k].phase == HELD ==> (uint32_t)(d)->lent[k].user < (d)->held_cap && \
     (d)->held[(uint32_t)(d)->lent[k].user].bytes != \null && (d)->held[(uint32_t)(d)->lent[k].user].user == (d)->lent[k].user && \
     (d)->held[(uint32_t)(d)->lent[k].user].lent == k + 1)
+// The free list's head is UNLENT, so lend never hands out an entry that is lent.
+#define free_head(d) ((d)->lent_free == LENT_NONE || (d)->lent[(d)->lent_free].phase == UNLENT)
 /*@ // What every function of common.c keeps true of a driver (docs/DRIVER_PROOFS.md). The
     // per-entry predicates take an entry's value and the table's place, not memory, so a
     // write elsewhere keeps them by congruence.
@@ -298,6 +300,7 @@ struct shared {
                       (\forall integer i_; 0 <= i_ < (d)->lent_cap ==> lent_ok(d, i_)) && \
                       (\forall integer i_; 0 <= i_ < (d)->held_cap ==> lent_linked(d, i_)) && \
                       (\forall integer i_; 0 <= i_ < (d)->lent_cap ==> held_linked(d, i_)) && \
+                      free_head(d) && \
                       (\forall integer k_; 0 <= k_ < CLASSES ==> (d)->spares[k_] <= SPARES) && \
                       (\forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + (d)->spares[k_] ==> spare_ok(d, k_, j_)))
 /*@
