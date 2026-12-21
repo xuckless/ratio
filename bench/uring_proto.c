@@ -15,6 +15,8 @@
 //   b  registered buffers: each connection's buffer is a slot of one IORING_REGISTER_BUFFERS
 //      arena (at most 8 MB, the default RLIMIT_MEMLOCK), read and written with READ_FIXED and
 //      WRITE_FIXED, so the kernel doesn't pin and unpin the pages on every op
+//   p  SQPOLL: a kernel thread (iou-sqp, pinned to CPU SQCPU, 4 unless built with -DSQCPU=n)
+//      takes the SQEs, so the loop enters only to wait; instead of DEFER_TASKRUN, which it excludes
 //   z  zero-copy send (SEND_ZC). Each connection has two buffers: it reads into one while the
 //      other waits for its sends' notifications, and reads into a lent buffer only after them.
 //      With b, the sends use the registered slots (IORING_RECVSEND_FIXED_BUF)
@@ -37,6 +39,9 @@
 
 #ifndef SZ
 #define SZ 16384
+#endif
+#ifndef SQCPU
+#define SQCPU 4
 #endif
 #define ARENA (8 << 20)
 #define MAXC 2048
@@ -99,6 +104,7 @@ int main(int argc, char **argv) {
     B = !!strchr(fl, 'b'); Z = !!strchr(fl, 'z');
     struct io_uring_params p = {0};
     p.flags = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE;
+    if (strchr(fl, 'p')) p.flags = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_CQSIZE | IORING_SETUP_SQPOLL | IORING_SETUP_SQ_AFF, p.sq_thread_cpu = SQCPU, p.sq_thread_idle = 1000;
     if (strchr(fl, 'n')) p.flags |= IORING_SETUP_NO_SQARRAY;
     p.cq_entries = 8192;
     ring_fd = syscall(__NR_io_uring_setup, 4096, &p);
@@ -110,7 +116,7 @@ int main(int argc, char **argv) {
     if (!strchr(fl, 'n')) { unsigned *arr = (void *)(ring + p.sq_off.array); for (unsigned i = 0; i < p.sq_entries; i++) arr[i] = i; }
     cq_head = (void *)(ring + p.cq_off.head); cq_tail = (void *)(ring + p.cq_off.tail); cq_mask = *(unsigned *)(ring + p.cq_off.ring_mask);
     cqes = (void *)(ring + p.cq_off.cqes);
-    enter_fd = ring_fd; enter_flags = IORING_ENTER_GETEVENTS;
+    enter_fd = ring_fd; enter_flags = IORING_ENTER_GETEVENTS | (strchr(fl, 'p') ? IORING_ENTER_SQ_WAKEUP : 0);
     if (R) {
         struct io_uring_rsrc_update u = {.offset = -1U, .data = ring_fd};
         if (syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_RING_FDS, &u, 1) != 1) { perror("ringfd"); return 1; }

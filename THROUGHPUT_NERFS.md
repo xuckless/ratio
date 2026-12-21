@@ -12,7 +12,7 @@ Groups: **M** memory safety, **C** correctness or liveness, **P** provability on
 |---:|:-:|---|---|---|---|
 | [1](#1-a-busy-workers-last-task-can-be-stolen) | C | A busy worker's last task can be stolen | A task queued behind a long or blocking poll still runs | −16–18% MB/s at 28 workers, 0 at 1 (measured) | `kept(len, _) = len - len / 2`, no wake when a poll starts; then no task may block |
 | [2](#2-a-lock-per-op-and-task-transition) | P | A lock per op and per task transition, not atomics | The ghost turns that prove no lost wakeup and that only a completion frees an op | est. 8–24% user; 2.8% of all CPU in the account | A CAS loop on an atomic state word, applying the same proved tables |
-| [3](#3-driver-owned-buffers-copied-in-and-out) | M | The driver owns all kernel-visible memory: one copy per op | The kernel never touches freed or moved memory; makes the FFI axioms true | 10–13% user (measured); 7% of all CPU in the account | **Reversed, opt-in: `Lease`** (driver 2.1 lent buffers): −6–7% CPU per MB at 1 worker |
+| [3](#3-driver-owned-buffers-copied-in-and-out) | M | The driver owns all kernel-visible memory: one copy per op | The kernel never touches freed or moved memory; makes the FFI axioms true | 10–13% user (measured); 7% of all CPU in the account | **Reversed, opt-in: `Lease`** (driver 2.1 lent buffers): −6–7% CPU per MB at 1 worker; −13% at 8 per-core workers (the bench servers' echo and proxy) |
 | [4](#4-no-lost-wakeup-parking) | C | No-lost-wakeup parking: `Idle` lock and SeqCst fences | A worker never sleeps while stealable work waits | est. ~7% user at 1 connection | Park with a timeout and accept a bounded delay |
 | [5](#5-op-state-in-a-shared-heap-cell) | M | Op state in a heap cell shared by the future and the slab | A completion for a dropped future never touches freed state | est. 1–2% user, plus refcounts | An intrusive op whose drop blocks until its completion |
 | [6](#6-reads-need-an-initialized-buffer) | M | Reads fill an initialized `Vec` | No read of uninitialized bytes | 0.2% user since 7f90772 (3.8% before) | Read into spare capacity and `set_len`, once the proofs accept it |
@@ -61,7 +61,7 @@ Groups:
 
 ## Checked and not a nerf
 
-Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); multishot receive over a provided-buffer ring, 15–27% slower. Built into the driver (a local branch, ABI 2.3, 2026-12-20) and measured at equal fairness, multishot cost 19–49% more CPU per MB at 64 × 16 KB, and at 512 × 200 KB its only gain came from starving connections; not landed (`bench/PROFILE.md`, "Multishot recv"). Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
+Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); the ring fd and no SQ array built into the driver too and switched on the same build (2026-12-20), within noise on HTTP, echo and a cross-thread wake (`docs/IO_URING.md`, which lists every io_uring feature with its verdict); SQPOLL, +5% CPU per MB and a second core busy; multishot receive over a provided-buffer ring, 15–27% slower. Built into the driver (a local branch, ABI 2.3, 2026-12-20) and measured at equal fairness, multishot cost 19–49% more CPU per MB at 64 × 16 KB, and at 512 × 200 KB its only gain came from starving connections; not landed (`bench/PROFILE.md`, "Multishot recv"). Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
 
 Checked and not a nerf: a parked worker waking at its first completion, not gathering several (`ratio_driver_wait_min`, driver 2.2). Gathering 8 completions or 50–250 µs on every park gave +6–9% MB/s at 28 workers but +8–34% CPU per MB, 2–6× the context switches per MB and 3.5–15× the p50 of an 8-connection ping-pong; gathering only after a park that reaped 4 or more was within noise at every point (`bench/README.md`, "Gathering completions").
 
@@ -96,6 +96,10 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
   | 1 worker, 512 × 200 KB | 2414 [2408–2425] | 2510 [2507–2521] | 0.325 [0.323–0.326] | 0.306 [0.305–0.309] | −5.7% [−6.2–−4.8] | 438 → 265 |
   | 28 workers, 64 × 16 KB | 8118 [7576–8291] | 8338 [8249–8501] | 0.618 [0.600–0.693] | 0.578 [0.564–0.601] | −5.5% [−16.6–−1.4] | 1470 → 1203 |
   | 28 workers, 512 × 200 KB | 10689 [10406–10898] | 10703 [10494–10849] | 0.445 [0.432–0.452] | 0.465 [0.435–0.487] | +4.6% [−0.7–9.0] | 905 → 854 |
+  | 8 per-core shards (`bench/ratio_tpc`), 64 × 16 KB, 2026-12-20 | 7288 [7250–7370] | 7332 [7280–7670] | 0.788 [0.736–0.830] | 0.688 [0.654–0.723] | −13% | 742 → 529 |
+  | 1 shard, the same | 2475 [2370–2510] | 2624 [2600–2680] | 0.404 [0.398–0.423] | 0.381 [0.373–0.385] | −6% | 377 → 266 |
+
+  A shard's lease never moves, so it keeps the whole gain at 8 workers. HTTP's 40-byte requests gained nothing (10.0 against 10.4 µs per request, within the spread), so the bench's http server keeps its copies (`bench/README.md`, "Leases in the thread-per-core servers").
 
   At 1 worker the copies' user cycles go (−27% and −39% of them) and CPU per MB falls 6–7%, close to the account's 7% for #3 (5.9% user plus 1.3% kernel). At 28 workers the kernel's share dominates and stolen tasks copy their leases once, so the gain shrinks to nothing at 512 × 200 KB. The copy stays; the errand that freed a stolen lease at home went in driver 2.4.
 - **In other languages:** C and Zig allow it with no check; the rule above is on you. Rust can do it soundly only with owned buffers moved into the op (tokio-uring's and monoio's `IoBuf`), not with `&mut [u8]`, since a dropped future ends the borrow while the kernel still writes. A provided-buffer ring (`IORING_REGISTER_PBUF_RING`) removes the receive copy differently: the kernel picks a driver-owned buffer and the runtime lends it out.
@@ -217,6 +221,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **Cost:** not measured: three ops and three wakes per accept that finds no connection, instead of one, and every READABLE waiter wakes on a connection. Zero for the benchmarks, which accept once.
 - **Where:** `src/net.rt:305` `accept`, and the ACCEPT row of `OPS` in `sys/uring.c`.
 - **To reverse:** a plain waiting ACCEPT. Must hold: never cancel an accept while another on the same socket is in flight, or a kernel with the fix.
+- **Re-checked 2026-12-20:** liburing#1704 is still open with no reply, and the running kernel, 7.3.9, is the one it was found on; multishot ACCEPT arms the same exclusive wait. Stays.
 - **In other languages:** language-independent.
 
 ### 21. `recv` reports truncation

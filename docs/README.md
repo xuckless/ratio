@@ -17,6 +17,7 @@ facts live in one place each; the others link to them.
 |---|---|
 | [sys/CONTRACT.md](../sys/CONTRACT.md) | The specification every backend meets and every binding relies on: threads, buffer ownership, lent buffers, opcodes, datagram metadata (GSO, GRO, ECN, local addresses), errors, completion, cancel, close, and how epoll, kqueue and IOCP emulate io_uring |
 | [DRIVER_PROOFS.md](DRIVER_PROOFS.md) | What Frama-C/WP proves of `sys/common.c`, what it assumes, the vacuity and mutant checks behind each claim, and what is left; and the lock-free code (return stack, notify, io_uring's ring indices, IOCP's router epoch) model-checked with GenMC |
+| [IO_URING.md](IO_URING.md) | Every io_uring feature up to Linux 7.3, each used, measured and rejected, not tried or not applicable, with the numbers; and where ratio's HTTP time goes against tokio and monoio |
 | [C_DRIVERS.md](C_DRIVERS.md) | A survey of liburing, libuv, libxev, libevent, Seastar, nginx and others, against ratio's driver, and what it could borrow |
 
 ## Performance
