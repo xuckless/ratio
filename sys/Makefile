@@ -63,8 +63,10 @@ $(OUT)/libratio_driver.$(SO): $(OBJS)
 $(OUT)/driver_test: driver_test.c test_os.h $(SRCS) driver.h common.h | $(OUT)
 	$(CC) $(WARN) $(CFLAGS) -DRATIO_TEST_HOOKS -pthread driver_test.c $(SRCS) $(LIBS) -o $@
 
+# Twice: with the io_uring features the kernel has, and with all off, so each fallback runs too.
 test: $(OUT)/driver_test
 	$(OUT)/driver_test
+	RATIO_URING_OFF=msg_ring $(OUT)/driver_test
 
 # libFuzzer needs clang. Leak checks are off: close leaks in-flight ops' data by design.
 $(OUT)/driver_fuzz: driver_fuzz.c test_os.h $(FUZZ_MAIN) $(SRCS) driver.h common.h | $(OUT)

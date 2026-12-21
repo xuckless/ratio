@@ -35,7 +35,7 @@ grep '// iocp.c: ' "$here/routing.c" | sed 's#^ *// iocp.c: ##' | while IFS= rea
 done || failed=1
 
 only=${GENMC_ONLY:-}
-for h in returns notify ring routing; do
+for h in returns notify ring wake routing; do
     [ -z "$only" ] || [ "$only" = "$h" ] || continue
     result=$(check $h "$here" "$sys")
     printf '%-8s %-40s %s\n' "$h" "$([ $h = routing ] && echo '(the model)' || echo '(the real code)')" "$result"
@@ -74,6 +74,9 @@ mutant ring uring.c 's/(d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_
 mutant ring uring.c 's/__atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE)/__atomic_load_n(d->cq_tail, __ATOMIC_RELAXED)/' "cq_tail load relaxed"
 mutant ring uring.c 's/__atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE)/__atomic_store_n(d->cq_head, head, __ATOMIC_RELAXED)/' "cq_head store relaxed"
 mutant ring uring.c 's/return d->sq_entries - (d->sq_local_tail/return d->sq_entries + 1 - (d->sq_local_tail/' "one SQE more than is free"
+mutant wake uring.c 's/\[WAKE_POSTED\] = WAKE_OWED,/[WAKE_POSTED] = WAKE_POSTED,/' "a skipped notify owes nothing"
+mutant wake uring.c 's/int rest = submit(d, d->rewake ? 0 : min_complete,/int rest = submit(d, min_complete,/' "wait ignores the owed wake"
+mutant wake uring.c 's/if (was != WAKE_NONE) return 0;/if (0) return 0;/' "every notify posts"
 mutant routing routing.c '0,/^ *__atomic_add_fetch(&routing/{/^ *__atomic_add_fetch(&routing/s/__ATOMIC_SEQ_CST/__ATOMIC_RELAXED/;}' "odd (batch start) add relaxed"
 mutant routing routing.c 's/__atomic_store_n(&ports\[0\], NULL, __ATOMIC_SEQ_CST);/__atomic_store_n(\&ports[0], NULL, __ATOMIC_RELEASE);/' "close's NULL store release"
 mutant routing routing.c 's/    while (batch % 2 \&\& /    while (0 \&\& /' "close doesn't wait out the batch"

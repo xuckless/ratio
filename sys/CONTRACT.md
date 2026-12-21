@@ -194,7 +194,7 @@ Racing close: a give-back that lands before the close is freed by it, and one af
 | User | push accepts | Why |
 |---|---|---|
 | 0 (`UNWATCHED`) | ops without data only; with data, -EINVAL | Callers give user 0 to ops nobody waits for (ratio's cancels). Its data would hold slot 0 against the op keyed there (f543464). |
-| `UINT64_MAX` | nothing: -EINVAL | The driver's own notify completion. [uring]: the user of the eventfd read; reap swallows it. |
+| `UINT64_MAX` | nothing: -EINVAL | The driver's own notify completion. [uring]: the user of the eventfd read and of a MSG_RING notify (result 0); reap swallows both. |
 | low 32 bits = 2^31 + n, n < `RATIO_MAX_HELD` | nothing: -EINVAL | [uring]: the user an op with data has in the kernel ("tagged", bit 31 set), so its own completion is told from another op's with the same user. |
 | low 32 bits ≥ `RATIO_MAX_HELD` (2^20), otherwise | ops without data only; with data, -EINVAL | Held data is indexed by the low 32 bits. |
 | any other | any op | |
@@ -392,7 +392,7 @@ Owner only, all four (`ratio_buf_return` excepted: any thread); the states are [
 
 ### `int ratio_driver_notify(int64_t driver)`
 
-Any thread. Ends the owner's current or next `wait` ([`wait`](#int-ratio_driver_waitint64_t-driver-uint32_t-min_complete)). Returns 0 on a live handle (also when a wake is already pending), or -EBADF once closed, stale or made up. Never blocks on the owner. [uring]: an 8-byte write to the driver's eventfd, under the table lock; the driver keeps one read of it in the ring, re-armed by `wait` after each wake. [kqueue]: `NOTE_TRIGGER` on the kqueue's `EVFILT_USER`, under the table lock.
+Any thread. Ends the owner's current or next `wait` ([`wait`](#int-ratio_driver_waitint64_t-driver-uint32_t-min_complete)). Returns 0 on a live handle (also when a wake is already pending), or -EBADF once closed, stale or made up. Never blocks on the owner. [uring]: under the table lock, a MSG_RING into the driver's ring (`IORING_REGISTER_SEND_MSG_RING`, Linux 6.13): a CQE of the notify's user, result 0, that `reap` swallows. Notifies coalesce: one that finds such a CQE posted and not yet reaped posts none, and the reap that takes the posted one makes the next `wait` not block, so it isn't lost (`sys/proof/genmc/wake.c`). A kernel that refuses MSG_RING gets the eventfd from then on: an 8-byte write, whose one read the driver keeps in the ring, re-armed by `wait` after each wake. `RATIO_URING_OFF=msg_ring` in the environment at open forces the eventfd (docs/IO_URING.md). [kqueue]: `NOTE_TRIGGER` on the kqueue's `EVFILT_USER`, under the table lock.
 
 ### Socket helpers
 

@@ -1913,6 +1913,7 @@ static void file_rejects(int64_t d) {
 #ifdef RATIO_TEST_HOOKS
 #include <sys/wait.h>
 extern int ratio_test_no_min_wait, ratio_test_probe_fails;
+int64_t ratio_test_uring_features(int64_t handle);
 void ratio_test_unchoose(void);
 
 // A kernel short of an opcode the driver needs (the probe at open, made to fail by a test hook):
@@ -1991,6 +1992,7 @@ static void uring_only(void) {
     struct io_uring_params params = {0};
     int ring = (int)syscall(__NR_io_uring_setup, 2, &params);
     int min_wait = ring >= 0 && (params.features & IORING_FEAT_MIN_TIMEOUT);
+    int msg_ring = ring >= 0 && (params.features & IORING_FEAT_RW_ATTR);
     if (ring >= 0) close(ring);
     static const struct gather kernel[] = {
         {"wait_min gathers past the first", {2, 10}, 0, 8, 30000, MS(5000), 2, 25000, 400000},
@@ -2008,6 +2010,43 @@ static void uring_only(void) {
     gathers(d, fallback, 1);
     ratio_driver_close(d);
     probe_falls_back();
+    // RATIO_URING_OFF's whole names turn features off (bits: msg_ring 1), each at open; a
+    // notify the kernel refuses turns msg_ring off then. In a child, whose env this can change.
+    static const struct {
+        const char *name, *off;
+        int64_t features;
+    } features[] = {
+        {"every feature by default", NULL, 1},
+        {"msg_ring off", "msg_ring", 0},
+        {"in a list", "x,msg_ring,y", 0},
+        {"only whole names", "msg_ringx,msg,xmsg_ring", 1},
+        {"an empty list", "", 1},
+    };
+    for (size_t i = 0; i < sizeof features / sizeof *features; i++) {
+        pid_t child = fork();
+        if (child == 0) {
+            if (features[i].off) setenv("RATIO_URING_OFF", features[i].off, 1);
+            else unsetenv("RATIO_URING_OFF");
+            int64_t f = ratio_driver_open(8);
+            CHECK(features[i].name, ratio_test_uring_features(f), features[i].features);
+            struct call nop = {.op = {.opcode = RATIO_NOP}};
+            int32_t result = 1, taken;
+            run(f, &nop, 1, &result, &taken);
+            CHECK(features[i].name, result, 0);
+            // A notify ends a wait either way, and keeps msg_ring where the kernel sends it
+            // (6.13; IORING_FEAT_RW_ATTR, 6.14, marks it).
+            CHECK(features[i].name, ratio_driver_notify(f), 0);
+            CHECK(features[i].name, ratio_driver_wait(f, 1) >= 0, 1);
+            struct ratio_done none[4];
+            CHECK(features[i].name, ratio_driver_reap(f, none, 4), 0);
+            CHECK(features[i].name, ratio_test_uring_features(f), features[i].features & (msg_ring ? 1 : 0));
+            CHECK(features[i].name, ratio_driver_close(f), 0);
+            _exit(failures != 0);
+        }
+        int status = 1;
+        waitpid(child, &status, 0);
+        CHECK(features[i].name, WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+    }
 #else
     (void)fallback;
 #endif

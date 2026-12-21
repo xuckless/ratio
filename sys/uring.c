@@ -89,6 +89,24 @@ static const uint32_t SETUP_FLAGS[] = {
     0,
 };
 
+// The io_uring features the driver takes where the kernel has them, each with its own fallback
+// and none visible through the ABI. RATIO_URING_OFF, a comma-separated list of their names,
+// turns any off, to measure it (docs/IO_URING.md has each one's numbers, and the features
+// measured and left out). A new feature is a row here and a bit in `features`.
+enum feature { MSG_RING, FEATURES };
+static const char *const FEATURE_NAMES[FEATURES] = {
+    // notify posts a CQE (IORING_REGISTER_SEND_MSG_RING, 6.13) instead of writing the eventfd,
+    // whose READ the next wait then arms again: −27% CPU per cross-thread wake
+    [MSG_RING] = "msg_ring",
+};
+#define HAS(d, f) ((d)->features & (1u << (f)))
+
+// A MSG_RING notify's state: none posted; one posted and not yet reaped; and that, with a
+// later notify skipped, which the reap owes a wake. notify moves it under `table_lock`, reap
+// back to NONE; NEXT_WAKE is notify's move. Coalesced, so notifies can't pile CQEs up.
+enum wake { WAKE_NONE, WAKE_POSTED, WAKE_OWED };
+static const uint8_t NEXT_WAKE[] = {[WAKE_NONE] = WAKE_POSTED, [WAKE_POSTED] = WAKE_OWED, [WAKE_OWED] = WAKE_OWED};
+
 const int ZC_COPIES = 0;
 
 // The driver's own fds, in shared.fds: the ring and the notify eventfd.
@@ -96,6 +114,9 @@ enum { RING, EVENT };
 
 struct ratio_driver {
     struct shared shared;
+    uint32_t features; // 1 << enum feature, for each in use
+    uint8_t wake;   // enum wake, atomic
+    int rewake;     // the owner's: a skipped notify's wake is owed to the next wait
     // Whether the kernel has min_wait_usec (IORING_FEAT_MIN_TIMEOUT, 6.12): else wait_min ends
     // at the first completion, which its contract allows.
     int min_wait;
@@ -143,6 +164,10 @@ int ratio_test_probe_fails = 0;
 #define NO_MIN_WAIT() 0
 #define PROBE_FAILS() 0
 #endif
+// The features a driver of the calling thread's took (1 << enum feature each), or -EBADF.
+#ifdef RATIO_TEST_HOOKS
+int64_t ratio_test_uring_features(int64_t handle);
+#endif
 // Unmaps and closes what open made.
 void backend_close(struct shared *shared) {
     struct ratio_driver *d = (struct ratio_driver *)shared;
@@ -154,6 +179,13 @@ void backend_close(struct shared *shared) {
 }
 
 struct shared *backend_open(uint32_t entries, int *err) {
+    const char *off = getenv("RATIO_URING_OFF");
+    uint32_t on = (1u << FEATURES) - 1;
+    for (uint32_t f = 0; off && f < FEATURES; f++) {
+        size_t n = strlen(FEATURE_NAMES[f]);
+        for (const char *at = off; (at = strstr(at, FEATURE_NAMES[f])); at += n)
+            if ((at == off || at[-1] == ',') && (at[n] == ',' || !at[n])) on &= ~(1u << f);
+    }
     struct io_uring_params params;
     int fd = -RATIO_EINVAL;
     for (size_t i = 0; i < sizeof SETUP_FLAGS / sizeof *SETUP_FLAGS && fd == -RATIO_EINVAL; i++) {
@@ -185,6 +217,7 @@ struct shared *backend_open(uint32_t entries, int *err) {
         return NULL;
     }
     d->shared.fds[RING] = fd;
+    d->features = on;
     d->min_wait = (params.features & IORING_FEAT_MIN_TIMEOUT) && !NO_MIN_WAIT();
     size_t sq_size = params.sq_off.array + params.sq_entries * sizeof(uint32_t);
     size_t cq_size = params.cq_off.cqes + params.cq_entries * sizeof(struct io_uring_cqe);
@@ -216,10 +249,31 @@ struct shared *backend_open(uint32_t entries, int *err) {
     return &d->shared;
 }
 
-int backend_notify(struct shared *d) {
+#ifdef RATIO_TEST_HOOKS
+int64_t ratio_test_uring_features(int64_t handle) {
+    struct ratio_driver *d = (struct ratio_driver *)owned(handle);
+    return d ? (int64_t)d->features : -RATIO_EBADF;
+}
+#endif
+
+int backend_notify(struct shared *shared) {
+    struct ratio_driver *d = (struct ratio_driver *)shared;
+    // MSG_RING: a CQE of user NOTIFY_USER and result 0, which the eventfd's READ never gives,
+    // unless one is posted and not reaped yet. A kernel that refuses it gets the eventfd from
+    // then on, whose READ every wait keeps armed.
+    if (HAS(d, MSG_RING)) {
+        uint8_t was = __atomic_load_n(&d->wake, __ATOMIC_ACQUIRE);
+        while (!__atomic_compare_exchange_n(&d->wake, &was, NEXT_WAKE[was], 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        if (was != WAKE_NONE) return 0;
+        struct io_uring_sqe msg = {.opcode = IORING_OP_MSG_RING, .fd = d->shared.fds[RING], .addr = IORING_MSG_DATA, .off = NOTIFY_USER};
+        if (syscall(__NR_io_uring_register, -1, IORING_REGISTER_SEND_MSG_RING, &msg, 1) >= 0) return 0;
+        // No CQE was posted, so nothing reaps one: notifies under `table_lock` are the only movers.
+        __atomic_store_n(&d->wake, WAKE_NONE, __ATOMIC_RELEASE);
+        d->features &= ~(1u << MSG_RING);
+    }
     uint64_t one = 1;
     // EAGAIN means the counter is already non-zero: a wake is pending anyway.
-    return write(d->fds[EVENT], &one, sizeof one) < 0 && errno != EAGAIN ? -errno : 0;
+    return write(d->shared.fds[EVENT], &one, sizeof one) < 0 && errno != EAGAIN ? -errno : 0;
 }
 
 // How many SQEs are free.
@@ -349,7 +403,9 @@ int ratio_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
         d->sq_local_tail++;
         d->notify_armed = 1;
     }
-    int rest = submit(d, min_complete, min_usec, max_ns);
+    // A notify the last reap owed (WAKE_OWED) ends this wait at once.
+    int rest = submit(d, d->rewake ? 0 : min_complete, min_usec, max_ns);
+    d->rewake = 0;
     return rest < 0 ? rest : first + rest;
 }
 
@@ -378,8 +434,13 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
     size_t n = 0;
     for (; head != tail && n < cap && n < INT32_MAX; head++) {
         struct io_uring_cqe *cqe = &d->cqes[head & d->cq_mask];
-        if (cqe->user_data == NOTIFY_USER) {
+        // The eventfd's READ (8 bytes, or an error), or a MSG_RING notify (0).
+        if (cqe->user_data == NOTIFY_USER && cqe->res != 0) {
             d->notify_armed = 0;
+            continue;
+        }
+        if (cqe->user_data == NOTIFY_USER) {
+            d->rewake |= __atomic_exchange_n(&d->wake, WAKE_NONE, __ATOMIC_ACQ_REL) == WAKE_OWED;
             continue;
         }
         if (cqe->user_data == CUT_USER) continue;
