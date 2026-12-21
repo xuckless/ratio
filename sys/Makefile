@@ -84,13 +84,13 @@ fuzz: $(OUT)/driver_fuzz
 # trusted (docs/DRIVER_PROOFS.md names each part and why).
 PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned driver_fd held_of lent_of arrived \
 	release reaped ratio_driver_notify ratio_buf_bytes ratio_driver_take ratio_driver_take_msg take_held pooled unpool \
-	unlend ratio_buf_free lend lend_out \
+	unlend ratio_buf_free lend lend_out ratio_driver_take_buf ratio_driver_take_buf_msg \
 	check_opcode check_user check_len check_path check_flags push hold
 # These move structs in and out of bytes, which WP's Typed model refuses: they are proved in its
 # Bytes model, on the same contracts.
 PROVE_BYTES_FCT := check_addr fill write_msg
 # These have goals Alt-Ergo proves only split, one per path and conjunct (-wp-split).
-PROVE_SPLIT_FCT := enqueue free_lent ratio_buf_alloc
+PROVE_SPLIT_FCT := enqueue free_lent ratio_buf_alloc take_buf_held
 comma := ,
 list = $(subst $(eval) ,$(comma),$(strip $(1)))
 # -wp-alias-vars=table keeps the handle table in WP's heap. Kept as a plain logic value, as WP

@@ -12,7 +12,7 @@ held_user	held_of	killed	 && d->held[index].user == user ?	 ?
 held_bound	held_of	killed	index < d->held_cap &&	index <= d->held_cap &&
 held_free	held_of	killed	 && d->held[index].bytes &&	 &&
 release_phase	release	killed	.phase = LENT;	.phase = UNLENT;
-release_class	release	killed	unpool(d, bytes, held->class)	unpool(d, bytes, class_of(held->len))
+release_class	take_held	killed	unpool(d, own, held->class)	unpool(d, own, class_of(held->len))
 reaped_phase	reaped	killed	held->phase = FREED;	held->phase = IN_OS;
 reaped_result	reaped	killed	held->result = result;	held->result = result + 1;
 arrived_cap	arrived	killed	return n < held->len ? n : held->len;	return n;
@@ -58,7 +58,7 @@ unpool_class	unpool	killed	d->spare[k * SPARES + d->spares[k]++] = bytes;	d->spa
 enqueue_class	split:enqueue	killed	unsigned k = class_of(size + msg);	unsigned k = class_of(size);
 take_arrived	take_held	killed	size_t n = out_len < arrived(held) ? out_len : arrived(held);	size_t n = out_len < held->len ? out_len : held->len;
 take_head	take_held	killed	copy_bytes(out, held->bytes + held->msg, n);	copy_bytes(out, held->bytes, n);
-take_release	take_held	killed	    release(d, held);\n    return out ? (int)n : 0;	    return out ? (int)n : 0;
+take_release	take_held	killed	    uint8_t *own = release(d, held);\n    if (own) unpool(d, own, held->class);\n	
 take_busy	take_held	killed	    if (held->phase != FREED) return -RATIO_EBUSY;\n    //@ assert held_ok	    //@ assert held_ok
 write_msg_room	bytes:write_msg	killed	if (!msg || !size || msg_len < size) return;	if (!msg || !size) return;
 free_busy	split:free_lent	killed	    if (held && held->phase != FREED) return -RATIO_EBUSY;\n	
@@ -75,3 +75,13 @@ lend_out_ptr	lend_out	killed	*ptr = d->lent[index].bytes;	*ptr = d->lent[d->lent
 buf_alloc_room	split:ratio_buf_alloc	killed	    if (lent_room(d)) {\n	    if (0) {\n
 buf_alloc_len	split:ratio_buf_alloc	killed	if (len > RATIO_MAX_DATA || !id || !ptr) return -RATIO_EINVAL;	if (!id || !ptr) return -RATIO_EINVAL;
 release_frame	release	killed	    held->bytes = NULL;\n	    held->bytes = NULL;\n    d->held[0].bytes = NULL;\n
+release_own	release	killed	return held->lent ? NULL : bytes;	return bytes;
+lend_out_size	lend_out	killed	if (size) *size = d->lent[index].size;	if (size) *size = d->lent[index].size + 1;
+take_buf_busy	split:take_buf_held	killed	    if (held->phase != FREED) return -RATIO_EBUSY;\n    // Only plain	    // Only plain
+take_buf_plain	split:take_buf_held	killed	    if (!KINDS[OPCODES[held->opcode].data].plain) return -RATIO_EINVAL;\n	\n
+take_buf_room	split:take_buf_held	killed	if (!held->lent && lent_room(d)) return -RATIO_ENOMEM;	if (0) return -RATIO_ENOMEM;
+take_buf_release	split:take_buf_held	killed	    uint8_t *own = release(d, held);\n    uint32_t index	    uint8_t *own = held->lent ? NULL : held->bytes;\n    uint32_t index
+take_buf_index	split:take_buf_held	killed	: held->lent - 1;	: held->lent;
+take_buf_arrived	split:take_buf_held	killed	int n = (int)arrived(held);	int n = (int)held->len;
+take_buf_len	split:take_buf_held	killed	lend(d, own, held->len, held->class)	lend(d, own, held->len / 2, held->class)
+take_buf_msg_null	ratio_driver_take_buf_msg	killed	if (!id || !ptr || !size) return -RATIO_EINVAL;	if (!id || !ptr) return -RATIO_EINVAL;

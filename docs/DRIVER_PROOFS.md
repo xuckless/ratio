@@ -47,7 +47,7 @@ and none proves `\false` at its entry (below).
 | `ratio_driver_take` | What `ratio_driver_take_msg`'s contract gives (trusted, below), with no message: on success the op's completion had been reaped (FREED: the kernel is done with its bytes), its slot is free afterwards, and at most `out_len` bytes were written. |
 | `held_of` | The slot of op `user` exactly when one holds it: index in range, bytes present and all 64 bits of the user equal, so a stale user with the same low bits misses. |
 | `lent_of` | The lent entry of `id` exactly when the id's index, driver slot and serial are all that entry's: an id of another driver, an old serial or a free entry gives NULL. |
-| `release` | Frees a held slot: its lent buffer goes back to LENT, or the driver's own buffer back to the pool. Nothing else changes, and the invariant holds after. |
+| `release` | Frees a held slot: its lent buffer goes back to LENT, or the driver's own buffer back to the pool (since stage 3, back to its caller). Nothing else changes, and the invariant holds after. |
 | `reaped` | Marks the op FREED with its result and flags, touching only those three fields of its own slot. |
 | `arrived` | The bytes an op's call wrote: at most its buffer, 0 for an input op or an error. |
 | `ratio_buf_bytes` | The pointer is never NULL; a lease with a pointer gives that pointer and its size, anything else length 0. This is the C half of the `lent_bytes` axiom in `src/sys.rt`. |
@@ -127,8 +127,9 @@ and every buffer the pool gives out is a whole `malloc` block whose length names
 | `pooled` | Keeps `SHARED_OK`; gives NULL or a block of class k outside the driver's struct and tables. |
 | `unpool` | Takes only a block of class k outside the driver's struct and tables, and keeps `SHARED_OK`: kept on the stack while it has room and the pool is under `SPARE_BYTES`, else freed. |
 
-`release` gives its bytes back as the class its slot recorded, so the stage 0 mutant `release_class`, which gave them
-back as `class_of(len)` without the head, is killed now: that class's blocks are smaller.
+The pool takes a slot's bytes back as the class the slot recorded (`release`, and since stage 3 `take_held`), so the
+stage 0 mutant `release_class`, which gave them back as `class_of(len)` without the head, is killed now: that class's
+blocks are smaller.
 
 ### Take
 
@@ -145,21 +146,22 @@ back as `class_of(len)` without the head, is killed now: that class's blocks are
 
 ## Stage 3: freeing a lent buffer
 
-**36 functions, 2093 goals, Alt-Ergo only**: 682 in the Typed model, 125 in the Bytes model, 1283 split (`enqueue`,
-`free_lent` and `ratio_buf_alloc`) and 3 lemmas. All prove at a 20 s timeout, the slowest in 15 s (`hold`'s assert 6); none proves
-`\false` at its entry.
+**39 functions, 2305 goals, Alt-Ergo only**: 725 in the Typed model, 125 in the Bytes model, 1452 split (`enqueue`,
+`free_lent`, `ratio_buf_alloc` and `take_buf_held`) and 3 lemmas. All prove at a 20 s timeout, the slowest in 16.1 s
+(`take_held`'s first ensures); none proves `\false` at its entry.
 
 A lent buffer's entry moves through UNLENT, LENT and HELD (CONTRACT.md §6). Each row below is one transition, and the
 function that makes it; a row is proved when that function's contract is. Stage 3 proves the free rows: a buffer the
-OS still has is never freed. It also proves `ratio_buf_alloc`'s half of row 1: a new buffer's id names it (`lends`),
-under the driver's next serial.
+OS still has is never freed. It also proves row 1: a new buffer's id names it (`lends`), under the driver's next
+serial, whether `ratio_buf_alloc` made it or `take_buf` lent an op's own bytes; and row 4: `take_buf` gives a reaped
+op's lent buffer back LENT under the id it had.
 
 | Row | From | Event | To | Function | Proved |
 |---|---|---|---|---|---|
-| 1 | UNLENT | `ratio_buf_alloc`, or `take_buf` of the driver's own bytes | LENT, under the next serial | `lend`, `lend_out`, `ratio_buf_alloc` | stage 3 (`ratio_buf_alloc`); `take_buf`'s is row 4's |
+| 1 | UNLENT | `ratio_buf_alloc`, or `take_buf` of the driver's own bytes | LENT, under the next serial | `lend`, `lend_out`, `ratio_buf_alloc`, `take_buf_held` | stage 3 |
 | 2 | LENT | `push_buf` | HELD by the op | `hold` | stage 1 |
 | 3 | HELD, its op reaped | `take` | LENT | `release` | stage 0 |
-| 4 | HELD, its op reaped | `take_buf` | LENT | `ratio_driver_take_buf_msg` | no |
+| 4 | HELD, its op reaped | `take_buf` | LENT, the same id | `take_buf_held` (`release`, `lend_out`) | stage 3 |
 | 5 | LENT | `ratio_buf_free` | UNLENT, its block back to the pool | `free_lent`, `unlend`, `unpool` | stage 3 |
 | 6 | HELD, its op reaped | `ratio_buf_free` | UNLENT, the op's slot freed first (row 3) | `free_lent` | stage 3 |
 | 7 | HELD, the OS has it | `ratio_buf_free` | HELD, -EBUSY, nothing changed | `free_lent` | stage 3 |
@@ -172,8 +174,12 @@ under the driver's next serial.
 | `free_lent` | -ENOENT exactly when `id` names no lent buffer of the driver (`lends`), -EBUSY exactly when it does and its op's slot is not FREED (`busy`), else 0 with the entry UNLENT at the head of the free list. Keeps `SHARED_OK`, and every held slot that still holds is as it was. |
 | `unlend` | A LENT entry back on the free list, UNLENT, no other entry changed; keeps `SHARED_OK` (no held slot names a LENT entry, by the links). |
 | `ratio_buf_free` | The same through a live handle, -EBADF for a dead one; on -EBUSY the buffer is still HELD by an op the OS has. |
-| `lend` | The free list's head, UNLENT before, is LENT after, with the bytes, size and class given and the next serial (`old % LENT_SERIALS + 1`), so `lends` holds of its id; no other entry changes. Keeps `SHARED_OK`. |
-| `lend_out` | Writes a lent entry's id, `lent_id(serial, slot, index)`, and its bytes into the caller's memory, nothing else; keeps `SHARED_OK`. |
+| `lend` | The free list's head, UNLENT before, is LENT after, with the bytes, size and class given and the next serial (`old % LENT_SERIALS + 1`), so `lends` holds of its id; no other entry changes, nor any held slot. Keeps `SHARED_OK`. |
+| `lend_out` | Writes a lent entry's id, `lent_id(serial, slot, index)`, its bytes and, unless `size` is NULL (alloc's), its size into the caller's memory, nothing else; keeps `SHARED_OK` and states its frame. |
+| `release` | Now also gives the driver's own bytes back to its caller, a whole block of the slot's class that no table holds any more, and NULL for a lent buffer: `take_held` puts them in the pool, `take_buf_held` lends them. |
+| `take_buf_held` (split) | -ENOENT exactly when no slot holds `user`, -EBUSY exactly when the OS still has its bytes, -EINVAL exactly when they aren't plain (`plain`, KINDS' column), -ENOMEM only for the driver's own bytes with the lent table full; else what arrived (`arrived_of`, as take counts it), with the slot free and the id naming a LENT entry (`lends`) whose bytes are `*ptr` and size `*size`. A lent buffer keeps its id; the driver's own bytes are lent under the next serial, `*ptr` their old address and `*size` the op's length. Keeps `SHARED_OK`, the table's entry for the driver and every held slot that still holds. |
+| `ratio_driver_take_buf_msg` | The same through a live handle, -EBADF for a dead one, -EINVAL (after -EBADF) for a NULL `id`, `ptr` or `size`. The ENOENT, EBUSY, EINVAL and ENOMEM clauses hold of the state before the call; the same-id clause is left to `take_buf_held`, as the returns drained first may change lent entries under `take_returns`' trusted contract. |
+| `ratio_driver_take_buf` | `take_buf_msg` with no message: -EBADF for a dead handle, -EINVAL for a NULL out-parameter, and the invariant. |
 | `ratio_buf_alloc` (split) | -EBADF for a dead handle; -EINVAL, unless -EBADF, for a length over `RATIO_MAX_DATA` or a NULL `id` or `ptr`; else 0 or -ENOMEM. On 0 the id is new: it names a LENT entry (`lends`) under the next serial, whose bytes are `*ptr` and size `len`. Keeps `SHARED_OK` for a live handle. |
 
 `lend` relies on the free list's head being UNLENT, which `SHARED_OK` now says (`free_head`). The rest of the list is
@@ -185,12 +191,17 @@ head, and ends the list there if not: a check that never fails, which the proof 
 The lent table grows in `lent_room`, trusted as `held_slot` is: `realloc` is outside WP. `ratio_buf_alloc` makes room
 before it takes a block from the pool, so a failed growth costs no block.
 
+`take_buf_held` frees the op's slot (`release`) before it lends the slot's own bytes (`lend`): between the two the block
+is in no table, only in a local, so no step of take_buf puts one block in two places. The old code lent the bytes
+first and cleared the slot after. That ordering matters because `SHARED_OK` couldn't catch a block in two places
+([What is left](#what-is-left), 2).
+
 ## How the proofs were checked
 
 A proof can pass for the wrong reason. Each claim above passed three checks:
 
-1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 36
-   must fail, and do (0 of 36 proved). A proved probe would mean that function's requires are contradictory under
+1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 39
+   must fail, and do (0 of 39 proved). A proved probe would mean that function's requires are contradictory under
    WP's memory model, and its proofs empty. One was: kept as a plain value, as WP keeps a global whose address C
    never takes, the handle table made every live driver contradictory, and `owned` without its generation check
    still "proved". `-wp-alias-vars=table` fixed it (ISSUES.md, "Proof tool issues", 2).
@@ -199,7 +210,7 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
 3. **Behaviour.** No refactor below changes what the driver does: `make -C sys test`, the fuzzer (150 s each on
    io_uring and on epoll, ASan and UBSan) and `bazel test //:driver_test //:ratio_test` pass.
 
-76 mutants, the rows of `sys/proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 14). All are
+86 mutants, the rows of `sys/proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 24). All are
 killed; one is equivalent, explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
 clause at the point it must hold, so its failing is the clause's.
 
@@ -256,7 +267,7 @@ clause at the point it must hold, so its failing is the clause's.
 | `hold_phase` | `hold` | leave the lent buffer LENT | an assert (29/30) |
 | `hold_user` | `hold` | record user 0 on the lent buffer | an assert (29/30) |
 | `class_small` | `class_of` | `len < 32` for `len <= 32` | rejected (12/14), but **equivalent**: at 32 the clz path gives class 0 too. WP rejects it only because the clz contract's second special case starts at 64. |
-| `release_class` | `release` | give a buffer back as `class_of(len)`, without its head, not its recorded class | `unpool`'s requires (54/55) |
+| `release_class` | `take_held` | give a buffer back as `class_of(len)`, without its head, not its recorded class | `unpool`'s requires (57/58) |
 | `pooled_class` | `pooled` | pop class k - 1's stack | ensures (27/28) |
 | `pooled_size` | `pooled` | `malloc` half the class's size | ensures (25/26) |
 | `unpool_full` | `unpool` | drop the stack's `SPARES` check | an index bound, asserts, assigns, ensures (24/28) |
@@ -264,7 +275,7 @@ clause at the point it must hold, so its failing is the clause's.
 | `enqueue_class` | `enqueue` | the class of the payload alone, without the head | an assert, `hold`'s requires restated (941/942) |
 | `take_arrived` | `take_held` | copy up to the held length, not what arrived | assigns, ensures (43/46) |
 | `take_head` | `take_held` | copy from the head, not the payload | the copy's assert (46/47) |
-| `take_release` | `take_held` | keep the slot after the take | ensures (43/44) |
+| `take_release` | `take_held` | keep the slot after the take | ensures (44/45) |
 | `take_busy` | `take_held` | take an op the OS still has | assigns, ensures (42/46) |
 | `write_msg_room` | `write_msg` | write the report whatever `msg_len` | assigns, `memcpy`'s requires (29/31) |
 | `free_busy` | `free_lent` | free a buffer the OS still has | the EBUSY ensures, a frame assert (136/138) |
@@ -281,6 +292,16 @@ clause at the point it must hold, so its failing is the clause's.
 | `buf_alloc_room` | `ratio_buf_alloc` | skip the lent table's growth | an assert (59/60) |
 | `buf_alloc_len` | `ratio_buf_alloc` | drop the length check | `class_of`'s requires, the EINVAL ensures (61/63) |
 | `release_frame` | `release` | also clear slot 0 | an assert, assigns (53/56) |
+| `release_own` | `release` | give a lent buffer's bytes back as the driver's own | ensures (45/46) |
+| `lend_out_size` | `lend_out` | write a size one too large | ensures (28/29) |
+| `take_buf_busy` | `take_buf_held` | take_buf an op the OS still has | the EBUSY and EINVAL ensures (153/158) |
+| `take_buf_plain` | `take_buf_held` | lend any kind of bytes | an assert (`msg` 0), the EINVAL ensures (152/156) |
+| `take_buf_room` | `take_buf_held` | skip the lent table's growth | an assert, `lend`'s requires restated (99/100) |
+| `take_buf_release` | `take_buf_held` | lend the slot's bytes and keep the slot | asserts (255/257) |
+| `take_buf_index` | `take_buf_held` | give a lent buffer's next entry | an assert, the same-id ensures (169/171) |
+| `take_buf_arrived` | `take_buf_held` | count the held length, not what arrived | the count's assert (169/171) |
+| `take_buf_len` | `take_buf_held` | lend the driver's bytes at half their length | the size ensures (170/171) |
+| `take_buf_msg_null` | `ratio_driver_take_buf_msg` | drop the NULL `size` check | `take_buf_held`'s requires (17/19) |
 
 A first `len_tail`, `data_len + 1 < tail` for `data_len < tail`, still proved: the tail check is redundant, as data
 shorter than its tail wraps the payload's length past `RATIO_MAX_DATA`, which the next check refuses. The check stays,
@@ -300,7 +321,7 @@ Each assumption is written in the code next to what it covers.
 | `memcpy` copies `n` bytes of `uint8_t` | `copy_bytes` in `common.c`, under `__FRAMAC__` | libc's contract is over `char`, which the Typed model keeps apart from `uint8_t`. Only take's copy goes through it. |
 | `malloc` gives NULL or a new block of the length asked, at offset 0 and none of the driver's struct or tables; `free` takes a block at offset 0 | `new_block` and `free_block` in `common.c`, under `__FRAMAC__` | WP doesn't model allocation (`\fresh`, `\freeable`). Only the pool's two calls go through them. |
 | `held_slot` keeps `SHARED_OK` and gives the slot of the user's low 32 bits, or NULL | contract in `common.c` | It grows the held table with `realloc`, which WP doesn't follow. |
-| `lent_room` keeps `SHARED_OK` and gives 0 exactly when the free list has an entry, else -ENOMEM; the cap only grows, the old entries stay as they were, and memory apart from the old table is apart from the new one | contract in `common.c` | It grows the lent table with `realloc`, which WP doesn't follow. The last clause says the new table is new memory: a caller's pointers stay apart from it. |
+| `lent_room` keeps `SHARED_OK` and gives 0 exactly when the free list has an entry, else -ENOMEM; the cap only grows, the old entries stay as they were, and memory apart from the old table is apart from the new one | contract in `common.c` | It grows the lent table with `realloc`, which WP doesn't follow. The last clauses say the new table is new memory: a caller's pointers (`id`, `ptr`, `size`) and bytes (take_buf's `msg`, added in stage 3) stay apart from it. |
 | `backend_room` changes nothing and gives 0, -EBUSY or -ENOMEM; `backend_queue` keeps `SHARED_OK`, writing only the op's `op` field and its held bytes | `common.c`, under `__FRAMAC__` | Each backend's own queue, which common.c doesn't model. |
 | `to_sockaddr` refuses exactly a family that is none of INET, INET6, UNIX (-EAFNOSUPPORT) and a Unix path over `UNIX_PATH` (-EINVAL), and gives 1 ..= 128 bytes; `to_control` gives 0, -EOPNOTSUPP or -EINVAL and at most 240 bytes | contracts in `common.h` | `socket.c`, step 2 below, which needs the OS's sockaddr structs. |
 | `memcpy` copies bytes into a struct | Frama-C's libc | Which struct a run of bytes is lies outside both models: `push`'s address checks are proved over the copy. |
@@ -351,6 +372,14 @@ None changes behaviour (point 3 above).
 - **`release` states the lent-link bound first**, before its writes, where the prover finds it in a smaller context,
   and its contract says that every other held slot in use is as it was: `assigns` implied it, but `free_lent`'s
   prover took 20 s to derive it there.
+- **take_buf_msg's work is `take_buf_held`** (stage 3), as take_msg's is `take_held`. It frees the op's slot with
+  `release` before it lends the bytes, where it lent them first and cleared the slot after, with
+  `*held = (struct held){0}`: NULL bytes already mean a free slot, and `hold` writes the whole slot when it is reused.
+  The same writes, in another order, and the same results.
+- **`release` gives the driver's own bytes back** instead of putting them in the pool: `take_held` calls `unpool`
+  on them, `take_buf_held` lends them. `free_lent` only releases lent buffers, so it gets NULL.
+- **`lend_out` writes the size too**, to `*size` unless it is NULL (`ratio_buf_alloc`'s caller passed the length
+  itself). A store into the caller's memory proves only in a small context; written in `take_buf_held`, it timed out.
 - **`SHARED_OK` is a macro of four conjuncts**, and `held_ok` and `lent_ok` are macros over each entry's value: the
   prover then has each part as a hypothesis of its own, and matches a write against the very term the invariant reads.
 
@@ -358,10 +387,23 @@ None changes behaviour (point 3 above).
 
 In the order it will be done:
 
-1. **The rest of the lent buffer's lifecycle** (stage 3's table, rows 4, 9 and 10): `take_buf`, and
-   `take_returns`' drain, now trusted, which frees each returned buffer through the proved `free_lent`.
-2. **`socket.c`'s bounds**: `to_sockaddr`, `from_sockaddr` and `from_control`, whose contracts are trusted today.
-3. **An Eva pass** over `common.c` and `socket.c` for run-time errors in the functions WP doesn't reach.
+1. **The rest of the lent buffer's lifecycle** (stage 3's table, rows 9 and 10): `take_returns`' drain, now trusted,
+   which frees each returned buffer through the proved `free_lent`, and close.
+2. **One owner per block.** `SHARED_OK` says each held slot's, lent entry's and spare's bytes are the driver's to
+   write and apart from its struct and tables (`buf_in`). It doesn't say they are apart from *each other*: nothing in
+   the invariant rules out one block in two held slots, in a held slot and a LENT entry, in two lent entries, or on
+   a spare stack and in a table. So the proofs show that each function keeps every block valid and every link
+   between slots and entries, but not that no block has two owners. That is a gap in every function's proof, not
+   take_buf's alone: `unpool` could push a block a lent entry still has, and its contract wouldn't object. By
+   reading the code: `pooled` gives a block that is in no table (a new one or a spare it pops), `release` and
+   `unlend` take one out of its table before `unpool` or `lend` puts it elsewhere, and `take_buf_held` frees the slot
+   before it lends its bytes (above), so no step puts a block in two places. Stating that as an invariant takes a
+   pairwise `\separated` over the held table, the lent table and the spare stacks, a quantifier over two indexes in
+   every goal; the whole-list invariants of stage 3 (`lend`, above), which quantify over one index, already made
+   goals of functions that never touch the list time out at 60 s. So it is not tried. A route that might fit is a
+   ghost owner per block, written by the few functions that move one, so each goal reads one owner, not every pair.
+3. **`socket.c`'s bounds**: `to_sockaddr`, `from_sockaddr` and `from_control`, whose contracts are trusted today.
+4. **An Eva pass** over `common.c` and `socket.c` for run-time errors in the functions WP doesn't reach.
 
 Not planned for WP: `uring.c`, `epoll.c`, `kqueue.c` and `iocp.c` talk to the kernel through structs that would need
 modelling first, and the concurrent parts are a model checker's (GenMC, [below](#concurrency-the-lock-free-code-under-genmc)), not WP's.
