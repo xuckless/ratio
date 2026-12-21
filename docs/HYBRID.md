@@ -16,7 +16,7 @@ shards, and a shard sends CPU-heavy steps to the pool with `spawn`.
 
 | | roaming task (`spawn`) | pinned task (`spawn_local`, `spawn_on`) |
 |---|---|---|
-| where it queues, woken on its own worker | the worker's run queue (a lock-free deque, "Run queue order"), and if the queue can spare it, a `wake_one` | the worker's `pinned` deque, a `RefCell` only its thread touches: no lock, no wake |
+| where it queues, woken on its own worker | the worker's run queue (`Mutex<VecDeque>`), and if the queue can spare it, a `wake_one` | the worker's `pinned` deque, a `RefCell` only its thread touches: no lock, no wake |
 | woken from another thread | the waker's worker's queue, or the injector | the home worker's inbox (a locked queue), and a notify only if that worker sleeps |
 | where it runs | any worker that steals it | only its home worker, proved |
 | its ops | on the ring of the worker that polls it | on its home's ring, so each completion is reaped by the worker that polls the task |
@@ -172,39 +172,49 @@ measured (p99 697 µs, p999 839) and costs 11–24% of throughput when nothing i
 every pinned design, the hybrid's shards included; and ratio still trails the Rust per-core runtimes per request,
 by the per-op costs of THROUGHPUT_NERFS #2, #3 and #25 (#32 and #33 are this design's own).
 
-## Run queue order
+## Run queue: the deque that lost
 
-Each worker's run queue is libratev's lock-free deque of ids (`ratev_deque`, `src/sys.rt` `Deque`), the ids naming
-slots of a per-worker table that holds the tasks (`src/runtime.rt` `RunQueue`); a full deque sends the task to the
-injector, and every call's outcome is a row of `lifecycle::deque_next`. Two orders were built on it and measured:
+Each worker's run queue is a `Mutex<VecDeque>` (THROUGHPUT_NERFS #24). libratev's lock-free deque (`ratev_deque`)
+took its place in 7706f00 and e51953b, was measured against it, and was taken out again. A deque holds only ids, so
+each task sat in a slot of a table beside it. It cost an axiom on the C imports, the table and an overflow path.
 
-- **A, newest first** (Chase–Lev as written, tokio's request): the owner pops the task it pushed last; thieves
-  steal the oldest. The task a run's ops woke at once is pushed last, so it runs next, with no bound.
-- **B, oldest first plus a front slot** (tokio's actual design, and ratio's order before the deque): owner and
-  thieves alike take the oldest (a steal, one CAS); the task a run's ops woke at once goes in a one-task slot only
-  its worker sees, at most `FRONT_RUNS` (4) runs in a row, as tokio's LIFO slot stops after 3.
+- **A, newest first** (7706f00, Chase–Lev as written) had the worse tail and spread: http idle p999 1441 µs against
+  875 for B at 8 workers (`bench/results-deque.csv`).
+- **B, oldest first plus a one-task front slot** (e51953b, tokio's design) was the better of the two. An improved B
+  took one slot lock per push, not two, woke once per steal, not once per stolen task, and used no slot for a push to
+  a full deque. It is what the tables below compare.
 
-`tpc.py bin 5` with a copy of its server table listing each variant in ws, tpc and hybrid mode (and the mutex
-queue, 956d186, built alike), interleaved round by round: every run in `bench/results-deque.csv`. Medians, 8
-workers on CPUs 0–7, the machine at load 3–4. Work stealing (ws), where the run queue is busiest:
+With sockets, work stealing, medians [min–max] of 7 rounds at 8 workers and 9 at 16 and 28, interleaved
+(`bench/results-deque-net.csv`). Load came from CPUs 16–27: apart from the server at 8 and 16 workers, **on the same
+CPUs as 12 of its workers at 28**. Other jobs ran too (load average 9–31, the bench's own included), so spreads are wide.
 
-| workload | mutex | A, newest first | B, oldest first + slot |
+| workers, idle | mutex | improved B |
+|---|---|---|
+| 8 echo, ms/MB | 0.789 [0.464–0.885] | 0.871 [0.782–0.899] |
+| 8 http, µs/req · p99 µs | 8.28 [6.80–9.37] · 1012 | 7.65 [6.96–8.72] · 868 |
+| 16 echo, ms/MB | 0.936 [0.920–0.945] | 0.922 [0.899–0.942] |
+| 16 http, µs/req · p99 µs | 12.80 [12.24–13.10] · 2390 | 12.66 [9.53–13.03] · 2960 |
+| 28 echo, ms/MB | 0.910 [0.876–0.941] | 0.910 [0.857–0.947] |
+| 28 http, µs/req · p99 µs | 15.46 [15.11–15.84] · 3544 | 15.75 [15.31–16.07] · 3696 |
+
+The scheduler alone, no sockets (`bench/sched.py`, 7 rounds, load average 8–14; `bench/results-deque-sched.csv`,
+session 2: `b2` is the improved B; session 1 has e51953b as `b0`, and `b1` without the full-deque check):
+
+| load | workers | mutex, units/ms · CPU ns/unit | improved B |
 |---|---|---|---|
-| echo-tput idle, MB/s · ms/MB · spread | 8907 · 0.736 · 1.20 | 8818 · 0.759 · 1.28 | 8953 · 0.732 · 1.25 |
-| echo-tput busy | 7946 · 0.605 · 1.24 | 7726 · 0.631 · 1.39 | 7907 · 0.608 · 1.29 |
-| proxy-tput idle | 3762 · 1.364 · 2.49 | 3768 · 1.416 · 3.51 | 3715 · 1.373 · 2.68 |
-| http idle, req/s · p99/p999 µs · µs/req | 764k · 675/881 · 6.66 | 751k · 813/1441 · 6.82 | 752k · 697/875 · 6.80 |
-| http busy | 645k · 3300/5796 · 5.72 | 639k · 3350/5756 · 5.81 | 635k · 3432/5620 · 5.85 |
-| http skew | 659k · 1510/1692 · 8.40 | 648k · 1505/1742 · 8.61 | 650k · 1509/1713 · 8.57 |
+| spawn_many | 8 | 1887 [1637–2507] · 1440 [1230–1790] | 1663 [1567–2112] · **1944 [1804–2132]** |
+| | 16 | 1551 [1260–1594] · 2053 [2002–2576] | 1504 [1050–1514] · 2503 [2485–3712] |
+| | 28 | 1464 [1429–1481] · 2134 [2065–2170] | 1446 [1426–1479] · **2627 [2608–2782]** |
+| ping_pong | 8 | 834 [729–1052] · 5190 [4674–5632] | 893 [759–1164] · 5062 [4838–5595] |
+| | 16 | 928 [856–1046] · 6981 [5855–7810] | 1055 [958–1214] · 6296 [5143–7635] |
+| | 28 | 842 [813–863] · 8941 [8700–9382] | 853 [834–864] · 9406 [9361–9588] |
+| chained_spawn | 16 | 1087 [1060–1095] · 2369 [2302–2445] | **1172 [1149–1207]** · 2379 [2232–2492] |
 
-In tpc and hybrid mode the three are within noise of each other (a connection there is a pinned task, which never
-uses the deque), the deque a little ahead in hybrid (echo-tput idle 9130 mutex, 9245 A, 9253 B MB/s).
-
-**Kept: B.** Against A it has the better tail (http idle p999 875 against 1441 µs), the fairer spread under
-load (echo busy 1.29 against 1.39, proxy 2.68 against 3.51) and less CPU per MB in every ws throughput row:
-newest first is THROUGHPUT_NERFS #23's unbounded depth-first order again, which the cap of 4 was there to stop.
-Against the mutex queue neither wins in ws: within 1–2.5%, B's CPU per request 2% higher on http. At 8 workers the
-mutex was rarely contended, and the deque's push and steal plus the slot's own uncontended lock cost about what
-one lock pair did. What the deque buys is that a thief never blocks an owner (libratev's `deque_bench`: the owner
-keeps 5–20 times a locked ring's rate under 1–7 thieves), which these workloads, with stealing rare, don't reach.
-The owner's newest-first pop isn't bound at all, so its axiom isn't assumed.
+yield_many, and chained_spawn at 8 and 28, overlap. **Rejected**: the rule was a win beyond the spread on a realistic
+point and no loss beyond it on any. No socket point moved beyond its spread, and a burst
+of spawns cost 22–35% more CPU by the medians, beyond the spread at 8 and 28 workers (at 16 only in session 1, on `b1`).
+The likely reasons, read from the code and not profiled: the mutex queue takes a reaped batch in one lock pair, and a
+thief half a queue in one, while the deque pays a slot's lock pair and a CAS per task on both sides; and a burst past
+the deque's 256 goes task by task through the injector's one lock, where the mutex queue just grows. In session 1,
+quieter at 8 workers, ping_pong was 31% faster on `b1` than on the mutex; at 16 and 28 it wasn't. A deque with a batch push and a steal of half in one CAS
+(as tokio's) would be worth measuring again; libratev's has neither.

@@ -17,6 +17,6 @@ bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "libratev", version = "2.6")
 git_override(
     module_name = "libratev",
-    commit = "ba3f3f7ef907b73e2770c8b593617bba4a723bb4",
+    commit = "9601b5fe48578ed5117ba68b778150f4b2c5e5f7",
     remote = "https://github.com/xuckless/libratev.git",
 )

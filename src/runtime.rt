@@ -3,11 +3,9 @@
 //!
 //! Waking, after tokio's scheduler:
 //! - A worker is `LOOKING` in its loop and `POLLING` while it polls a task (`Remote::activity`).
-//!   A thief may take what a queue can spare (`steal::kept`): all but one task, and while the
-//!   owner is `POLLING` all of them, so a task never waits out a long poll. A `LOOKING` owner
-//!   is about to take a task, so a thief leaves it one. Owner and thieves alike take the
-//!   oldest, one steal each; when two reach for a queue's last task together, the deque's
-//!   CAS gives it to one, and the other moves on (`lifecycle::deque_next`).
+//!   A thief may take what a queue can spare (`steal::kept`): any task beyond the first, and
+//!   while the owner is `POLLING` the first too, so a task never waits out a long poll. A
+//!   `LOOKING` owner is about to pop its first task, so nobody steals that one.
 //! - Only stealable work wakes a parked worker. A worker that queues a task its queue can
 //!   spare wakes one, and so does a worker that starts polling with tasks still queued. A
 //!   task on the injector always wakes one. `wake_one` never picks the worker calling it,
@@ -22,8 +20,8 @@
 //!   I/O completes or it is notified, unless it sees stealable work, its own remote
 //!   submissions, or the runtime stopping.
 //! - A task run that submitted ops hands them to the ring at once, and if one completes on
-//!   submit, its task goes in the worker's front slot (at most `FRONT_RUNS` runs in a row)
-//!   and runs next, while its socket is in cache. This only reorders our own queue; what is
+//!   submit, its task goes to the front of the queue (at most `FRONT_RUNS` runs in a row) and
+//!   runs next, while its socket is in cache. This only reorders our own queue; what is
 //!   stealable and who wakes for it is as above. An enter at once that wakes nobody (a
 //!   receive in a request and reply exchange) stops them until the next batch: the queued
 //!   tasks' ops then go in together, one enter for all (`lifecycle::submit_next`).
@@ -61,7 +59,7 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::lifecycle::{self, DequeCall, DequeStep, Home, Lane, RingEvent, RingPhase, Role, Row, SubmitEvent, SubmitMode, TimerPhase};
+use crate::lifecycle::{self, Home, Lane, RingEvent, RingPhase, Role, Row, SubmitEvent, SubmitMode, TimerPhase};
 use crate::op;
 use crate::slab::Slab;
 use crate::steal;
@@ -71,15 +69,13 @@ use crate::time;
 use crate::wheel::{self, Wheel};
 
 const RING_ENTRIES: u32 = 256;
-/// Tasks a worker's run queue holds; more go to the injector. tokio's local queue's size.
-const DEQUE_CAP: u32 = 256;
 const REAP_BATCH: usize = 64;
 /// Every this many polls a worker reaps completions and takes from the injector first,
 /// so neither starves behind a busy local queue.
 const FAIRNESS_INTERVAL: u32 = 61;
 /// After a task run that submitted ops, the worker hands them to the ring at once, and if
-/// that wakes the task, it goes in the front slot, up to this many runs of it in a row; the
-/// next goes to the back of the run queue. So a task whose op completes on submit runs again while
+/// that wakes the task, it goes to the front of the queue, up to this many runs of it in a
+/// row; the next goes to the back. So a task whose op completes on submit runs again while
 /// its socket and buffer are still in cache, and still can't hold back the queue for long.
 // 4 is a fairness bound, not a size tuned to a cache: it is how long one connection may go
 // first before the rest get a turn. Rejected (bench/README.md): 16, whose per-connection
@@ -134,6 +130,18 @@ impl<T: Drop> Queue<T> {
         task
     }
 
+    /// Queues `first`, if any, at the front, and all of `tasks` at the back, leaving it empty.
+    fn append(&self, first: Option<T>, tasks: &mut VecDeque<T>)
+        panics_only_if { ⊥ }
+    {
+        let mut queue = self.tasks.lock();
+        if let Some(task) = first {
+            queue.push_front(task);
+        }
+        queue.append(tasks);
+        self.len.store(queue.len(), Ordering::Release);
+    }
+
     /// Takes everything queued.
     fn drain(&self) -> VecDeque<T>
         panics_only_if { ⊥ }
@@ -153,99 +161,10 @@ impl<T: Drop> Queue<T> {
     }
 }
 
-/// A worker's run queue: ids on a lock-free deque (`sys::Deque`) that only its owner pushes,
-/// and that every worker, the owner too, takes from oldest first (docs/HYBRID.md, "Run queue
-/// order"). An id names a slot
-/// of `tasks`, which holds its task: the owner fills an empty slot before it pushes the id,
-/// and the push happens before the take that gives it, so the taker finds the task there.
-/// The deque gives each pushed id to one taker, so no two take one slot's task, and the
-/// owner refills a slot only once its taker emptied it. The slots' locks are never contended
-/// but by a taker and the owner probing that slot.
-#[derive(Drop)]
-struct RunQueue {
-    deque: sys::Deque,
-    tasks: Vec<Mutex<Option<Queued>>>,
-    /// The owner's: where its search for an empty slot starts.
-    next: AtomicUsize,
-}
-
-impl RunQueue {
-    fn new() -> RunQueue {
-        let deque = sys::Deque::new(DEQUE_CAP).expect("ratio: can't make a run queue");
-        // Twice the deque's ids: a slot stays full only while its id is queued or a taker
-        // is emptying it, so an empty one is near.
-        let tasks = (0..2 * DEQUE_CAP).map(|_| Mutex::new(None)).collect();
-        RunQueue { deque, tasks, next: AtomicUsize::new(0) }
-    }
-
-    /// Owner only. Queues roaming `task`, or gives it back (`DequeStep::Overflow`) when the
-    /// deque is full. Pinned tasks never come here, so nobody steals one.
-    fn push(&self, task: Queued) -> Result<(), Queued>
-        requires { task ≡ types.Roaming }
-        panics_only_if { ⊥ }
-    {
-        let count = self.tasks.len();
-        let start = self.next.load(Ordering::Relaxed);
-        let mut k = 0;
-        let at = loop {
-            if k >= count {
-                return Err(task);
-            }
-            let at = start.wrapping_add(k) % count;
-            if self.tasks.get(at).is_some_and(|slot| panics_only_if { ⊥ } { slot.lock().is_none() }) {
-                break at;
-            }
-            k += 1;
-        };
-        let Some(slot) = self.tasks.get(at) else { return Err(task) };
-        match &mut *slot.lock() {
-            empty @ None => *empty = Some(task),
-            Some(_) => return Err(task),
-        }
-        self.next.store(at.wrapping_add(1) % count, Ordering::Relaxed);
-        match lifecycle::deque_next(DequeCall::Put, self.deque.push(at as u64)) {
-            DequeStep::Kept => Ok(()),
-            // Its id was never published, so the slot is still ours alone.
-            _ => match slot.lock().take() {
-                Some(task) => Err(task),
-                None => Ok(()),
-            },
-        }
-    }
-
-    /// Any worker: the oldest task, or the step that gave none.
-    fn steal(&self) -> Result<Queued, DequeStep>
-        panics_only_if { ⊥ }
-    {
-        let mut id = 0u64;
-        match lifecycle::deque_next(DequeCall::Steal, self.deque.steal(&mut id)) {
-            DequeStep::Run => match self.tasks.get(id as usize).and_then(|slot| panics_only_if { ⊥ } { slot.lock().take() }) {
-                Some(task) => Ok(task),
-                // The deque gives only ids we pushed, each with its task in its slot.
-                None => Err(DequeStep::Nothing),
-            },
-            step => Err(step),
-        }
-    }
-
-    fn len(&self) -> usize
-        panics_only_if { ⊥ }
-    {
-        self.deque.len()
-    }
-
-    /// Takes every task, once no worker runs.
-    fn clear(&self) {
-        for slot in &self.tasks {
-            drop(slot.lock().take());
-        }
-    }
-}
-
 /// What other threads may touch of one worker.
 #[derive(Drop)]
 struct Remote {
-    queue: RunQueue,
+    queue: Queue<Queued>,
     /// Cancels for this worker's driver, asked for elsewhere: only its own thread may push.
     submissions: Queue<sys::Op>,
     notifier: OnceLock<Notifier>,
@@ -310,10 +229,6 @@ struct Local {
     row: Row,
     /// Pinned tasks ready to run here: only this thread touches them, so no lock.
     pinned: RefCell<VecDeque<Queued>>,
-    /// The roaming task to run next, ahead of the run queue: the one a run's ops woke at
-    /// once (`FRONT_RUNS`). Only this thread touches it, so nobody steals it; it is filled
-    /// only after a run, while the worker is `LOOKING`, and taken by the next `next_task`.
-    front: RefCell<Option<Queued>>,
     /// The CPU this worker's thread is pinned to first, or a -errno if it isn't.
     cpu: i32,
     shared: Arc<Shared>,
@@ -558,7 +473,6 @@ impl Local {
     /// handled; only `poll_io` borrows `woken` otherwise, and not while `reaping`. Says whether
     /// another worker could take it now.
     fn ready(&self, task: Queued, here: bool) -> bool
-        requires { here ≡ false → task ≡ types.Roaming }
         panics_only_if { ⊥ }
     {
         match (self.reaping.get(), self.woken.try_borrow_mut(), here) {
@@ -570,21 +484,9 @@ impl Local {
                 self.pin(task);
                 false
             }
-            _ => self.keep(task),
-        }
-    }
-
-    /// Puts roaming `task` on our run queue, or, were it full, on the injector. Says whether
-    /// another worker could take it now.
-    fn keep(&self, task: Queued) -> bool
-        requires { task ≡ types.Roaming }
-        panics_only_if { ⊥ }
-    {
-        match self.own.queue.push(task) {
-            Ok(()) => self.own.spare() > 0,
-            Err(task) => {
-                self.shared.injector.push(task);
-                true
+            _ => {
+                self.own.queue.push(task);
+                self.own.spare() > 0
             }
         }
     }
@@ -647,31 +549,23 @@ impl Local {
             None => None,
         };
         let hit = front.is_some();
-        // Pinned ones to our deque, the rest to our run queue; `front` first in whichever it
-        // joins: our front slot for a roaming one.
-        let mut stealable = false;
+        // Pinned ones to our deque, the rest to our queue; `front` first in whichever it joins.
+        let mut roaming = VecDeque::new();
         while let Some(task) = woken.pop_front() {
             match task.home() {
-                Home::Roaming => stealable |= self.keep(task),
+                Home::Roaming => roaming.push_back(task),
                 Home::Pinned(_) => self.pin(task),
             }
         }
-        if let Some(task) = front {
-            match task.home() {
-                Home::Roaming => match self.front.try_borrow_mut() {
-                    Ok(mut slot) => match &mut *slot {
-                        empty @ None => *empty = Some(task),
-                        Some(_) => stealable |= self.keep(task),
-                    },
-                    Err(_) => stealable |= self.keep(task),
-                },
-                Home::Pinned(_) => match self.pinned.try_borrow_mut() {
-                    Ok(mut pinned) => pinned.push_front(task),
-                    Err(_) => self.own.inbox.push(task),
-                },
+        let front = match (front, self.pinned.try_borrow_mut()) {
+            (Some(task), Ok(mut pinned)) if task.home() != Home::Roaming => {
+                pinned.push_front(task);
+                None
             }
-        }
-        if stealable {
+            (front, _) => front,
+        };
+        self.own.queue.append(front, &mut roaming);
+        if self.own.spare() > 0 {
             self.shared.wake_one(Some(self.index));
         }
         (cancelled, hit)
@@ -697,23 +591,7 @@ impl Local {
                 Err(_) => None,
             }
         };
-        // Our front slot, then our run queue's oldest task. A thief that takes it first only
-        // moves the queue on, so a lost race tries again, at most once per task it can hold.
-        let own = || panics_only_if { ⊥ } {
-            if let Ok(mut front) = self.front.try_borrow_mut() {
-                if let Some(task) = front.take() {
-                    return Some(task);
-                }
-            }
-            let mut tries = DEQUE_CAP;
-            loop {
-                match self.own.queue.steal() {
-                    Ok(task) => return Some(task),
-                    Err(DequeStep::Retry) if tries > 0 => tries -= 1,
-                    Err(_) => return None,
-                }
-            }
-        };
+        let own = || panics_only_if { ⊥ } { self.own.queue.pop() };
         let injected = || panics_only_if { ⊥ } { if injected { self.shared.injector.pop() } else { None } };
         let steal = || panics_only_if { ⊥ } { self.steal() };
         let found = if fair {
@@ -747,35 +625,37 @@ impl Local {
         }
         for k in 1..count {
             let Some(victim) = self.shared.workers.get(steal::victim(self.index, k, count)) else { continue };
-            // What it can spare, one steal each (a lost race spends a try too): the first to
-            // run, the rest onto our own queue, which then lends them on.
-            let mut tries = victim.spare();
-            let mut first: Option<Queued> = None;
-            while tries > 0 {
-                tries -= 1;
-                match victim.queue.steal() {
-                    Ok(task) => match (&mut first, task.home()) {
-                        (empty @ None, _) => *empty = Some(task),
-                        (Some(_), Home::Roaming) => {
-                            if self.keep(task) {
-                                self.shared.wake_one(Some(self.index));
-                            }
-                        }
-                        // Only roaming tasks are ever on a run queue; a pinned one would go home.
-                        (Some(_), Home::Pinned(home)) => self.shared.mail(home, task),
-                    },
-                    Err(DequeStep::Retry) => {}
-                    Err(_) => break,
-                }
+            if victim.spare() == 0 {
+                continue;
             }
-            let Some(task) = first else { continue };
-            return match task.home() {
-                Home::Roaming => Some(task),
-                Home::Pinned(home) => {
-                    self.shared.mail(home, task);
-                    None
-                }
+            let mut stolen = {
+                let mut queue = victim.queue.tasks.lock();
+                let keep = steal::kept(queue.len(), victim.activity.load(Ordering::Acquire) == POLLING);
+                let stolen = queue.split_off(keep);
+                victim.queue.len.store(queue.len(), Ordering::Release);
+                stolen
             };
+            if !stolen.is_empty() {
+                let task = {
+                    let mut own = self.own.queue.tasks.lock();
+                    // `append`, not `extend`, whose panic clause asks about the iterator it is given.
+                    own.append(&mut stolen);
+                    let task = own.pop_front();
+                    self.own.queue.len.store(own.len(), Ordering::Release);
+                    task
+                };
+                // Only roaming tasks are ever on a run queue; a pinned one would go home.
+                return match task {
+                    Some(task) => match task.home() {
+                        Home::Roaming => Some(task),
+                        Home::Pinned(home) => {
+                            self.shared.mail(home, task);
+                            None
+                        }
+                    },
+                    None => None,
+                };
+            }
         }
         None
     }
@@ -869,7 +749,6 @@ where
         own,
         row,
         pinned: RefCell::new(VecDeque::new()),
-        front: RefCell::new(None),
         cpu,
         shared,
         driver: RefCell::new(driver),
@@ -1031,7 +910,7 @@ where
     T: Send + Drop + 'static,
 {
     let remote = |role: Role| Arc::new(Remote {
-        queue: RunQueue::new(),
+        queue: Queue::new(),
         submissions: Queue::new(),
         notifier: OnceLock::new(),
         activity: AtomicU8::new(LOOKING),
@@ -1093,7 +972,7 @@ where
     // Tasks in queues hold the shared state, so clear them to break the cycle.
     drop(shared.injector.drain());
     for worker in &shared.workers {
-        worker.queue.clear();
+        drop(worker.queue.drain());
         drop(worker.inbox.drain());
     }
     (output, endings)

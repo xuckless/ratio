@@ -710,3 +710,5 @@ for n in echo proxy http; do cp ../bazel-bin/bench/ratio_tpc/ratio_tpc bin/ratio
 python3 tpc.py bin 5 > results-tpc.csv                   # TPC_SERVERS, TPC_WORKLOADS, TPC_CONDITIONS pick a subset
 ```
 
+The scheduler alone, no sockets: `bazel build -c opt //bench/ratio_sched` in each checkout to compare, copy the binaries out, and run `python3 bench/sched.py 7 old=OLD/ratio_sched new=NEW/ratio_sched > results.csv`.
+

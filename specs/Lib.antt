@@ -15,9 +15,6 @@ from Rattle.ratio.types use lifecycle-JoinPhase, Empty, Filled, Taken, Dropped, 
 from Rattle.ratio.types use lifecycle-JoinEvent, Fill, Claim, Detach, Abandon
 from Rattle.ratio.types use lifecycle-ChanPhase, Open, Shut, Deserted
 from Rattle.ratio.types use lifecycle-ChanEvent, Push, Close, Hangup, Leave
-from Rattle.ratio.types use lifecycle-DequeCall, Put, Steal
-from Rattle.ratio.types use lifecycle-DequeResult, Fine, Again, Busy, Invalid
-from Rattle.ratio.types use lifecycle-DequeStep, Kept, Overflow, Run, Retry, Nothing
 from Prim.Native.Nat use suc, zero
 from std.List use List, [], ◌∷◌
 -- A task's transitions, as `lifecycle::next` makes them.
@@ -148,11 +145,3 @@ abbrev pub zero_free : List ℕ → Bool
 zero_free [] = true
 zero_free (zero ∷ _) = false
 zero_free (suc _ ∷ rest) = zero_free rest
-
--- What a run queue does after each call on its deque, as `lifecycle::deque_next` decides.
-abbrev pub deque_table : lifecycle-DequeCall → lifecycle-DequeResult → lifecycle-DequeStep
-deque_table Put Fine = Kept
-deque_table Put _ = Overflow
-deque_table _ Fine = Run
-deque_table Steal Busy = Retry
-deque_table _ _ = Nothing

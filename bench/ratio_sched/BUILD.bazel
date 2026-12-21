@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The scheduler alone, no sockets. bench/sched.py runs it.
+rattle_binary(
+    name = "ratio_sched",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//:ratio",
+        "@rattle//library/std",
+    ],
+)

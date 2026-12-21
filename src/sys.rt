@@ -17,14 +17,8 @@
 //! a slice for as long as the `Lease` is borrowed. Their axioms are in their types, and are
 //! true because of how this module makes and spends a `Lease`; see `Lease`. `ratev_buf_return`
 //! (driver 2.4) frees a `Lease`'s buffer from any thread; its axiom is the others' kind.
-//!
-//! The run queues' deque (`ratev_deque.h`, libratev's docs/DEQUE.md) adds four imports whose
-//! axiom is that page's contract: see `Deque`.
 
-use core::sync::atomic::AtomicU64;
 use std::io;
-
-use crate::lifecycle::{self, DequeResult};
 
 pub const NOP: u32 = 0;
 pub const READ: u32 = 1;
@@ -259,84 +253,6 @@ unsafe extern "C" {
     pub safe fn ratev_local_addr(fd: i32, addr: &mut [u8]) -> i32;
     pub safe fn ratev_set_option(fd: i32, option: u32, value: i32) -> i32;
     pub safe fn ratev_close(fd: i32) -> i32;
-
-    // axiom (deque): libratev's DEQUE.md contract, at the addresses a live `Deque` gives (see
-    // there), with one owner. Every id whose push gave 0 is given by exactly one steal that
-    // gives 0 (no pop is bound); a steal that gives 0 gives only such an id, and the push
-    // happens before it; push, steal and len give only the results their clauses list, and
-    // never panic. Only the result sets are clauses: nothing here can name the deque's ids.
-    // init has no clause: `Deque::new` reads only whether it was refused.
-    safe fn ratev_deque_init(q: u64, slots: u64, cap: u32) -> i32;
-    safe fn ratev_deque_push(q: u64, id: u64) -> i32
-        ensures { result ≡ pos 0 ⊎ result ≡ pos 0 -ℤ pos 11 ⊎ result ≡ pos 0 -ℤ pos 22 }
-        panics_only_if { ⊥ };
-    safe fn ratev_deque_steal(q: u64, id: &mut u64) -> i32
-        ensures { result ≡ pos 0 ⊎ result ≡ pos 0 -ℤ pos 11 ⊎ result ≡ pos 0 -ℤ pos 16 ⊎ result ≡ pos 0 -ℤ pos 22 }
-        panics_only_if { ⊥ };
-    safe fn ratev_deque_len(q: u64) -> u32
-        panics_only_if { ⊥ };
-}
-
-/// One cache line of a `struct ratev_deque`: `top`, `bottom`, or `slots` then `mask`, each
-/// at the start of its own line, as ratev_deque.h lays them out.
-#[repr(C, align(64))]
-#[derive(Drop)]
-struct DequeLine(AtomicU64, AtomicU64);
-
-/// A lock-free work-stealing deque of ids (libratev's `ratev_deque`): only one thread at a
-/// time, its owner, may `push`; any may `steal`. Its owner's newest-first `pop` isn't bound:
-/// the run queues take oldest first (docs/HYBRID.md, "Run queue order").
-///
-/// Its memory is ours: atomics, boxed so they never move, that only C touches. A header
-/// type can't be aligned or hold atomics, so the imports take their addresses as integers.
-/// They are then safe only at addresses a live `Deque` gives, which is their axiom: true as
-/// only this type makes those addresses, from its own boxes, in its own methods, and only
-/// after `init` gave 0.
-#[derive(Drop)]
-pub struct Deque {
-    lines: Box<[DequeLine; 3]>,
-    slots: Vec<AtomicU64>,
-}
-
-impl Deque {
-    /// An empty deque of `cap` ids, a power of two up to 2^24; -EINVAL for any other.
-    pub fn new(cap: u32) -> Result<Deque, i32> {
-        let line = || DequeLine(AtomicU64::new(0), AtomicU64::new(0));
-        let deque = Deque { lines: Box::new([line(), line(), line()]), slots: (0..cap).map(|_| AtomicU64::new(0)).collect() };
-        let refused = ratev_deque_init(deque.at(), deque.slots.as_ptr().addr() as u64, cap);
-        if refused < 0 {
-            return Err(refused);
-        }
-        Ok(deque)
-    }
-
-    fn at(&self) -> u64
-        panics_only_if { ⊥ }
-    {
-        self.lines.as_ptr().addr() as u64
-    }
-
-    /// Owner only. Adds `id`: Fine, or Again when full.
-    pub fn push(&self, id: u64) -> DequeResult
-        panics_only_if { ⊥ }
-    {
-        lifecycle::deque_result(ratev_deque_push(self.at(), id))
-    }
-
-    /// Any thread. Takes the id pushed first into `id`: Fine, Again when empty, or Busy when
-    /// another took it first.
-    pub fn steal(&self, id: &mut u64) -> DequeResult
-        panics_only_if { ⊥ }
-    {
-        lifecycle::deque_result(ratev_deque_steal(self.at(), id))
-    }
-
-    /// How many ids it holds: approximate while others push or take.
-    pub fn len(&self) -> usize
-        panics_only_if { ⊥ }
-    {
-        ratev_deque_len(self.at()) as usize
-    }
 }
 
 /// A syscall's `got`: a count or fd, or `-errno`, which becomes the error.

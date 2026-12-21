@@ -1,0 +1,127 @@
+//! The scheduler alone, with no sockets: `ratio_sched LOAD WORKERS SECONDS`, after tokio's
+//! `rt_multi_threaded` bench. Runs LOAD over and over on one work-stealing runtime, and prints
+//! `LOAD WORKERS UNITS RUNS P50_US P99_US`: how many units one run is, how many runs fitted
+//! in SECONDS, and how long a run took. `bench/sched.py` adds the CPU time.
+
+use core::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use ratio::sync::oneshot;
+
+type Run = Pin<Box<dyn Future<Output = ()> + Send + Drop>>;
+
+/// Gives way once: its task goes to the back of its worker's run queue.
+#[derive(Drop)]
+enum Yield {
+    Fresh,
+    Yielded,
+}
+
+impl Future for Yield {
+    type Output = ();
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        match *self {
+            Yield::Yielded => Poll::Ready(()),
+            Yield::Fresh => {
+                *self = Yield::Yielded;
+                context.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    fn finish(pin self) {}
+}
+
+/// `count` empty tasks from one worker: its queue overflows, and the rest steal from it.
+fn spawn_many(count: usize) -> Run {
+    Box::pin(async move {
+        let handles: Vec<_> = (0..count).map(|_| ratio::spawn(async {})).collect();
+        for handle in handles {
+            handle.await;
+        }
+    })
+}
+
+const YIELDERS: usize = 200;
+
+/// `count` yields in all, by YIELDERS tasks: every queue stays busy.
+fn yield_many(count: usize) -> Run {
+    Box::pin(async move {
+        let yields = count / YIELDERS;
+        let handles: Vec<_> = (0..YIELDERS)
+            .map(|_| ratio::spawn(async move {
+                for _ in 0..yields {
+                    Yield::Fresh.await;
+                }
+            }))
+            .collect();
+        for handle in handles {
+            handle.await;
+        }
+    })
+}
+
+/// `count` pairs of tasks, each a message there and one back.
+fn ping_pong(count: usize) -> Run {
+    Box::pin(async move {
+        let handles: Vec<_> = (0..count)
+            .map(|_| ratio::spawn(async {
+                let (ping, pinged) = oneshot::channel::<()>();
+                let (pong, ponged) = oneshot::channel::<()>();
+                drop(ratio::spawn(async move {
+                    drop(pinged.await);
+                    drop(pong.send(()));
+                }));
+                drop(ping.send(()));
+                drop(ponged.await);
+            }))
+            .collect();
+        for handle in handles {
+            handle.await;
+        }
+    })
+}
+
+/// `count` tasks, each spawned by the one before: one is ready at a time.
+fn chained_spawn(count: usize) -> Run {
+    Box::pin(async move {
+        if count > 1 {
+            ratio::spawn(chained_spawn(count - 1)).await;
+        }
+    })
+}
+
+/// (name, units in one run, a run of that many). Every load is a row here.
+const LOADS: [(&str, usize, fn(usize) -> Run); 4] = [
+    ("spawn_many", 10_000, spawn_many),
+    ("yield_many", 200_000, yield_many),
+    ("ping_pong", 1000, ping_pong),
+    ("chained_spawn", 1000, chained_spawn),
+];
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = "usage: ratio_sched spawn_many|yield_many|ping_pong|chained_spawn WORKERS SECONDS";
+    let number = |at: usize| args.get(at).and_then(|arg| arg.parse::<usize>().ok());
+    let wanted = args.get(1).map(|arg| arg.as_str()).unwrap_or("");
+    let found = LOADS.iter().find(|row| row.0 == wanted).copied();
+    let (Some((name, units, load)), Some(workers), Some(seconds)) = (found, number(2), number(3)) else { panic!("{}", usage) };
+    let mut took: Vec<u64> = ratio::run(workers, async move {
+        let mut took = Vec::new();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(seconds as u64) {
+            let from = Instant::now();
+            ratio::spawn(load(units)).await;
+            took.push(from.elapsed().as_nanos() as u64);
+        }
+        took
+    });
+    took.sort_unstable();
+    let at = |percent: usize| took[(took.len() - 1) * percent / 100] as f64 / 1e3;
+    println!("{} {} {} {} {:.1} {:.1}", name, workers, units, took.len(), at(50), at(99));
+}
