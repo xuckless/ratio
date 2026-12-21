@@ -62,7 +62,7 @@ jobs:
       - name: Fuzz for 60 s (ASan + UBSan)
         run: make -C sys fuzz FUZZ_TIME=60
 
-  # common.c's contracts, checked by Frama-C/WP with Alt-Ergo 2.6, both in the image
+  # common.c's and socket.c's contracts, checked by Frama-C/WP with Alt-Ergo 2.6, both in the image
   # (docs/DRIVER_PROOFS.md). No Z3: under Why3 1.8 it proves false goals (ISSUES.md).
   prove:
     runs-on: ubuntu-latest

@@ -118,35 +118,34 @@ _Static_assert(sizeof(struct sockaddr_un) <= sizeof(((struct head *)0)->addr), "
 _Static_assert(sizeof(struct ratio_addr) == 120 && sizeof(struct ratio_msg) == 128, "the portable layouts");
 
 int to_sockaddr(const struct ratio_addr *ratio, void *addr, int32_t *len) {
-    struct ratio_addr a = *ratio;
-    if (a.family == RATIO_AF_NONE || a.family >= NFAMILIES) return -RATIO_EAFNOSUPPORT;
+    if (ratio->family == RATIO_AF_NONE || ratio->family >= NFAMILIES) return -RATIO_EAFNOSUPPORT;
     struct sockaddr_storage s;
     memset(&s, 0, sizeof s);
-    socklen_t size = FAMILIES[a.family].size;
-    switch (a.family) {
+    socklen_t size = FAMILIES[ratio->family].size;
+    switch (ratio->family) {
     case RATIO_AF_INET: {
         struct sockaddr_in *in = (struct sockaddr_in *)&s;
-        in->sin_port = htons(a.port);
-        memcpy(&in->sin_addr, a.bytes, 4);
+        in->sin_port = htons(ratio->port);
+        memcpy(&in->sin_addr, ratio->bytes, 4);
         break;
     }
     case RATIO_AF_INET6: {
         struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&s;
-        in6->sin6_port = htons(a.port);
-        in6->sin6_scope_id = a.scope;
-        memcpy(&in6->sin6_addr, a.bytes, 16);
+        in6->sin6_port = htons(ratio->port);
+        in6->sin6_scope_id = ratio->scope;
+        memcpy(&in6->sin6_addr, ratio->bytes, 16);
         break;
     }
     case RATIO_AF_UNIX: {
         // The path with no NUL: Linux and Windows take one of 108 bytes, the BSDs of 104.
         struct sockaddr_un *un = (struct sockaddr_un *)&s;
-        if (a.len > UNIX_PATH) return -RATIO_EINVAL;
-        memcpy(un->sun_path, a.bytes, a.len);
-        size += (socklen_t)a.len;
+        if (ratio->len > UNIX_PATH) return -RATIO_EINVAL;
+        memcpy(un->sun_path, ratio->bytes, ratio->len);
+        size += (socklen_t)ratio->len;
         break;
     }
     }
-    ((struct sockaddr *)&s)->sa_family = (unsigned short)FAMILIES[a.family].native;
+    ((struct sockaddr *)&s)->sa_family = (unsigned short)FAMILIES[ratio->family].native;
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
     ((struct sockaddr *)&s)->sa_len = (uint8_t)size;
 #endif
@@ -156,7 +155,7 @@ int to_sockaddr(const struct ratio_addr *ratio, void *addr, int32_t *len) {
 }
 
 void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio) {
-    memset(ratio, 0, sizeof *ratio);
+    *ratio = (struct ratio_addr){0};
     struct sockaddr_storage s;
     memset(&s, 0, sizeof s);
     // A sender the OS named with fewer bytes than a family's is unnamed.
@@ -164,8 +163,12 @@ void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio) {
     memcpy(&s, addr, (size_t)len);
     int native = ((struct sockaddr *)&s)->sa_family;
     uint16_t family = RATIO_AF_NONE;
+    /*@ loop invariant 1 <= f <= RATIO_AF_UNIX + 1 && family < f;
+        loop assigns f, family;
+        loop variant RATIO_AF_UNIX + 1 - f;
+    */
     for (uint16_t f = 1; f < NFAMILIES; f++) family = FAMILIES[f].native == native && len >= (int32_t)FAMILIES[f].size ? f : family;
-    ratio->family = family;
+    size_t n = 0; // a Unix path's length
     switch (family) {
     case RATIO_AF_INET: {
         struct sockaddr_in *in = (struct sockaddr_in *)&s;
@@ -185,13 +188,17 @@ void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio) {
         struct sockaddr_un *un = (struct sockaddr_un *)&s;
         size_t room = (size_t)len - offsetof(struct sockaddr_un, sun_path);
         if (room > sizeof un->sun_path) room = sizeof un->sun_path;
-        size_t n = 0;
+        /*@ loop invariant 0 <= n <= room;
+            loop assigns n;
+            loop variant room - n;
+        */
         while (n < room && (un->sun_path[n] || !un->sun_path[0])) n++;
         memcpy(ratio->bytes, un->sun_path, n);
-        ratio->len = (uint32_t)n;
         break;
     }
     }
+    ratio->family = family;
+    ratio->len = (uint32_t)n;
 }
 
 // A socket of the address's family and `type`, close-on-exec and blocking, or -RATIO_E*.
@@ -384,10 +391,16 @@ void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgra
 }
 #else
 // One control message at `control + *used`, `n` bytes of `data`, and *used past it.
+/*@ requires \valid(control + (0 .. CONTROL - 1)) && \valid(used) && n > 0 && \valid_read((char *)data + (0 .. n - 1));
+    requires \separated(control + (0 .. CONTROL - 1), used, (char *)data + (0 .. n - 1));
+    requires *used + sizeof(struct cmsghdr) + n <= CONTROL && *used + CMSG_SPACE(n) <= CONTROL;
+    assigns control[*used .. *used + sizeof(struct cmsghdr) + n - 1], *used;
+    ensures *used == \old(*used) + CMSG_SPACE(n);
+*/
 static void add_control(uint8_t *control, uint32_t *used, int level, int type, const void *data, size_t n) {
     struct cmsghdr c = {.cmsg_len = CMSG_LEN(n), .cmsg_level = level, .cmsg_type = type};
-    memcpy(control + *used, &c, sizeof c);
     memcpy(CMSG_DATA((struct cmsghdr *)(control + *used)), data, n);
+    memcpy(control + *used, &c, sizeof c);
     *used += (uint32_t)CMSG_SPACE(n);
 }
 
@@ -463,17 +476,29 @@ static const struct {
 #endif
     {IPPROTO_IPV6, IPV6_PKTINFO, INFO6},
 };
+#define NCONTROLS (sizeof(CONTROLS) / sizeof(CONTROLS[0]))
 
 void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgram) {
     struct msghdr m = {.msg_control = (void *)control, .msg_controllen = len < CONTROL ? len : CONTROL};
+    // A message's data stops at the filled bytes' end, whatever its length says.
+    const uint8_t *end = control + m.msg_controllen;
+    /*@ loop invariant c == \null || (\base_addr(c) == \base_addr(control) && control <= (uint8_t *)c && (uint8_t *)(c + 1) <= end);
+        loop assigns c, *dgram;
+        loop variant c == \null ? 0 : end - (uint8_t *)c + 1;
+    */
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
-        size_t n = c->cmsg_len >= CMSG_LEN(0) ? c->cmsg_len - CMSG_LEN(0) : 0;
         const uint8_t *data = CMSG_DATA(c);
+        size_t n = c->cmsg_len >= CMSG_LEN(0) ? c->cmsg_len - CMSG_LEN(0) : 0;
+        if (n > (size_t)(end - data)) n = (size_t)(end - data);
         // A number is an int, or on some OSes for some types (IP_TOS) one byte.
         int number = 0;
         if (n >= sizeof number) memcpy(&number, data, sizeof number);
         else if (n == 1) number = data[0];
-        for (size_t k = 0; k < sizeof CONTROLS / sizeof *CONTROLS; k++) {
+        /*@ loop invariant 0 <= k <= NCONTROLS;
+            loop assigns k, *dgram;
+            loop variant NCONTROLS - k;
+        */
+        for (size_t k = 0; k < NCONTROLS; k++) {
             if (CONTROLS[k].level != c->cmsg_level || CONTROLS[k].type != c->cmsg_type) continue;
             switch (CONTROLS[k].field) {
             case SEGMENT: dgram->segment = (uint32_t)number; break;

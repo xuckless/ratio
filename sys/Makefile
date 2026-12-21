@@ -3,7 +3,7 @@
 #   make                  build/libratio_driver.a and build/libratio_driver.so (.dll on Windows)
 #   make test             build and run driver_test
 #   make fuzz             build driver_fuzz (clang) and run it for FUZZ_TIME seconds
-#   make prove            check common.c's contracts with Frama-C/WP (docs/DRIVER_PROOFS.md)
+#   make prove            check common.c's and socket.c's contracts with Frama-C/WP (docs/DRIVER_PROOFS.md)
 #   make prove-vacuity    check that no proved function's requires is contradictory
 #   make mutants          check that each mutant of proof/mutants.tsv fails its proof
 #   (the three in the framac/frama-c:33.0 image: proof/box.sh make prove prove-vacuity mutants)
@@ -91,6 +91,9 @@ PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned dr
 PROVE_BYTES_FCT := check_addr fill write_msg
 # These have goals Alt-Ergo proves only split, one per path and conjunct (-wp-split).
 PROVE_SPLIT_FCT := enqueue free_lent ratio_buf_alloc take_buf_held drain_closed
+# socket.c's moves between ratio_addr and ratio_dgram and the OS's sockaddrs and control messages,
+# in the Bytes model, over glibc's layouts (proof/include); __cmsg_nxthdr is glibc's, copied there.
+PROVE_SOCKET_FCT := to_sockaddr from_sockaddr add_control to_control from_control __cmsg_nxthdr
 comma := ,
 list = $(subst $(eval) ,$(comma),$(strip $(1)))
 # -wp-alias-vars=table keeps the handle table in WP's heap. Kept as a plain logic value, as WP
@@ -100,25 +103,34 @@ list = $(subst $(eval) ,$(comma),$(strip $(1)))
 PROVE_TIMEOUT ?= 60
 PROVE_PAR ?= 6
 FRAMA_C := frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -wp -wp-rte -wp-init-const -wp-alias-vars=table \
-	-wp-prover alt-ergo -wp-timeout $(PROVE_TIMEOUT) -wp-par $(PROVE_PAR) -wp-memlimit 1500 -wp-cache none
+	-wp-prover alt-ergo -wp-timeout $(PROVE_TIMEOUT) -wp-par $(PROVE_PAR) -wp-memlimit 1500 -wp-cache none \
+	-cpp-frama-c-compliant
+# Frama-C's preprocessor: proof/include ahead of Frama-C's libc, for the headers socket.c needs that
+# it lacks or lays out unlike glibc. In CPP, which Frama-C reads, as vacuity.sh splits the command.
+prove prove-vacuity mutants: export CPP := gcc -C -E -I. -Iproof/include
 # Each run with functions: name:functions. Its WP options by name, in PROVE_Name. The lemmas,
 # which -wp-fct leaves out, are a run of their own with no functions (PROVE_LEMMAS= drops it).
 PROVE_LEMMAS ?= Lemma:
-PROVE_RUNS = $(foreach r,Typed Bytes Split,$(if $(strip $(PROVE_$(r)_FCT)),$(r):$(call list,$(PROVE_$(r)_FCT)))) $(PROVE_LEMMAS)
+PROVE_RUNS = $(foreach r,Typed Bytes Split Socket,$(if $(strip $(PROVE_$(r)_FCT)),$(r):$(call list,$(PROVE_$(r)_FCT)))) $(PROVE_LEMMAS)
 PROVE_Typed_FCT = $(PROVE_FCT)
 PROVE_Bytes_FCT = $(PROVE_BYTES_FCT)
 PROVE_Split_FCT = $(PROVE_SPLIT_FCT)
+PROVE_Socket_FCT = $(PROVE_SOCKET_FCT)
 PROVE_Typed := -wp-model Typed
 PROVE_Bytes := -wp-model Bytes
 PROVE_Split := -wp-model Typed -wp-split
+PROVE_Socket := -wp-model Bytes
 PROVE_Lemma := -wp-model Typed -wp-prop=@lemma
 
+# First the arithmetic the socket.c proofs take as given, against this libc (proof/cmsg_align.c).
 prove: | $(OUT)
+	$(CC) -O2 proof/cmsg_align.c -o $(OUT)/cmsg_align && $(OUT)/cmsg_align
 	test -n "$(PROVE_RUNS)" || exit 1; rm -f $(OUT)/prove-*.log; status=0; \
 	for run in $(PROVE_RUNS); do \
 		log=$(OUT)/prove-$${run%%:*}.log; \
-		case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; Lemma:*) o='$(PROVE_Lemma)';; esac; \
-		fct=$${run#*:}; $(FRAMA_C) $$o common.c $${fct:+-wp-fct $$fct} > $$log 2>&1 || status=1; \
+		f=common.c; case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; \
+			Socket:*) o='$(PROVE_Socket)'; f=socket.c;; Lemma:*) o='$(PROVE_Lemma)';; esac; \
+		fct=$${run#*:}; $(FRAMA_C) $$o $$f $${fct:+-wp-fct $$fct} > $$log 2>&1 || status=1; \
 		grep -E '^\[wp\] \[(Timeout|Unknown|Failure|Unsuccess)|Proved goals|^\[kernel\].*[Ee]rror' $$log; \
 		grep -Eq 'Proved goals: +([0-9]+) / \1$$' $$log || status=1; \
 	done; test $$status = 0
@@ -127,12 +139,14 @@ prove: | $(OUT)
 # first in its body (proof/vacuity.sh).
 prove-vacuity: | $(OUT)
 	for run in $(filter-out Lemma:,$(PROVE_RUNS)); do \
-		case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; esac; \
-		proof/vacuity.sh $(OUT)/$${run%%:*} $(FRAMA_C) $$o -- $$(echo $${run#*:} | tr , ' ') || exit 1; \
+		f=common.c; case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; \
+			Socket:*) o='$(PROVE_Socket)'; f=socket.c;; esac; \
+		proof/vacuity.sh $(OUT)/$${run%%:*} $$f $(FRAMA_C) $$o -- $$(echo $${run#*:} | tr , ' ') || exit 1; \
 	done
 
-# Each row of proof/mutants.tsv is a change to common.c that `make prove` of its function must
-# reject (or, a known hole, still prove), docs/DRIVER_PROOFS.md "Mutants". MUTANTS_PAR at once.
+# Each row of proof/mutants.tsv is a change to common.c, socket.c or a proof header that `make prove`
+# of its function must reject (or, a known hole, still prove), docs/DRIVER_PROOFS.md "Mutants".
+# MUTANTS_PAR at once.
 MUTANTS_PAR ?= 3
 mutants: | $(OUT)
 	proof/mutants.sh $(OUT)/mutants proof/mutants.tsv $(MUTANTS_PAR) PROVE_TIMEOUT=$(PROVE_TIMEOUT) PROVE_PAR=$(PROVE_PAR)

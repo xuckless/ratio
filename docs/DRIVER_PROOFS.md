@@ -1,7 +1,8 @@
 # Proving the C driver with Frama-C
 
 The Rattle side of ratio rests on axioms about the C driver (`src/sys.rt`, [VERIFICATION.md](VERIFICATION.md) stages 3
-and 6). This page says what Frama-C/WP proves of `sys/common.c`, the bookkeeping every backend shares, what the proof
+and 6). This page says what Frama-C/WP proves of `sys/common.c`, the bookkeeping every backend shares, and of
+`sys/socket.c`'s address and control-message moves, what the proof
 assumes, how each proof was checked to mean something, and what is left. It states only results that were run.
 
 ```sh
@@ -21,13 +22,16 @@ not the machine:
 cd sys && proof/box.sh make prove prove-vacuity mutants
 ```
 
-`make prove` runs WP four times over `common.c`, three on their own list of functions in `sys/Makefile`:
+`make prove` runs WP five times, four over `common.c`, each but the last on its own list of functions in
+`sys/Makefile`:
 `PROVE_FCT` in WP's Typed model, `PROVE_BYTES_FCT` in its Bytes model (the functions that move structs in and out of
 bytes, which the Typed model refuses), and `PROVE_SPLIT_FCT` in the Typed model with `-wp-split`, one goal per path
 and conjunct, for a function whose whole goals are too large for Alt-Ergo. The fourth proves the file's lemmas, which
-a run limited to some functions leaves out. `make mutants` (`sys/proof/mutants.sh`)
-copies `sys/` once per row of `sys/proof/mutants.tsv`, applies that row's change to `common.c`, and proves that one
-function, `MUTANTS_PAR` mutants at once; a row's function written `bytes:f` or `split:f` is proved in that run. It
+a run limited to some functions leaves out. The fifth, `PROVE_SOCKET_FCT`, is `socket.c`'s, in the Bytes model
+([stage 4](#stage-4-socketcs-bounds)). `make mutants` (`sys/proof/mutants.sh`)
+copies `sys/` once per row of `sys/proof/mutants.tsv`, applies that row's change to `common.c`, `socket.c` or a proof
+header, and proves that one function, `MUTANTS_PAR` mutants at once; a row's function written `bytes:f`, `split:f` or
+`socket:f` is proved in that run. It
 fails if a verdict differs from the row's expected one, or a row's pattern isn't found exactly once.
 
 **No Z3, and only sound provers count.** Z3 4.16 under Why3 1.8.2 proves false goals: an earlier "276 of 276" for
@@ -272,12 +276,65 @@ NULL; `drain_closed` then drains it to CLOSED under the proof's sequential model
 threads push in between, while close sets the owner to 0 and before the stack is CLOSED, is GenMC's: `returns.c`
 races two give-back threads against the owner's call and close.
 
+## Stage 4: socket.c's bounds
+
+**50 functions, 3043 goals, Alt-Ergo only**: stage 3's 2606 and `socket.c`'s 437, in the Bytes model. Every goal
+proves at the pinned 60 s, the slowest in 22.9 s (one of `common.c`'s Typed goals, with an Eva run beside it);
+`socket.c`'s slowest takes 1.8 s. None proves `\false`
+at its entry.
+
+`socket.c` moves addresses and datagram metadata between the portable structs (`struct ratio_addr`,
+`struct ratio_dgram`) and the OS's sockaddrs and control messages: at push for SENDTO, CONNECT and SENDMSG
+(`check_addr`), at take for RECVFROM and RECVMSG (`write_msg`). Stage 4 proves those moves stay in their buffers, with
+`-wp-rte` as everywhere, in the Bytes model as `check_addr` and `fill` are.
+
+| Function | Proved |
+|---|---|
+| `to_sockaddr` | The contract `common.h` already gave it, trusted until now: -EAFNOSUPPORT exactly for a family that is none of INET, INET6, UNIX, -EINVAL exactly for a Unix path over `UNIX_PATH`, and on 0 a sockaddr of 1 ..= 128 bytes in the caller's 128. Each copy stays in its struct: a Unix path's at most 108 bytes into `sun_path`. |
+| `from_sockaddr` | Reads only the first `len` of the 128 bytes it is given, and none if `len` is out of 2 ..= 128; writes only the `ratio_addr`, whose family is a RATIO_AF_* and whose path is at most `UNIX_PATH` bytes (an ensures new in stage 4). |
+| `add_control` | One control message at `control + *used`: its header and `n` bytes of data within `CONTROL`, and `*used` moved by exactly `CMSG_SPACE(n)`, so the next starts aligned. |
+| `to_control` | The contract `common.h` gave it, trusted until now: 0, -EOPNOTSUPP or -EINVAL, and on 0 at most 240 bytes. The most it writes is 112: GSO, TOS and traffic class 24 each, IPv6 packet info 40. |
+| `from_control` | The walk over a RECVMSG's control messages reads only the first `min(len, 240)` bytes: each header lies wholly in them (`__cmsg_nxthdr`), and each message's data is cut at their end. The walk ends: each step moves forward. |
+| `__cmsg_nxthdr` | glibc's step from one control message to the next, copied: the next header lies wholly in the buffer, past this one, or there is none. |
+
+The proof is of the Linux build with glibc on x86-64: `socket.c`'s `__linux__` branches. The BSDs' and `_WIN32`'s
+are not checked, nor `socket.c`'s blocking helpers (`ratio_listen` and the rest), which only pass the proved
+functions' results to the OS.
+
+**Proof headers.** Frama-C's own libc can't parse `socket.c`, and where it can, it lays out what matters otherwise
+than glibc: it has no `netinet/udp.h`, no `struct in_pktinfo` and no CPU affinity in `sched.h`; its `in6_pktinfo`'s
+index is signed; and its `struct cmsghdr` is 12 bytes, a 4-byte length with the data at +12, where glibc's is 16, a
+`size_t` length with the data at +16. A bound proved over the first would not hold for the second. So
+`sys/proof/include` holds headers for Frama-C only, which `sys/Makefile` puts ahead of Frama-C's libc (`CPP`): each
+includes Frama-C's own and adds or replaces only those names, copied from glibc 2.43: the control message's layout,
+`CMSG_FIRSTHDR` and `__cmsg_nxthdr`'s body, the two packet-info structs, and the affinity names. `CMSG_ALIGN`,
+`CMSG_SPACE` and `CMSG_LEN` are Frama-C's, the same as glibc's.
+
+**A fix.** `from_control` read each message's data by the message's own length, so a last header near the end of the
+buffer with a large length would have made it read past the 240 bytes. The kernel never writes one: it cuts a
+message that doesn't fit and says so in its length. But the contract promised to read only those bytes, so each
+message's data is now cut at the end of the filled bytes (`uncontrol_clamp` below fails without it).
+
+**Trusted.** Two facts of arithmetic, as axioms beside `__cmsg_nxthdr`: `x & 7 == x % 8`, and glibc's two roundings
+agree, `CMSG_ALIGN(x) == x + __CMSG_PADDING(x)`, each for `x` below 2^32. WP has no law linking `&` to `%`, so
+Alt-Ergo can't prove either, alone or with WP's bitwise tactics, and the image has no other sound prover.
+`sys/proof/cmsg_align.c` checks both for every such `x` with the libc it is compiled with, and `make prove` runs it
+first. They are used only in `__cmsg_nxthdr`; the vacuity probes, which would prove `\false` from contradictory
+axioms, fail there as everywhere.
+
+**Contracts.** `to_sockaddr`'s two "exactly" clauses now read `ratio`'s fields at entry (`\old`). As written they read
+them after the call, and nothing said `ratio` and `addr` are apart, so as far as the proof knew the call's own writes
+could change the family they named. Every caller passes memory apart (`check_addr`'s peer and head), where the two
+readings agree. `add_control` and `__cmsg_nxthdr` are new contracts; `add_control` requires `n > 0` (each call passes a
+`sizeof`; memcpy's contract has an empty case Alt-Ergo couldn't use) and `__cmsg_nxthdr` a buffer below 4 GiB
+(`from_control`'s is at most 240 bytes).
+
 ## How the proofs were checked
 
 A proof can pass for the wrong reason. Each claim above passed three checks:
 
-1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 44
-   must fail, and do (0 of 44 proved). A proved probe would mean that function's requires are contradictory under
+1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 50
+   must fail, and do (0 of 50 proved). A proved probe would mean that function's requires are contradictory under
    WP's memory model, and its proofs empty. One was: kept as a plain value, as WP keeps a global whose address C
    never takes, the handle table made every live driver contradictory, and `owned` without its generation check
    still "proved". `-wp-alias-vars=table` fixed it (ISSUES.md, "Proof tool issues", 2).
@@ -286,7 +343,8 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
 3. **Behaviour.** No refactor below changes what the driver does: `make -C sys test`, the fuzzer (150 s each on
    io_uring and on epoll, ASan and UBSan) and `bazel test //:driver_test //:ratio_test` pass.
 
-101 mutants, the rows of `sys/proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39). All are
+115 mutants, the rows of `sys/proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
+stage 4's 14). All are
 killed; one is equivalent, explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
 clause at the point it must hold, so its failing is the clause's.
 
@@ -393,6 +451,20 @@ clause at the point it must hold, so its failing is the clause's.
 | `shut_driver` | `shut` | leave the slot's driver | ensures (16/17) |
 | `shut_serial` | `shut` | drop the serial | ensures (14/15) |
 | `close_owner` | `ratio_driver_close` | go on without a driver from `owned` | an assert, `shut`'s requires (16/19) |
+| `sock_unix_len` | `to_sockaddr` | accept a Unix path one byte over `UNIX_PATH` | ensures, a memory read (121/123) |
+| `sock_family` | `to_sockaddr` | accept family `NFAMILIES` | an index bound (122/123) |
+| `sock_size` | `to_sockaddr` | 20 bytes more for a Unix path | memcpy's source and destination (121/123) |
+| `unsock_len` | `from_sockaddr` | accept a sockaddr of 129 bytes | memcpy's source and destination (87/89) |
+| `unsock_room` | `from_sockaddr` | drop the path's cap at `sun_path` | an index bound, ensures, assigns, memcpy (83/87) |
+| `control_space` | `add_control` | move by `CMSG_LEN`, not `CMSG_SPACE` | ensures (17/18) |
+| `control_data` | `add_control` | copy one byte of data more | memcpy, assigns, ensures (10/18) |
+| `control_info6` | `to_control` | 200 bytes more of IPv6 packet info | `add_control`'s requires (74/76) |
+| `uncontrol_clamp` | `from_control` | drop the cut at the filled bytes' end | a memory access, memcpy's source (106/110) |
+| `uncontrol_len` | `from_control` | walk `len` bytes, past 240 | memory accesses, `__cmsg_nxthdr`'s requires (100/108) |
+| `uncontrol_info6` | `from_control` | read IPv6 packet info from a shorter message | memcpy's source (111/112) |
+| `uncontrol_number` | `from_control` | read an int from a message of 1 byte | memcpy's source (111/112) |
+| `nxthdr_room` | `__cmsg_nxthdr` | check room for a header, not with its padding | the `fits` assert (18/19) |
+| `nxthdr_len` | `__cmsg_nxthdr` | drop glibc's check of the length | the `fits` assert (15/16) |
 
 A first `len_tail`, `data_len + 1 < tail` for `data_len < tail`, still proved: the tail check is redundant, as data
 shorter than its tail wraps the payload's length past `RATIO_MAX_DATA`, which the next check refuses. The check stays,
@@ -417,10 +489,11 @@ Each assumption is written in the code next to what it covers.
 | A live driver's held and lent tables start their blocks (`\offset` 0), and its fds are below `DRIVER_FDS` (`slot_ok`, row 10) | `requires table_ok` of each owner call | `realloc` in `held_slot` and `lent_room` gives a whole block, and open refuses a driver with larger fds; neither is in a proved contract. No proved function writes a driver's fds or its tables' addresses, and, as with the rest of `table_ok` ([row 9](#row-9-the-return-stack)), no owner call proves it again for the next. |
 | `lent_room` keeps `SHARED_OK` and gives 0 exactly when the free list has an entry, else -ENOMEM; the cap only grows, the old entries stay as they were, and memory apart from the old table is apart from the new one | contract in `common.c` | It grows the lent table with `realloc`, which WP doesn't follow. The last clauses say the new table is new memory: a caller's pointers (`id`, `ptr`, `size`) and bytes (take_buf's `msg`, added in stage 3) stay apart from it. |
 | `backend_room` changes nothing and gives 0, -EBUSY or -ENOMEM; `backend_queue` keeps `SHARED_OK`, writing only the op's `op` field and its held bytes | `common.c`, under `__FRAMAC__` | Each backend's own queue, which common.c doesn't model. |
-| `to_sockaddr` refuses exactly a family that is none of INET, INET6, UNIX (-EAFNOSUPPORT) and a Unix path over `UNIX_PATH` (-EINVAL), and gives 1 ..= 128 bytes; `to_control` gives 0, -EOPNOTSUPP or -EINVAL and at most 240 bytes | contracts in `common.h` | `socket.c`, step 2 below, which needs the OS's sockaddr structs. |
+| glibc 2.43's control-message layout, `CMSG_FIRSTHDR`, `__cmsg_nxthdr` and packet-info structs, and its CPU affinity names, x86-64 | `sys/proof/include`, copied | Frama-C's libc lacks them or lays them out otherwise ([stage 4](#stage-4-socketcs-bounds)). The proof of `socket.c` is of the Linux build with glibc. |
+| `x & 7 == x % 8` and `CMSG_ALIGN(x) == x + __CMSG_PADDING(x)`, for `x` below 2^32 | axioms in `sys/proof/include/sys/socket.h` | WP has no law linking `&` to `%`. `sys/proof/cmsg_align.c` checks both for every such `x`, and `make prove` runs it. |
 | `memcpy` copies bytes into a struct | Frama-C's libc | Which struct a run of bytes is lies outside both models: `push`'s address checks are proved over the copy. |
-| The Bytes model is sound | `-wp-model Bytes` | Frama-C 33 calls it experimental. It proves only `check_addr` and `fill`, the two functions that move structs in and out of bytes; each is checked by mutants like the rest. |
-| WP's memory-model hypotheses: a pointer argument points into none of `common.c`'s globals (the handle table, `OPCODES`, `KINDS`, the fd bitmap) | stated by WP for each function (`Memory model hypotheses` in the log) | Callers pass the caller's or the driver's heap memory. |
+| The Bytes model is sound | `-wp-model Bytes` | Frama-C 33 calls it experimental. It proves only the functions that move structs in and out of bytes: `check_addr`, `fill`, `write_msg` and `socket.c`'s six; each is checked by mutants like the rest. |
+| WP's memory-model hypotheses: a pointer argument points into none of `common.c`'s globals (the handle table, `OPCODES`, `KINDS`, the fd bitmap) or `socket.c`'s (`FAMILIES`, `CONTROLS`) | stated by WP for each function (`Memory model hypotheses` in the log) | Callers pass the caller's or the driver's heap memory. |
 | `backend_notify` keeps the driver and gives at most 0 | `common.c` | A write to the backend's own fd or port. |
 | `backend_close` writes nothing common.c reads | `common.c`, under `__FRAMAC__` | It closes the backend's fds and frees its records and the driver's struct, which common.c doesn't model. |
 | `__builtin_clzll(x)` counts leading zeros | `sys/proof/proof.h` | A compiler builtin. Two of its ensures are special cases of the first (`x < 2^26 ⇒ ≥ 38`, `x ≥ 64 ⇒ ≤ 57`), stated because no prover relates powers of two across a variable shift. |
@@ -532,8 +605,7 @@ In the order it will be done:
    every goal; the whole-list invariants of stage 3 (`lend`, above), which quantify over one index, already made
    goals of functions that never touch the list time out at 60 s. So it is not tried. A route that might fit is a
    ghost owner per block, written by the few functions that move one, so each goal reads one owner, not every pair.
-3. **`socket.c`'s bounds**: `to_sockaddr`, `from_sockaddr` and `from_control`, whose contracts are trusted today.
-4. **An Eva pass** over `common.c` and `socket.c` for run-time errors in the functions WP doesn't reach.
+3. **An Eva pass** over `common.c` and `socket.c` for run-time errors in the functions WP doesn't reach.
 
 Not planned for WP: `uring.c`, `epoll.c`, `kqueue.c` and `iocp.c` talk to the kernel through structs that would need
 modelling first, and the concurrent parts are a model checker's (GenMC, [below](#concurrency-the-lock-free-code-under-genmc)), not WP's.

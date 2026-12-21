@@ -108,13 +108,14 @@ void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgra
     requires \separated((uint8_t *)addr + (0 .. 127), len);
     assigns ((uint8_t *)addr)[0 .. 127], *len;
     ensures \result == 0 || \result == -RATIO_EAFNOSUPPORT || \result == -RATIO_EINVAL;
-    ensures \result == -RATIO_EAFNOSUPPORT <==> ratio->family == RATIO_AF_NONE || ratio->family > RATIO_AF_UNIX;
-    ensures \result == -RATIO_EINVAL <==> ratio->family == RATIO_AF_UNIX && ratio->len > UNIX_PATH;
+    ensures \result == -RATIO_EAFNOSUPPORT <==> \old(ratio->family) == RATIO_AF_NONE || \old(ratio->family) > RATIO_AF_UNIX;
+    ensures \result == -RATIO_EINVAL <==> \old(ratio->family) == RATIO_AF_UNIX && \old(ratio->len) > UNIX_PATH;
     ensures \result == 0 ==> 0 < *len <= 128;
 */
 int to_sockaddr(const struct ratio_addr *ratio, void *addr, int32_t *len);
 /*@ requires \valid_read((uint8_t *)addr + (0 .. 127)) && \valid(ratio);
     assigns *ratio;
+    ensures ratio->family <= RATIO_AF_UNIX && ratio->len <= UNIX_PATH;
 */
 void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio);
 

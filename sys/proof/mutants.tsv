@@ -100,3 +100,17 @@ drain_open	split:drain_closed	killed	free_returns(d, CLOSED);	free_returns(d, NU
 shut_driver	shut	killed	    table[slot].driver = NULL;\n	
 shut_serial	shut	killed	    lent_serials[slot] = d->lent_serial;\n	
 close_owner	ratio_driver_close	killed	    if (!d) return -RATIO_EBADF;\n    lock_table();\n    //@ assert slot_ok	    lock_table();\n    //@ assert slot_ok
+sock_unix_len	socket:to_sockaddr	killed	if (ratio->len > UNIX_PATH) return	if (ratio->len > UNIX_PATH + 1) return
+sock_family	socket:to_sockaddr	killed	ratio->family >= NFAMILIES) return	ratio->family > NFAMILIES) return
+sock_size	socket:to_sockaddr	killed	size += (socklen_t)ratio->len;	size += (socklen_t)ratio->len + 20;
+unsock_len	socket:from_sockaddr	killed	len > (int32_t)sizeof s) return;	len > (int32_t)sizeof s + 1) return;
+unsock_room	socket:from_sockaddr	killed	        if (room > sizeof un->sun_path) room = sizeof un->sun_path;\n	
+control_space	socket:add_control	killed	*used += (uint32_t)CMSG_SPACE(n);	*used += (uint32_t)CMSG_LEN(n);
+control_data	socket:add_control	killed	(control + *used)), data, n);	(control + *used)), data, n + 1);
+control_info6	socket:to_control	killed	IPV6_PKTINFO, &info, sizeof info);	IPV6_PKTINFO, &info, sizeof info + 200);
+uncontrol_clamp	socket:from_control	killed	        if (n > (size_t)(end - data)) n = (size_t)(end - data);\n	
+uncontrol_len	socket:from_control	killed	.msg_controllen = len < CONTROL ? len : CONTROL}	.msg_controllen = len}
+uncontrol_info6	socket:from_control	killed	                struct in6_pktinfo info;\n                if (n < sizeof info) break;\n	                struct in6_pktinfo info;\n
+uncontrol_number	socket:from_control	killed	if (n >= sizeof number) memcpy	if (n >= 1) memcpy
+nxthdr_room	socket:__cmsg_nxthdr	killed	 < __size_needed) ||	 < sizeof(struct cmsghdr)) ||
+nxthdr_len	socket:__cmsg_nxthdr	killed	 ||\n        ((size_t)(__msg_control_ptr + __mhdr->msg_controllen - __cmsg_ptr - __size_needed) < __cmsg->cmsg_len))	)
