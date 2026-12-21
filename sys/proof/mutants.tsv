@@ -61,3 +61,9 @@ take_head	take_held	killed	copy_bytes(out, held->bytes + held->msg, n);	copy_byt
 take_release	take_held	killed	    release(d, held);\n    return out ? (int)n : 0;	    return out ? (int)n : 0;
 take_busy	take_held	killed	    if (held->phase != FREED) return -RATIO_EBUSY;\n    //@ assert held_ok	    //@ assert held_ok
 write_msg_room	bytes:write_msg	killed	if (!msg || !size || msg_len < size) return;	if (!msg || !size) return;
+free_busy	split:free_lent	killed	    if (held && held->phase != FREED) return -RATIO_EBUSY;\n	
+free_stale	split:free_lent	killed	    if (!lent) return -RATIO_ENOENT;\n    uint32_t index	    uint32_t index
+free_release	split:free_lent	killed	    if (held) release(d, held);\n	
+unlend_phase	unlend	killed	{.next = d->lent_free, .phase = UNLENT}	{.next = d->lent_free, .phase = LENT}
+unlend_head	unlend	killed	    d->lent_free = index;\n	
+buf_free_id	ratio_buf_free	killed	    int r = free_lent(d, id);	    int r = free_lent(d, id + 1);

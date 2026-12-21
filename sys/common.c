@@ -1150,23 +1150,99 @@ int ratio_buf_alloc(int64_t handle, size_t len, uint64_t *id, uint8_t **ptr) {
     return 0;
 }
 
-// ratio_buf_free's work once the owner is known: 0, -ENOENT or -EBUSY.
+// Puts LENT entry `index` back on the free list, UNLENT: lend undone.
+/*@ requires SHARED_OK(d) && index < d->lent_cap && d->lent[index].phase == LENT;
+    assigns d->lent[index], d->lent_free;
+    ensures SHARED_OK(d);
+    ensures d->lent[index].phase == UNLENT && d->lent_free == index;
+    ensures \forall integer j; 0 <= j < d->lent_cap && j != index ==> d->lent[j] == \old(d->lent[j]);
+    ensures \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \old(d->held[j]);
+*/
+static void unlend(struct shared *d, uint32_t index) {
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->held[j].lent != index + 1 && d->held[j].lent <= d->lent_cap; */
+    d->lent[index] = (struct lent){.next = d->lent_free, .phase = UNLENT};
+    d->lent_free = index;
+    //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != index ==> d->lent[j] == \at(d->lent[j], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==>
+            held_val(\at(d->held[j], Pre), j, d, d->held, d->held_cap, d->lent, d->lent_cap); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> held_ok(d, j); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != index ==>
+            lent_val(\at(d->lent[j], Pre), d, d->held, d->held_cap, d->lent, d->lent_cap); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap ==> lent_ok(d, j); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->lent[d->held[j].lent - 1] == \at(d->lent[d->held[j].lent - 1], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> lent_linked(d, j); */
+    /*@ assert \forall integer k; 0 <= k < d->lent_cap ==> held_linked(d, k); */
+    /*@ assert \forall integer i_; 0 <= i_ < CLASSES * SPARES ==> d->spare[i_] == \at(d->spare[i_], Pre); */
+    /*@ assert \forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + d->spares[k_] ==> spare_ok(d, k_, j_); */
+}
+
+/*@ // Lent buffer `id` is HELD by an op the OS still has: freeing it would pull bytes from under the OS.
+    predicate busy(struct shared *d, uint64_t id) =
+        \let l = d->lent[id % RATIO_MAX_HELD];
+        l.phase == HELD && d->held[(uint32_t)l.user].phase != FREED;
+*/
+// ratio_buf_free's work once the owner is known: 0, -ENOENT or -EBUSY. A LENT buffer goes back to
+// the pool and its entry to the free list; a HELD one too once the OS let go of it, its held slot
+// first.
+/*@ requires SHARED_OK(d) && away(d) && d->slot < DRIVERS;
+    assigns d->lent[0 .. d->lent_cap - 1], d->lent_free, d->held[0 .. d->held_cap - 1].bytes,
+        d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
+    ensures SHARED_OK(d) && d->slot == \old(d->slot);
+    ensures table[d->slot].driver == \old(table[d->slot].driver) && table[d->slot].generation == \old(table[d->slot].generation);
+    ensures \result == 0 || \result == -RATIO_ENOENT || \result == -RATIO_EBUSY;
+    ensures \result == -RATIO_ENOENT ==> !lends(d, id);
+    ensures \result == -RATIO_EBUSY ==> lends(d, id) && busy(d, id);
+    ensures !\old(lends(d, id)) <==> \result == -RATIO_ENOENT;
+    ensures \old(lends(d, id) && busy(d, id)) <==> \result == -RATIO_EBUSY;
+    ensures \result == 0 ==> d->lent[id % RATIO_MAX_HELD].phase == UNLENT && d->lent_free == id % RATIO_MAX_HELD;
+    ensures \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \old(d->held[i]);
+*/
 static int free_lent(struct shared *d, uint64_t id) {
     struct lent *lent = lent_of(d, id);
     if (!lent) return -RATIO_ENOENT;
+    uint32_t index = (uint32_t)ID_INDEX(id);
     // A HELD buffer is free to go only once the OS let go of it: its held slot goes with it.
+    //@ assert lent_ok(d, index) && held_linked(d, index);
     struct held *held = lent->phase == HELD ? held_of(d, lent->user) : NULL;
     if (held && held->phase != FREED) return -RATIO_EBUSY;
     if (held) release(d, held);
-    unpool(d, lent->bytes, lent->class);
-    *lent = (struct lent){.next = d->lent_free, .phase = UNLENT};
-    d->lent_free = (uint32_t)(lent - d->lent);
+    //@ assert \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \at(d->held[i], Pre);
+    //@ assert away(d) && d->slot == \at(d->slot, Pre) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre);
+    //@ assert lent->phase == LENT && lent_ok(d, index);
+    uint8_t *bytes = lent->bytes;
+    unsigned k = lent->class;
+    unlend(d, index);
+    //@ assert \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \at(d->held[i], Pre);
+    //@ assert away(d) && d->slot == \at(d->slot, Pre) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre);
+    unpool(d, bytes, k);
+    //@ assert d->slot == \at(d->slot, Pre) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre);
+    //@ assert \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \at(d->held[i], Pre);
     return 0;
 }
 
+// axiom: a buffer the OS still has is never freed: -EBUSY, and it stays HELD (CONTRACT.md §6).
+/*@ requires table_ok && ids_left;
+    assigns thread_id, last_thread_id, table[(uint32_t)handle].returns,
+        drv(handle)->held[0 .. 2 * RATIO_MAX_HELD - 1].bytes, drv(handle)->lent[0 .. RATIO_MAX_HELD - 1], drv(handle)->lent_free,
+        drv(handle)->spare[0 .. CLASSES * SPARES - 1], drv(handle)->spares[0 .. CLASSES - 1], drv(handle)->spare_bytes;
+    ensures live(handle) ==> SHARED_OK(drv(handle));
+    ensures !live(handle) ==> \result == -RATIO_EBADF;
+    ensures \result == 0 || \result == -RATIO_EBADF || \result == -RATIO_ENOENT || \result == -RATIO_EBUSY;
+    ensures \result == -RATIO_ENOENT ==> !lends(drv(handle), id);
+    ensures \result == -RATIO_EBUSY ==> lends(drv(handle), id) && busy(drv(handle), id);
+    ensures \result == 0 ==> drv(handle)->lent[id % RATIO_MAX_HELD].phase == UNLENT;
+*/
 int ratio_buf_free(int64_t handle, uint64_t id) {
     struct shared *d = owned(handle);
-    return d ? free_lent(d, id) : -RATIO_EBADF;
+    if (!d) return -RATIO_EBADF;
+    //@ assert away(d) && d == drv(handle) && live(handle);
+    int r = free_lent(d, id);
+    //@ assert d == drv(handle) && live(handle);
+    return r;
 }
 
 #ifdef RATIO_TEST_HOOKS
