@@ -39,6 +39,59 @@ this file leaned on it and was withdrawn. The repro is [sys/proof/z3_unsound_rep
 the account is in [ISSUES.md](../ISSUES.md), "Proof tool issues (not Rattle)". Alt-Ergo 2.6.2 rejects every false
 goal of that repro.
 
+## Status
+
+Every function of the driver's C files, and what checks it. **Proved**: WP proves its contract and, with `-wp-rte`,
+every memory access, overflow and cast in it, for any state its requires allow (the model in brackets: Typed, Bytes,
+or Typed split). **Trusted**: its contract is assumed, for the reason given ([What is assumed](#what-is-assumed)).
+**Eva**: no contract, but in the Eva run of [stage 5](#stage-5-eva), whose alarms there are each explained. **None**:
+not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where named, are all that check it.
+
+### common.c
+
+| Function | State | Why |
+|---|---|---|
+| `class_of`, `any_driver_fd`, `keep_driver_fd`, `mark_driver_fds`, `self`, `owned`, `driver_fd`, `held_of`, `lent_of`, `release`, `reaped`, `arrived` | proved (Typed) | Stage 0. |
+| `ratio_driver_notify`, `ratio_buf_bytes`, `ratio_driver_take`, `ratio_driver_take_msg`, `take_held` | proved (Typed) | Stages 0 and 2. |
+| `check_opcode`, `check_user`, `check_len`, `check_path`, `check_flags`, `push`, `hold` | proved (Typed) | Stage 1. |
+| `check_addr`, `fill`, `write_msg` | proved (Bytes) | Stages 1 and 2: they move structs in and out of bytes. |
+| `enqueue` | proved (split) | Stage 1. |
+| `pooled`, `unpool`, `lend`, `lend_out`, `unlend`, `ratio_buf_free`, `ratio_driver_take_buf`, `ratio_driver_take_buf_msg`, `free_returns`, `shut`, `destroy`, `ratio_driver_close` | proved (Typed) | Stages 2 and 3. |
+| `free_lent`, `ratio_buf_alloc`, `take_buf_held`, `drain_closed` | proved (split) | Stage 3. |
+| `held_slot`, `lent_room` | trusted, Eva | They grow a table with `realloc`, which WP doesn't follow. |
+| `take_returns` | trusted, Eva | Its drain is `free_returns`', proved; what keeps every other driver's invariant is a frame Alt-Ergo couldn't follow in time. Other threads' pushes are GenMC's (`returns.c`). |
+| `ratio_buf_return` | Eva, GenMC | Another thread's push onto a driver's return stack: a compare-and-swap loop, which WP's sequential model can't follow. |
+| `ratio_driver_open` | Eva | Its table stores were never put under contract: the proved functions assume what open sets up (`table_ok`). |
+| `ratio_driver_push`, `ratio_driver_push_buf` | Eva | `owned`, then `push`: both proved, the wrappers not. |
+| `push_now`, `ratio_driver_drain` | Eva | Drain loops over waits and reaps of the backend, which have no contract. |
+| `lock_table`, `unlock_table` | Eva | A pthread mutex (an SRW lock on Windows): threads are TSan's, GenMC's and the tests'. |
+
+### socket.c
+
+| Function | State | Why |
+|---|---|---|
+| `to_sockaddr`, `from_sockaddr`, `add_control`, `to_control`, `from_control` | proved (Bytes) | Stage 4, the Linux build with glibc. |
+| `to_control`, `from_control` under `_WIN32` | none | Windows' two stubs: no control messages. |
+| `__cmsg_nxthdr` (glibc's, in `sys/proof/include`) | proved (Bytes) | Stage 4, with two trusted facts of arithmetic. |
+| `sockets_ready`, `open_socket`, `addr_in`, `kept`, `listen_on`, `ratio_listen`, `ratio_listen_shared`, `ratio_socket`, `ratio_bind_datagram`, `ratio_connect_datagram`, `ratio_local_addr`, `ratio_tcp_listen`, `ratio_tcp_socket`, `ratio_local_port`, `ratio_set_option`, `ratio_pin_thread` | Eva | Blocking calls to the OS, which hand it what the proved functions build; Frama-C's libc specifies the calls. |
+| `ratio_pin_thread` on other OSes, `sockets_ready` under `_WIN32` | none | Not the Linux build. |
+
+### posix.c, version.c
+
+| Function | State | Why |
+|---|---|---|
+| `error_of` (Linux), `ratio_close`, `ratio_clock_ns`, `open_flags`, `file_op`, `ratio_driver_version` | Eva | Thin calls to libc, or arithmetic. |
+| `error_of` (the BSDs' table) | none | Not the Linux build. |
+
+### The backends
+
+| File | Functions | State | Why |
+|---|---|---|---|
+| `uring.c` | `sys_setup`, `sys_enter`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `ratio_driver_wait`, `ratio_driver_wait_min`, `ratio_driver_reap`, `ratio_test_uring_features` | none; the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first. Its hooks' contracts in `common.c` are trusted. |
+| `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait_min`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratio_driver_wait`, `ratio_driver_wait_min`, `ratio_driver_reap`, `ratio_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
+| `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratio_driver_wait`, `ratio_driver_wait_min`, `ratio_driver_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
+| `iocp.c` | every function | none; the router's protocol GenMC's model (`routing.c`) | Windows. |
+
 ## Stage 0: what is proved
 
 **268 of 268 goals, Alt-Ergo only, 15 functions.** All still prove at a 20 s timeout, a third of the pinned 60 s,
