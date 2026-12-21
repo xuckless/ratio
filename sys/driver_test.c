@@ -868,6 +868,9 @@ static void shared_listeners(int64_t d) {
     CHECK("shared: a second on the same port", second >= 0, 1);
     CHECK("shared: a plain listener can't join", ratio_listen(&at, sizeof at, 16), -RATIO_EADDRINUSE);
     CHECK("shared: the incoming CPU", ratio_set_option(first, RATIO_OPT_INCOMING_CPU, 0), INCOMING);
+    // And none again (-1): on Linux 6.1+ a listener whose CPU is the connecting one's takes every
+    // connection, so a test thread on CPU 0 would leave the second with none below.
+    CHECK("shared: no incoming CPU", ratio_set_option(first, RATIO_OPT_INCOMING_CPU, -1), INCOMING);
     struct ratio_addr path = address(RATIO_AF_UNIX, "shared");
     CHECK("shared: no Unix path", ratio_listen_shared(&path, sizeof path, 16), -RATIO_EOPNOTSUPP);
     // The kernel picks a listener by the connection's hash: 32 connections reach both.
