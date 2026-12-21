@@ -8,6 +8,8 @@ from Rattle.ratio.types use lifecycle-OpEvent, Poll, Reap, Discard, Refuse
 from Rattle.ratio.types use lifecycle-TimerPhase, Armed, Fired, Cancelled
 from Rattle.ratio.types use lifecycle-TimerEvent, Due, Early, Disarm
 from Rattle.ratio.types use lifecycle-RingPhase, Serving, Draining, Closed, Leaked
+from Rattle.ratio.types use lifecycle-SubmitMode, AtOnce, Batched
+from Rattle.ratio.types use lifecycle-SubmitEvent, Hit, Miss, Batch
 from Rattle.ratio.types use lifecycle-RingEvent, Stop, Emptied, Expired
 from Rattle.ratio.types use lifecycle-JoinPhase, Empty, Filled, Taken, Dropped, Unsent
 from Rattle.ratio.types use lifecycle-JoinEvent, Fill, Claim, Detach, Abandon
@@ -89,6 +91,12 @@ ring_table Serving Stop = Some Draining
 ring_table Draining Emptied = Some Closed
 ring_table Draining Expired = Some Leaked
 ring_table _ _ = None
+
+-- How a worker submits a task run's ops, as `lifecycle::submit_next` moves it.
+abbrev pub submit_table : lifecycle-SubmitMode → lifecycle-SubmitEvent → lifecycle-SubmitMode
+submit_table _ Batch = AtOnce
+submit_table AtOnce Miss = Batched
+submit_table mode _ = mode
 
 -- A oneshot's value (a task's output too), as `lifecycle::join_next` moves it.
 abbrev pub join_table : lifecycle-JoinPhase → lifecycle-JoinEvent → Option lifecycle-JoinPhase

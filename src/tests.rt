@@ -1477,6 +1477,25 @@ fn every_chan_transition_matches_its_row() {
 }
 
 #[test]
+fn every_submit_transition_matches_its_row() {
+    use crate::lifecycle::{SubmitEvent, SubmitMode, submit_next};
+    use SubmitEvent::{Batch, Hit, Miss};
+    use SubmitMode::{AtOnce, Batched};
+    // (from, event, to): every cell, the ones Batched never sees included.
+    let rows: [(SubmitMode, SubmitEvent, SubmitMode); 6] = [
+        (AtOnce, Hit, AtOnce),
+        (AtOnce, Miss, Batched),
+        (AtOnce, Batch, AtOnce),
+        (Batched, Hit, Batched),
+        (Batched, Miss, Batched),
+        (Batched, Batch, AtOnce),
+    ];
+    for (i, (from, event, to)) in rows.into_iter().enumerate() {
+        assert_eq!(submit_next(from, event), to, "row {}", i);
+    }
+}
+
+#[test]
 fn every_ring_transition_matches_its_row() {
     use crate::lifecycle::{RingEvent, RingPhase, ring_next, settled};
     use RingEvent::{Emptied, Expired, Stop};

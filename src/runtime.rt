@@ -22,7 +22,9 @@
 //! - A task run that submitted ops hands them to the ring at once, and if one completes on
 //!   submit, its task goes to the front of the queue (at most `FRONT_RUNS` runs in a row) and
 //!   runs next, while its socket is in cache. This only reorders our own queue; what is
-//!   stealable and who wakes for it is as above.
+//!   stealable and who wakes for it is as above. An enter at once that wakes nobody (a
+//!   receive in a request and reply exchange) stops them until the next batch: the queued
+//!   tasks' ops then go in together, one enter for all (`lifecycle::submit_next`).
 //!
 //! No wake is lost. Every change to `Idle` happens under its lock, and so does every
 //! notify. A queue's length and its owner's activity are stored without the `Idle` lock and
@@ -57,7 +59,7 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::lifecycle::{self, Home, Lane, RingEvent, RingPhase, Role, Row, TimerPhase};
+use crate::lifecycle::{self, Home, Lane, RingEvent, RingPhase, Role, Row, SubmitEvent, SubmitMode, TimerPhase};
 use crate::op;
 use crate::slab::Slab;
 use crate::steal;
@@ -501,15 +503,16 @@ impl Local {
 
     /// Puts remote submissions on the ring, waits for `min_complete` completions, and handles
     /// them. The task whose id is `first`, if they wake it, goes to the front of the queue
-    /// (0: none; no task has that id). Gives how many ops it completed with ECANCELED.
-    fn poll_io(&self, min_complete: u32, first: usize) -> usize {
+    /// (0: none; no task has that id). Gives how many ops it completed with ECANCELED, and
+    /// whether they woke task `first`.
+    fn poll_io(&self, min_complete: u32, first: usize) -> (usize, bool) {
         // Only this thread borrows these, and only `submit` (from a poll) and `cancel` (which
         // falls back) do outside here, so both are free. Were one taken, nothing is reaped:
         // the completions wait in the ring for the next call.
-        let Ok(mut ops) = self.ops.try_borrow_mut() else { return 0 };
-        let Ok(mut driver) = self.driver.try_borrow_mut() else { return 0 };
-        let Ok(mut done) = self.done.try_borrow_mut() else { return 0 };
-        let Ok(mut wheel) = self.wheel.try_borrow_mut() else { return 0 };
+        let Ok(mut ops) = self.ops.try_borrow_mut() else { return (0, false) };
+        let Ok(mut driver) = self.driver.try_borrow_mut() else { return (0, false) };
+        let Ok(mut done) = self.done.try_borrow_mut() else { return (0, false) };
+        let Ok(mut wheel) = self.wheel.try_borrow_mut() else { return (0, false) };
         for op in self.own.submissions.drain() {
             driver.push(&op, &[]);
         }
@@ -537,14 +540,15 @@ impl Local {
             wheel.expire(sys::clock_ns());
         }
         self.reaping.set(false);
-        let Ok(mut woken) = self.woken.try_borrow_mut() else { return cancelled };
+        let Ok(mut woken) = self.woken.try_borrow_mut() else { return (cancelled, false) };
         if woken.is_empty() {
-            return cancelled;
+            return (cancelled, false);
         }
         let front = match woken.iter().position(|task| panics_only_if { ⊥ } { first != 0 && task.id() == first }) {
             Some(at) => woken.remove(at),
             None => None,
         };
+        let hit = front.is_some();
         // Pinned ones to our deque, the rest to our queue; `front` first in whichever it joins.
         let mut roaming = VecDeque::new();
         while let Some(task) = woken.pop_front() {
@@ -564,7 +568,7 @@ impl Local {
         if self.own.spare() > 0 {
             self.shared.wake_one(Some(self.index));
         }
-        cancelled
+        (cancelled, hit)
     }
 
     /// The next task to run here: pinned ones first, then our queue, then the injector and
@@ -758,6 +762,7 @@ where
     set_current(Rc::downgrade(&local));
     let mut ticks: u32 = 0;
     let mut search = Search::Uncounted;
+    let mut mode = SubmitMode::AtOnce;
     // The task that last ran and submitted, and how many such runs of it came in a row:
     // up to FRONT_RUNS of them may put it first, the next one goes to the back.
     let (mut last, mut runs): (usize, u32) = (0, 0);
@@ -769,9 +774,11 @@ where
         let fair = ticks % FAIRNESS_INTERVAL == 0;
         if fair {
             local.poll_io(0, 0);
+            mode = lifecycle::submit_next(mode, SubmitEvent::Batch);
         }
         let Some(task) = local.next_task(fair) else {
             search = local.park(search);
+            mode = lifecycle::submit_next(mode, SubmitEvent::Batch);
             continue;
         };
         // From here our queued tasks are stealable: wake a thief for them, or pass the search on.
@@ -786,10 +793,15 @@ where
         task.run(local.index);
         local.own.activity.store(LOOKING, Ordering::Release);
         // What the task submitted goes in now, and if it completes at once, the task runs next.
-        if local.pushed.get() {
+        if local.pushed.get() && mode == SubmitMode::AtOnce {
             runs = if id == last { runs % (FRONT_RUNS + 1) + 1 } else { 1 };
             last = id;
-            local.poll_io(0, if runs <= FRONT_RUNS { id } else { 0 });
+            // Past FRONT_RUNS the task goes to the back whatever completes: no Hit or Miss.
+            let front = runs <= FRONT_RUNS;
+            let (_, woke) = local.poll_io(0, if front { id } else { 0 });
+            if front {
+                mode = lifecycle::submit_next(mode, if woke { SubmitEvent::Hit } else { SubmitEvent::Miss });
+            }
         }
     };
     // Draining: cancel every op the kernel holds, and reap until the slab and the driver hold
@@ -813,7 +825,7 @@ where
         if expired || (held == 0 && local.own.submissions.len() == 0) {
             break;
         }
-        cancelled = cancelled.saturating_add(local.poll_io(if held > 0 { 1 } else { 0 }, 0));
+        cancelled = cancelled.saturating_add(local.poll_io(if held > 0 { 1 } else { 0 }, 0).0);
     }
     if let Some((worker, key)) = armed {
         disarm(worker, key, &deadline);

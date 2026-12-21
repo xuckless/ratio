@@ -419,6 +419,47 @@ pub fn ring_next(phase: RingPhase, event: RingEvent) -> Option<RingPhase>
     }
 }
 
+/// How a worker hands its ring the ops a task run submitted (`runtime::work`).
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum SubmitMode {
+    /// At once, after the run: an op that completes on submit (a send, a receive whose bytes
+    /// are there) runs its task next, while its socket is in cache (`FRONT_RUNS`).
+    AtOnce,
+    /// With the next batch: an enter at once just woke nobody (a receive in a request and
+    /// reply exchange, which never completes on submit), so more would be syscalls for nothing.
+    Batched,
+}
+
+/// What happens to a worker's submit mode.
+#[derive(Clone, Copy, Drop)]
+pub enum SubmitEvent {
+    /// An enter at once woke the task it was made for.
+    Hit,
+    /// An enter at once woke nothing for that task.
+    Miss,
+    /// The worker handed the ring everything queued (its park's or its fair turn's poll).
+    Batch,
+}
+
+/// mode × event → next mode. Every change to how a worker submits is an arm here: add a mode or
+/// an arm, never a branch in `work`.
+#[total]
+pub fn submit_next(mode: SubmitMode, event: SubmitEvent) -> SubmitMode
+    ensures table { result ≡ specs.submit_table mode event }
+    // Batched lasts only until the next batch: depth-first comes back on its own.
+    ensures batch_resets { event ≡ types.Batch → result ≡ types.AtOnce }
+    // Only a miss stops entering at once.
+    ensures only_misses_batch { result ≡ types.Batched → (event ≡ types.Miss ⊎ mode ≡ types.Batched) }
+{
+    match (mode, event) {
+        (_, SubmitEvent::Batch) => SubmitMode::AtOnce,
+        (SubmitMode::AtOnce, SubmitEvent::Miss) => SubmitMode::Batched,
+        // Batched makes no enter at once, so it sees no Hit or Miss; were one to come, it
+        // keeps the mode until the batch.
+        (mode, _) => mode,
+    }
+}
+
 /// Where a oneshot's value is, between its `Sender` and `Receiver` (`sync::oneshot::Slot`); a
 /// spawned task's output goes through one to its `JoinHandle`.
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
