@@ -1,10 +1,10 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 
-# A UDP echo in C straight on libratio_driver, with the datagram metadata of driver 2.3
-# (sys/CONTRACT.md §8, "Datagram metadata"): bazel run //examples/dgram_echo -- 7007
+# A UDP echo in C straight on libratev, with the datagram metadata of driver 2.3
+# (libratev docs/CONTRACT.md §8, "Datagram metadata"): bazel run //examples/dgram_echo -- 7007
 cc_binary(
     name = "dgram_echo",
     srcs = ["main.c"],
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
-    deps = ["//sys:driver"],
+    deps = ["@libratev//:ratev"],
 )

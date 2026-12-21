@@ -111,7 +111,7 @@ pub fn encode_path(path: &[u8]) -> Option<Vec<u8>>
     Some(out)
 }
 
-/// The size in a STATX's `struct ratio_stat`, of which `count` bytes arrived. `None` if fewer than
+/// The size in a STATX's `struct ratev_stat`, of which `count` bytes arrived. `None` if fewer than
 /// all of it, or past `i64::MAX`, which no file has: the claim rests on nothing the driver wrote.
 pub fn decode_len(bytes: &[u8], count: usize) -> Option<u64>
     ensures { elim result [ Some it ↦ it ≤ 9223372036854775807 | None ↦ ⊤ ] }

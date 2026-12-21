@@ -12,3 +12,11 @@ local_path_override(
 bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "rules_cc", version = "0.2.18")
 bazel_dep(name = "rules_shell", version = "0.8.0")
+
+# The C driver: libratev, the only C and the only code that makes syscalls.
+bazel_dep(name = "libratev", version = "2.6")
+git_override(
+    module_name = "libratev",
+    commit = "9601b5fe48578ed5117ba68b778150f4b2c5e5f7",
+    remote = "https://github.com/xuckless/libratev.git",
+)

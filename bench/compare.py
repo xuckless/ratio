@@ -11,7 +11,7 @@ thread, so it runs only at 1 worker. epoll-r1 and epoll-r4 are epoll capped at 1
 readiness event, fair baselines. Each run also records echo_load's spread (fairness). Each run's server CPU is read from /proc and from
 `perf stat -p` (task-clock, user cycles). Servers are started here and killed by PID. Ports
 8100-8149. A summary of medians goes to stderr. ratio-epoll and driver-epoll are ratio and the
-driver echo on the driver's epoll backend (RATIO_BACKEND=epoll). To run a subset, set
+driver echo on the driver's epoll backend (RATEV_BACKEND=epoll). To run a subset, set
 COMPARE_SERVERS (names, comma-separated), COMPARE_WORKERS (1 or all) and COMPARE_MODES
 (throughput, latency).
 """
@@ -40,7 +40,7 @@ SERVERS = {
     "ratio-epoll": ("ratio_echo", [], True),
     "driver-epoll": ("driver_echo", ["l"], False),
 }
-# Servers run with RATIO_BACKEND=epoll: the driver's epoll backend instead of io_uring.
+# Servers run with RATEV_BACKEND=epoll: the driver's epoll backend instead of io_uring.
 EPOLL_BACKEND = {"ratio-epoll", "driver-epoll"}
 if os.environ.get("COMPARE_SERVERS"):
     SERVERS = {n: SERVERS[n] for n in os.environ["COMPARE_SERVERS"].split(",")}
@@ -68,7 +68,7 @@ def start(name, workers, port):
     p = subprocess.Popen(["taskset", "-c", PLACEMENT[workers][0], f"{D}/{binary}", str(port),
                           *[a.format(w=workers) for a in extra]],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         env=dict(os.environ, RATIO_BACKEND="epoll" if name in EPOLL_BACKEND else "uring"))
+                         env=dict(os.environ, RATEV_BACKEND="epoll" if name in EPOLL_BACKEND else "uring"))
     for _ in range(200):
         try:
             socket.create_connection(("127.0.0.1", port)).close()

@@ -4,7 +4,7 @@
     python3 bench/decompose.py DIR ROUNDS WORKLOAD NAME=BINARY[:ARG...][%VAR=VALUE...] ...
     e.g. python3 bench/decompose.py $S 5 64x16384 epoll=epoll_echo:1 ring=uring_proto:e driver=driver_echo:le
          CPUS=0-7 python3 bench/decompose.py $S 5 http256 ratio=ratio_http:8:tpc tokio=tokio_http:8:tpc
-         ... ring=ratio_http:8:tpc nofd=ratio_http:8:tpc%RATIO_URING_OFF=ring_fd   (a server's own env)
+         ... ring=ratio_http:8:tpc nofd=ratio_http:8:tpc%RATEV_URING_OFF=ring_fd   (a server's own env)
 
 WORKLOAD is CONNSxSIZE, `echo_load throughput` with CONNS connections of SIZE-byte messages
 (8 threads), per MB; or httpCONNS, `http_load` over CONNS keep-alive connections (12

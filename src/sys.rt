@@ -1,21 +1,21 @@
-//! The C driver ABI (sys/driver.h), as Rattle sees it. Keep the two in step.
+//! The C driver ABI (ratev.h, from libratev), as Rattle sees it. Keep the two in step.
 //!
 //! Every import is `safe` with no clause, so a proof assumes each is safe at any
 //! arguments, on any thread, and touches only what its references point to, during
-//! the call. driver.h promises exactly that and driver_test.c checks it. The imports
+//! the call. ratev.h promises exactly that and driver_test.c checks it. The imports
 //! claim nothing about their results, so callers clamp every count they get back.
 //!
-//! `ratio_driver_push`, `wait`, `wait_min`, `reap`, `take`, `notify`, `ratio_clock_ns` and the
+//! `ratev_driver_push`, `wait`, `wait_min`, `reap`, `take`, `notify`, `ratev_clock_ns` and the
 //! lent-buffer imports are also axioms that they never panic: C code can't raise a Rattle panic.
 //! They are the imports that `Driver`'s methods, `Notifier::notify`, `clock_ns` and `Lease` call
 //! for the worker loop and `runtime::submit`; `open` and `close` get the same clause once
-//! something proved panic-free calls them. `ratio_driver_drain` is an axiom of the same kind:
+//! something proved panic-free calls them. `ratev_driver_drain` is an axiom of the same kind:
 //! C can't panic, and its result claims nothing (the caller acts on 0 alone, below).
 //!
 //! Lent buffers (driver 2.1, CONTRACT.md §6) add the only imports whose results reach memory
 //! the driver owns after the call: `lent_bytes` and `lent_bytes_mut` give a `Lease`'s bytes as
 //! a slice for as long as the `Lease` is borrowed. Their axioms are in their types, and are
-//! true because of how this module makes and spends a `Lease`; see `Lease`. `ratio_buf_return`
+//! true because of how this module makes and spends a `Lease`; see `Lease`. `ratev_buf_return`
 //! (driver 2.4) frees a `Lease`'s buffer from any thread; its axiom is the others' kind.
 
 use std::io;
@@ -34,11 +34,11 @@ pub const READABLE: u32 = 10;
 pub const SENDTO: u32 = 11;
 pub const RECVFROM: u32 = 12;
 pub const SEND_ZC: u32 = 13;
-/// RECV of one datagram, whose `ratio_msg` says if it was cut (driver 2.1).
+/// RECV of one datagram, whose `ratev_msg` says if it was cut (driver 2.1).
 pub const RECV_DGRAM: u32 = 14;
-/// One datagram, or GSO's many, with a `struct ratio_dgram` after its bytes (driver 2.3).
+/// One datagram, or GSO's many, with a `struct ratev_dgram` after its bytes (driver 2.3).
 pub const SENDMSG: u32 = 15;
-/// One datagram, or GRO's many coalesced, whose `struct ratio_dgram` take_msg gives (driver 2.3).
+/// One datagram, or GRO's many coalesced, whose `struct ratev_dgram` take_msg gives (driver 2.3).
 pub const RECVMSG: u32 = 16;
 /// Files (driver 2.5): open a path, sync, a file's length, cut or grow it.
 pub const OPENAT: u32 = 17;
@@ -46,7 +46,7 @@ pub const FSYNC: u32 = 18;
 pub const STATX: u32 = 19;
 pub const FTRUNCATE: u32 = 20;
 
-/// OPENAT's RATIO_O_* flags, and FSYNC's RATIO_FSYNC_DATA.
+/// OPENAT's RATEV_O_* flags, and FSYNC's RATEV_FSYNC_DATA.
 pub const O_READ: u64 = 1;
 pub const O_WRITE: u64 = 2;
 pub const O_APPEND: u64 = 4;
@@ -54,30 +54,30 @@ pub const O_CREATE: u64 = 8;
 pub const O_TRUNCATE: u64 = 16;
 pub const O_EXCL: u64 = 32;
 pub const FSYNC_DATA: u64 = 1;
-/// RATIO_FILE_PATH_MAX: OPENAT's path, its NUL included.
+/// RATEV_FILE_PATH_MAX: OPENAT's path, its NUL included.
 pub const FILE_PATH_MAX: usize = 4096;
-/// driver.h's `struct ratio_stat`: the size (u64).
+/// ratev.h's `struct ratev_stat`: the size (u64).
 pub const STAT_BYTES: usize = 8;
 
-/// driver.h's `struct ratio_addr`, as bytes: family (u16), port (u16), scope (u32), path
+/// ratev.h's `struct ratev_addr`, as bytes: family (u16), port (u16), scope (u32), path
 /// length (u32), then `PATH_MAX` bytes of address or path, all in the host's byte order.
 pub const ADDR_BYTES: usize = 120;
-/// driver.h's `struct ratio_msg`: a `ratio_addr`, its flags (u32), and 4 bytes reserved.
+/// ratev.h's `struct ratev_msg`: a `ratev_addr`, its flags (u32), and 4 bytes reserved.
 pub const MSG_BYTES: usize = 128;
 pub const PATH_MAX: usize = 108;
-/// driver.h's `struct ratio_dgram`: a `ratio_addr` (the peer), flags (u32), segment (u32), a
-/// `ratio_addr` (the local address), tos (u32), ifindex (u32). Its first 128 bytes are a
-/// `struct ratio_msg`.
+/// ratev.h's `struct ratev_dgram`: a `ratev_addr` (the peer), flags (u32), segment (u32), a
+/// `ratev_addr` (the local address), tos (u32), ifindex (u32). Its first 128 bytes are a
+/// `struct ratev_msg`.
 pub const DGRAM_BYTES: usize = 256;
-/// RATIO_AF_*.
+/// RATEV_AF_*.
 pub const AF_NONE: u16 = 0;
 pub const AF_INET: u16 = 1;
 pub const AF_INET6: u16 = 2;
 pub const AF_UNIX: u16 = 3;
-/// RATIO_MSG_TRUNC: the datagram was longer than its buffer.
+/// RATEV_MSG_TRUNC: the datagram was longer than its buffer.
 pub const MSG_TRUNC: u32 = 1;
 
-/// RATIO_OPT_*, for `ratio_set_option`.
+/// RATEV_OPT_*, for `ratev_set_option`.
 pub const OPT_GRO: u32 = 1;
 pub const OPT_RECV_TOS: u32 = 2;
 pub const OPT_PKTINFO: u32 = 3;
@@ -92,40 +92,40 @@ pub const AT_CURSOR: u64 = u64::MAX;
 /// The `user` of ops whose completion nobody waits for, such as cancels.
 pub const UNWATCHED: u64 = 0;
 
-// Errors are driver.h's RATIO_E* values, the same on every OS (sys/CONTRACT.md, "Errors").
+// Errors are ratev.h's RATEV_E* values, the same on every OS (libratev docs/CONTRACT.md, "Errors").
 
-/// RATIO_EAGAIN: ACCEPT found no connection waiting.
+/// RATEV_EAGAIN: ACCEPT found no connection waiting.
 pub const EAGAIN: i32 = 11;
 
-/// RATIO_EIO, for a failure with no error of its own.
+/// RATEV_EIO, for a failure with no error of its own.
 pub const EIO: i32 = 5;
 
-/// RATIO_EBUSY: the submission queue is full, or a worker's ring is already in use.
+/// RATEV_EBUSY: the submission queue is full, or a worker's ring is already in use.
 pub const EBUSY: i32 = 16;
 
-/// RATIO_EPERM: an op submitted off a runtime worker.
+/// RATEV_EPERM: an op submitted off a runtime worker.
 pub const EPERM: i32 = 1;
 
-/// RATIO_EMSGSIZE: a datagram longer than the buffer it arrived in.
+/// RATEV_EMSGSIZE: a datagram longer than the buffer it arrived in.
 pub const EMSGSIZE: i32 = 90;
 
-/// RATIO_EINVAL: an argument out of range, such as a SENDMSG's local address of no IP family.
+/// RATEV_EINVAL: an argument out of range, such as a SENDMSG's local address of no IP family.
 pub const EINVAL: i32 = 22;
 
-/// RATIO_EDESTADDRREQ: a SENDMSG naming no peer on a socket with none (Linux).
+/// RATEV_EDESTADDRREQ: a SENDMSG naming no peer on a socket with none (Linux).
 pub const EDESTADDRREQ: i32 = 89;
 
-/// RATIO_EOPNOTSUPP: what the OS can't do: a socket option it lacks (GRO off Linux, an IP
+/// RATEV_EOPNOTSUPP: what the OS can't do: a socket option it lacks (GRO off Linux, an IP
 /// option on a Unix socket), or metadata it can't send.
 pub const EOPNOTSUPP: i32 = 95;
 
-/// RATIO_ENOENT: push_buf of a lent buffer this driver didn't lend (another worker's).
+/// RATEV_ENOENT: push_buf of a lent buffer this driver didn't lend (another worker's).
 pub const ENOENT: i32 = 2;
 
-/// RATIO_ENOMEM: no memory, or no room to lend.
+/// RATEV_ENOMEM: no memory, or no room to lend.
 pub const ENOMEM: i32 = 12;
 
-/// RATIO_ECANCELED: an op a cancel stopped.
+/// RATEV_ECANCELED: an op a cancel stopped.
 pub const ECANCELED: i32 = 125;
 
 #[repr(C)]
@@ -163,13 +163,13 @@ pub struct Done {
 }
 
 /// A buffer the driver lent out (CONTRACT.md §6, "Lent buffers"): `size` bytes at `ptr`, of
-/// which the first `len` are the data. Its head is driver.h's `struct ratio_lent`.
+/// which the first `len` are the data. Its head is ratev.h's `struct ratev_lent`.
 ///
-/// It is linear and only this module makes one: `Driver::lease`, from `ratio_buf_alloc`, and
-/// `Driver::take_lease`, from `ratio_driver_take_buf_msg`, each from a buffer the driver has
+/// It is linear and only this module makes one: `Driver::lease`, from `ratev_buf_alloc`, and
+/// `Driver::take_lease`, from `ratev_driver_take_buf_msg`, each from a buffer the driver has
 /// just made LENT. Its bytes are then the holder's alone until one of two things spends it:
 /// `Driver::push_lease`, which hands it to an op (the driver owns it again, until a take makes
-/// a new `Lease` of it), or the drop, which gives it back (`ratio_buf_return`). The driver
+/// a new `Lease` of it), or the drop, which gives it back (`ratev_buf_return`). The driver
 /// touches no LENT buffer, and frees one only when its id is given back, not even at close; no
 /// other `Lease` has its id. So while a `Lease` lives, `ptr` is valid for `size` bytes and
 /// nothing but the `Lease` reaches them, on any thread: the axiom of `lent_bytes` and
@@ -182,7 +182,7 @@ pub struct Lease {
     id: u64,
 }
 
-/// `ratio_buf_bytes`'s result, by the borrow it came from.
+/// `ratev_buf_bytes`'s result, by the borrow it came from.
 #[repr(C)]
 #[derive(Drop)]
 struct LentBytes<'a> {
@@ -198,61 +198,61 @@ struct LentBytesMut<'a> {
 unsafe extern "C" {
     // axiom (lent buffers): the `Lease`'s `size` bytes at `ptr`, readable for as long as it is
     // borrowed. True of every `Lease` (see there): C only puts its two fields in a slice.
-    #[link_name = "ratio_buf_bytes"]
+    #[link_name = "ratev_buf_bytes"]
     safe fn lent_bytes<'a>(lease: &'a Lease) -> LentBytes<'a>
         panics_only_if { ⊥ };
     // axiom (lent buffers): the same, written too, and by nothing else while it is borrowed:
     // the `&mut` borrow excludes every other use of this `Lease`, and no other has its bytes.
-    #[link_name = "ratio_buf_bytes"]
+    #[link_name = "ratev_buf_bytes"]
     safe fn lent_bytes_mut<'a>(lease: &'a mut Lease) -> LentBytesMut<'a>
         panics_only_if { ⊥ };
-    safe fn ratio_buf_alloc(driver: i64, len: usize, id: &mut u64, ptr: &mut u64) -> i32
+    safe fn ratev_buf_alloc(driver: i64, len: usize, id: &mut u64, ptr: &mut u64) -> i32
         panics_only_if { ⊥ };
     // axiom (lent buffers): never panics, on any thread, at any id, and spends the id: the
     // driver frees its buffer (at once on its owner's thread, else at the owner's next call),
     // or drops a stale one. Only `Lease`'s drop calls it, so a `Lease`'s bytes are never
     // reached after. Its result claims nothing: a failure leaves the buffer allocated.
-    safe fn ratio_buf_return(id: u64) -> i32
+    safe fn ratev_buf_return(id: u64) -> i32
         panics_only_if { ⊥ };
-    safe fn ratio_driver_push_buf(driver: i64, op: &Op, id: u64, len: usize) -> i32
+    safe fn ratev_driver_push_buf(driver: i64, op: &Op, id: u64, len: usize) -> i32
         panics_only_if { ⊥ };
-    safe fn ratio_driver_take_buf_msg(driver: i64, user: u64, id: &mut u64, ptr: &mut u64, size: &mut usize, msg: &mut [u8]) -> i32
+    safe fn ratev_driver_take_buf_msg(driver: i64, user: u64, id: &mut u64, ptr: &mut u64, size: &mut usize, msg: &mut [u8]) -> i32
         panics_only_if { ⊥ };
-    safe fn ratio_driver_open(entries: u32) -> i64;
-    safe fn ratio_driver_close(driver: i64) -> i32;
-    safe fn ratio_driver_push(driver: i64, op: &Op, data: &[u8]) -> i32
+    safe fn ratev_driver_open(entries: u32) -> i64;
+    safe fn ratev_driver_close(driver: i64) -> i32;
+    safe fn ratev_driver_push(driver: i64, op: &Op, data: &[u8]) -> i32
         panics_only_if { ⊥ };
-    safe fn ratio_driver_wait(driver: i64, min_complete: u32) -> i32
+    safe fn ratev_driver_wait(driver: i64, min_complete: u32) -> i32
         panics_only_if { ⊥ };
-    safe fn ratio_driver_wait_min(driver: i64, min_complete: u32, min_usec: u32, max_ns: i64) -> i32
+    safe fn ratev_driver_wait_min(driver: i64, min_complete: u32, min_usec: u32, max_ns: i64) -> i32
         panics_only_if { ⊥ };
     // Claims nothing of its result: the wheel keeps its own time from going back.
-    safe fn ratio_clock_ns() -> u64
+    safe fn ratev_clock_ns() -> u64
         panics_only_if { ⊥ };
-    safe fn ratio_driver_reap(driver: i64, out: &mut [Done]) -> i32
+    safe fn ratev_driver_reap(driver: i64, out: &mut [Done]) -> i32
         panics_only_if { ⊥ };
-    safe fn ratio_driver_take_msg(driver: i64, user: u64, out: &mut [u8], msg: &mut [u8]) -> i32
+    safe fn ratev_driver_take_msg(driver: i64, user: u64, out: &mut [u8], msg: &mut [u8]) -> i32
         panics_only_if { ⊥ };
-    safe fn ratio_driver_notify(driver: i64) -> i32
+    safe fn ratev_driver_notify(driver: i64) -> i32
         panics_only_if { ⊥ };
     // axiom: C can't raise a Rattle panic. Its result claims nothing here; CONTRACT.md §11
     // promises that 0 means the driver holds no op's data, so its close frees all but LENT
     // buffers, and that anything else leaves what is held held, for the close to leak.
-    safe fn ratio_driver_drain(driver: i64, timeout_ms: i32) -> i32
+    safe fn ratev_driver_drain(driver: i64, timeout_ms: i32) -> i32
         panics_only_if { ⊥ };
 
     // axiom: C can't raise a Rattle panic. Its result claims nothing: a CPU number or -errno.
-    pub safe fn ratio_pin_thread(first: u32, count: u32) -> i32
+    pub safe fn ratev_pin_thread(first: u32, count: u32) -> i32
         panics_only_if { ⊥ };
 
-    pub safe fn ratio_listen(addr: &[u8], backlog: i32) -> i32;
-    pub safe fn ratio_listen_shared(addr: &[u8], backlog: i32) -> i32;
-    pub safe fn ratio_socket(family: u32) -> i32;
-    pub safe fn ratio_bind_datagram(addr: &[u8]) -> i32;
-    pub safe fn ratio_connect_datagram(fd: i32, addr: &[u8]) -> i32;
-    pub safe fn ratio_local_addr(fd: i32, addr: &mut [u8]) -> i32;
-    pub safe fn ratio_set_option(fd: i32, option: u32, value: i32) -> i32;
-    pub safe fn ratio_close(fd: i32) -> i32;
+    pub safe fn ratev_listen(addr: &[u8], backlog: i32) -> i32;
+    pub safe fn ratev_listen_shared(addr: &[u8], backlog: i32) -> i32;
+    pub safe fn ratev_socket(family: u32) -> i32;
+    pub safe fn ratev_bind_datagram(addr: &[u8]) -> i32;
+    pub safe fn ratev_connect_datagram(fd: i32, addr: &[u8]) -> i32;
+    pub safe fn ratev_local_addr(fd: i32, addr: &mut [u8]) -> i32;
+    pub safe fn ratev_set_option(fd: i32, option: u32, value: i32) -> i32;
+    pub safe fn ratev_close(fd: i32) -> i32;
 }
 
 /// A syscall's `got`: a count or fd, or `-errno`, which becomes the error.
@@ -281,7 +281,7 @@ pub fn count(got: i32, limit: usize) -> usize
 pub fn clock_ns() -> u64
     panics_only_if { ⊥ }
 {
-    ratio_clock_ns()
+    ratev_clock_ns()
 }
 
 /// One worker's ring. Only the thread that opened it can use or close it; the driver
@@ -293,7 +293,7 @@ pub struct Driver {
 
 impl Driver {
     pub fn open(entries: u32) -> io::Result<Driver> {
-        let handle = ratio_driver_open(entries);
+        let handle = ratev_driver_open(entries);
         if handle < 0 {
             // Errnos are below 4096; anything else from the driver is reported as EIO.
             let errno = if handle > -4096 { (-handle) as i32 } else { EIO };
@@ -308,7 +308,7 @@ impl Driver {
         panics_only_if { ⊥ }
     {
         loop {
-            let result = ratio_driver_push(self.handle, op, data);
+            let result = ratev_driver_push(self.handle, op, data);
             if result != -EBUSY {
                 return result;
             }
@@ -321,7 +321,7 @@ impl Driver {
     pub fn wait(&mut self, min_complete: u32)
         panics_only_if { ⊥ }
     {
-        ratio_driver_wait(self.handle, min_complete);
+        ratev_driver_wait(self.handle, min_complete);
     }
 
     /// `wait`, gathering: blocks until `min_complete` completions, or until one is ready and
@@ -329,7 +329,7 @@ impl Driver {
     pub fn wait_min(&mut self, min_complete: u32, min_usec: u32, max_ns: i64)
         panics_only_if { ⊥ }
     {
-        ratio_driver_wait_min(self.handle, min_complete, min_usec, max_ns);
+        ratev_driver_wait_min(self.handle, min_complete, min_usec, max_ns);
     }
 
     /// Fills the front of `out` with completions and says how many.
@@ -338,7 +338,7 @@ impl Driver {
         panics_only_if { ⊥ }
     {
         let limit = out.len();
-        count(ratio_driver_reap(self.handle, out), limit)
+        count(ratev_driver_reap(self.handle, out), limit)
     }
 
     /// Frees op `user`'s data after its completion, copying an output op's bytes into `out`,
@@ -346,7 +346,7 @@ impl Driver {
     pub fn take(&mut self, user: u64, out: &mut [u8], msg: &mut [u8])
         panics_only_if { ⊥ }
     {
-        ratio_driver_take_msg(self.handle, user, out, msg);
+        ratev_driver_take_msg(self.handle, user, out, msg);
     }
 
     /// Lends a buffer of `size` bytes, as a `Lease`.
@@ -355,7 +355,7 @@ impl Driver {
         panics_only_if { ⊥ }
     {
         let (mut id, mut ptr) = (0u64, 0u64);
-        let got = ratio_buf_alloc(self.handle, size, &mut id, &mut ptr);
+        let got = ratev_buf_alloc(self.handle, size, &mut id, &mut ptr);
         if got < 0 {
             return Err(got);
         }
@@ -369,7 +369,7 @@ impl Driver {
         panics_only_if { ⊥ }
     {
         loop {
-            let result = ratio_driver_push_buf(self.handle, op, lease.id, op.len as usize);
+            let result = ratev_driver_push_buf(self.handle, op, lease.id, op.len as usize);
             if result == 0 {
                 // The driver has the buffer: the lease is spent without the drop's free.
                 core::mem::forget(lease);
@@ -391,7 +391,7 @@ impl Driver {
         panics_only_if { ⊥ }
     {
         let (mut id, mut ptr, mut size) = (0u64, 0u64, 0usize);
-        let got = ratio_driver_take_buf_msg(self.handle, user, &mut id, &mut ptr, &mut size, msg);
+        let got = ratev_driver_take_buf_msg(self.handle, user, &mut id, &mut ptr, &mut size, msg);
         if got < 0 {
             self.take(user, &mut [], msg);
             return (got, None);
@@ -410,12 +410,12 @@ impl Driver {
     pub fn drain(&mut self, timeout_ms: i32) -> i32
         panics_only_if { ⊥ }
     {
-        ratio_driver_drain(self.handle, timeout_ms)
+        ratev_driver_drain(self.handle, timeout_ms)
     }
 
     /// Closes the ring. On another thread than the one that opened it, this does nothing.
     pub fn close(&mut self) {
-        ratio_driver_close(self.handle);
+        ratev_driver_close(self.handle);
     }
 }
 
@@ -429,7 +429,7 @@ impl Notifier {
     pub fn notify(&self)
         panics_only_if { ⊥ }
     {
-        ratio_driver_notify(self.handle);
+        ratev_driver_notify(self.handle);
     }
 }
 
@@ -498,6 +498,6 @@ impl Drop for Lease {
     fn drop(&mut self)
         panics_only_if { ⊥ }
     {
-        ratio_buf_return(self.id);
+        ratev_buf_return(self.id);
     }
 }

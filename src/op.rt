@@ -58,7 +58,7 @@ pub struct Inner {
 }
 
 /// How an op's bytes reach the driver: copied in and out (`bytes`), or lent (`lease`), in
-/// which case `bytes` is only room for the driver's `ratio_msg`.
+/// which case `bytes` is only room for the driver's `ratev_msg`.
 #[derive(Clone, Copy, Drop)]
 pub enum Carrier {
     Copied,
@@ -204,7 +204,7 @@ impl Inner {
 
 /// A pending op: awaiting it gives the syscall's result (or -errno) and its bytes. After a
 /// read or receive, the first `result` bytes are what arrived; after a RECVFROM, the bytes
-/// past the op's `len` hold the driver's `struct ratio_msg`. Its turn is an `Option` only
+/// past the op's `len` hold the driver's `struct ratev_msg`. Its turn is an `Option` only
 /// so that `drop` can take it.
 pub struct Op {
     cell: Arc<Cell>,
@@ -223,7 +223,7 @@ impl Op {
     }
 
     /// An op on `lease`'s buffer: it sends its first `op.len` bytes, or receives up to `op.len`
-    /// into it, and gives a lease back. `msg` is room for the driver's `ratio_msg`.
+    /// into it, and gives a lease back. `msg` is room for the driver's `ratev_msg`.
     pub fn lent(op: sys::Op, lease: sys::Lease, msg: Vec<u8>) -> Op
         ensures { (result.cell.first.len ≡ length msg) × elim result.user [ Some it ↦ specs.count it % 4 ≡ 0 | None ↦ ⊥ ] }
     {
@@ -250,7 +250,7 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
         ensures key { (it.new.user.name ≡ it.old.user.name) × (it.new.kernel.name ≡ it.old.kernel.name) × (it.new.len ≡ it.old.len) }
     {
         // Copied: the bytes past the op's `len` are room for a RECVFROM's or RECV_DGRAM's
-        // `ratio_msg` (`sys::MSG_BYTES`); the driver writes none for any other op. Lent: all of
+        // `ratev_msg` (`sys::MSG_BYTES`); the driver writes none for any other op. Lent: all of
         // them are, and the driver lends the buffer back.
         let lease = match it.carrier {
             Carrier::Copied => {
@@ -267,7 +267,7 @@ pub fn complete(entry: Submitted, got: i32, driver: &mut sys::Driver) {
     });
     // Nobody else knows the fd, so it has no op on the ring to cut off: closed at once.
     if let Some(fd) = orphan {
-        sys::ratio_close(fd);
+        sys::ratev_close(fd);
     }
     // Wake after unlocking: the woken task may be polled on another thread at once.
     if let Some(waker) = waker {
@@ -329,7 +329,7 @@ impl Drop for Op {
         { it.discard(user) });
         drop(waker);
         if let Some(fd) = orphan {
-            sys::ratio_close(fd);
+            sys::ratev_close(fd);
         }
         let Some((worker, key)) = held else { return };
         runtime::cancel(worker, sys::Op::cancel(key));

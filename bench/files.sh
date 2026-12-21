@@ -19,7 +19,7 @@ trap 'rm -f "$FILE"' EXIT INT TERM
 run() {
     backend=$1 dir=$2
     [ "$dir" = write ] && rm -f "$FILE"
-    out=$(RATIO_BACKEND=$backend perf stat -x, -e task-clock -o /dev/stderr taskset -c 2 "$BIN" "$dir" "$FILE" \
+    out=$(RATEV_BACKEND=$backend perf stat -x, -e task-clock -o /dev/stderr taskset -c 2 "$BIN" "$dir" "$FILE" \
         $([ "$dir" = write ] && echo "$MB") 1024 2>&1)
     seconds=$(echo "$out" | awk '/^files:/ { print $6 }')
     cpu=$(echo "$out" | awk -F, '/task-clock/ { print $1 }')

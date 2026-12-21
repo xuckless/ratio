@@ -50,9 +50,9 @@ THREADS = str(count(CPUS["load"]))
 # name: (binary in DIR, args template, env). {wl} is the workload's server kind (echo, proxy,
 # http); {up} the proxy's upstream port, empty for the others. A missing binary skips the row.
 SERVERS = {
-    "ratio-ws": ("ratio_{wl}", "{port} {w} ws {up}", {"RATIO_BACKEND": "uring"}),
-    "ratio-tpc": ("ratio_{wl}", "{port} {w} tpc {up}", {"RATIO_BACKEND": "uring"}),
-    "ratio-hybrid": ("ratio_{wl}", "{port} {w} hybrid {up}", {"RATIO_BACKEND": "uring"}),
+    "ratio-ws": ("ratio_{wl}", "{port} {w} ws {up}", {"RATEV_BACKEND": "uring"}),
+    "ratio-tpc": ("ratio_{wl}", "{port} {w} tpc {up}", {"RATEV_BACKEND": "uring"}),
+    "ratio-hybrid": ("ratio_{wl}", "{port} {w} hybrid {up}", {"RATEV_BACKEND": "uring"}),
     "tokio-mt": ("tokio_{wl}", "{port} {w} mt {up}", {}),
     "tokio-tpc": ("tokio_{wl}", "{port} {w} tpc {up}", {}),
     "monoio": ("monoio_{wl}", "{port} {w} tpc {up}", {}),

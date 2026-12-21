@@ -172,7 +172,7 @@ pub fn row(role: Role, pools: bool) -> Row
     }
 }
 
-/// Which of the process's allowed CPUs (`sys::ratio_pin_thread`'s first and count, count 0 for
+/// Which of the process's allowed CPUs (`sys::ratev_pin_thread`'s first and count, count 0 for
 /// all the rest) worker `index` of `role` pins to, when `shards` of the workers are Shards:
 /// shard i to the i'th, the pool to those the shards left. With no shards nothing is pinned.
 #[total]
@@ -371,7 +371,7 @@ pub enum RingPhase {
     /// slab and its driver hold nothing. Each completion releases its op as any does.
     Draining,
     /// Nothing is held: the close frees every byte of the driver's but LENT buffers, which are
-    /// their leases' (sys/CONTRACT.md §6).
+    /// their leases' (libratev docs/CONTRACT.md §6).
     Closed,
     /// The deadline passed with something still held: the close leaks it, rather than free
     /// memory the kernel may still write.

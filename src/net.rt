@@ -1,7 +1,7 @@
 //! Sockets over the driver: TCP and Unix streams, UDP and Unix datagrams, IPv4 and IPv6.
 //! Reads, writes, sends and receives take an owned buffer and give it back with the
 //! result, so one allocation serves a whole connection. An address is a `SocketAddr`,
-//! which crosses to the driver as its portable `struct ratio_addr`: no OS sockaddr is
+//! which crosses to the driver as its portable `struct ratev_addr`: no OS sockaddr is
 //! built here.
 //!
 //! `send_msg` and `recv_msg` (driver 2.3) carry what QUIC needs besides the bytes, as a
@@ -35,7 +35,7 @@ pub enum SocketAddr {
 }
 
 impl SocketAddr {
-    /// The driver's RATIO_AF_* for this address.
+    /// The driver's RATEV_AF_* for this address.
     fn family(&self) -> u16 {
         match self {
             SocketAddr::V4(..) => sys::AF_INET,
@@ -45,7 +45,7 @@ impl SocketAddr {
         }
     }
 
-    /// As the driver's `struct ratio_addr` (`sys::ADDR_BYTES`). A path longer than
+    /// As the driver's `struct ratev_addr` (`sys::ADDR_BYTES`). A path longer than
     /// `sys::PATH_MAX` keeps its length, so the driver refuses it.
     fn encode(&self) -> Vec<u8> {
         let (port, scope, bytes) = match self {
@@ -70,7 +70,7 @@ impl SocketAddr {
         out
     }
 
-    /// The address in a `struct ratio_addr`'s bytes. A family the driver doesn't name is
+    /// The address in a `struct ratev_addr`'s bytes. A family the driver doesn't name is
     /// `Unnamed`, and a path keeps at most `sys::PATH_MAX` bytes whatever its length field
     /// says: the claim rests on nothing the driver wrote.
     pub fn decode(bytes: &[u8]) -> SocketAddr
@@ -108,7 +108,7 @@ pub struct Received {
 }
 
 impl Received {
-    /// What a RECVFROM's or RECVMSG's `ratio_msg` (the head of a `ratio_dgram`) says of a
+    /// What a RECVFROM's or RECVMSG's `ratev_msg` (the head of a `ratev_dgram`) says of a
     /// datagram that left `count` bytes in the buffer.
     fn of(count: usize, msg: &[u8]) -> Received
         ensures {
@@ -120,8 +120,9 @@ impl Received {
     }
 }
 
-/// What a datagram carries besides its bytes and its peer (driver 2.3, sys/CONTRACT.md §8,
-/// "Datagram metadata"). Every field is in range by its type, whatever the driver wrote.
+/// What a datagram carries besides its bytes and its peer (driver 2.3, libratev
+/// docs/CONTRACT.md §8, "Datagram metadata"). Every field is in range by its type, whatever
+/// the driver wrote.
 /// All zero and `Unnamed` is a plain datagram.
 #[derive(Clone, Debug, PartialEq, Drop)]
 pub struct DgramMeta {
@@ -141,7 +142,7 @@ pub struct DgramMeta {
 }
 
 impl DgramMeta {
-    /// The metadata in a RECVMSG's `struct ratio_dgram`. Bytes too short for one are a plain
+    /// The metadata in a RECVMSG's `struct ratev_dgram`. Bytes too short for one are a plain
     /// datagram; a segment or TOS out of range is the most its field holds; the local address
     /// is valid as `SocketAddr::decode` makes it: the claim rests on nothing the driver wrote.
     pub fn decode(bytes: &[u8]) -> DgramMeta
@@ -160,7 +161,7 @@ impl DgramMeta {
         }
     }
 
-    /// As the driver's `struct ratio_dgram` (`sys::DGRAM_BYTES`), to `peer`: `Unnamed` is a
+    /// As the driver's `struct ratev_dgram` (`sys::DGRAM_BYTES`), to `peer`: `Unnamed` is a
     /// connected socket's peer.
     fn encode(&self, peer: &SocketAddr) -> Vec<u8> {
         let mut out = peer.encode();
@@ -202,7 +203,7 @@ pub enum SocketOption {
 
 /// Sets `option` of socket `fd`.
 fn set_option(fd: i32, option: SocketOption) -> io::Result<()> {
-    // Each option as the driver's RATIO_OPT_* and its int value.
+    // Each option as the driver's RATEV_OPT_* and its int value.
     let (name, value) = match option {
         SocketOption::Gro(on) => (sys::OPT_GRO, on as i32),
         SocketOption::RecvTos(on) => (sys::OPT_RECV_TOS, on as i32),
@@ -211,7 +212,7 @@ fn set_option(fd: i32, option: SocketOption) -> io::Result<()> {
         SocketOption::RecvBuffer(bytes) => (sys::OPT_RCVBUF, bytes),
         SocketOption::SendBuffer(bytes) => (sys::OPT_SNDBUF, bytes),
     };
-    sys::check(sys::ratio_set_option(fd, name, value))?;
+    sys::check(sys::ratev_set_option(fd, name, value))?;
     Ok(())
 }
 
@@ -220,14 +221,14 @@ struct Fd(i32);
 
 impl Drop for Fd {
     fn drop(&mut self) {
-        sys::ratio_close(self.0);
+        sys::ratev_close(self.0);
     }
 }
 
 /// The address `fd` is bound to.
 fn local_addr(fd: i32) -> io::Result<SocketAddr> {
     let mut bytes = vec![0u8; sys::ADDR_BYTES];
-    sys::check(sys::ratio_local_addr(fd, &mut bytes))?;
+    sys::check(sys::ratev_local_addr(fd, &mut bytes))?;
     Ok(SocketAddr::decode(&bytes))
 }
 
@@ -255,7 +256,7 @@ pub type UnixListener = Listener;
 pub type UnixStream = Stream;
 /// A datagram socket connected to one peer: it sends only there and receives only from it.
 /// It has no `send_to`, which the BSDs refuse on a connected socket and Linux and Windows
-/// don't (sys/CONTRACT.md §8), so ratio behaves the same everywhere.
+/// don't (libratev docs/CONTRACT.md §8), so ratio behaves the same everywhere.
 #[derive(Drop)]
 pub struct ConnectedDatagram {
     fd: Fd,
@@ -270,7 +271,7 @@ impl Listener {
     /// Listens on `addr`; port 0 picks a free one (see `local_addr`). A Unix path must not
     /// exist yet.
     pub fn bind(addr: &SocketAddr) -> io::Result<Listener> {
-        let fd = sys::check(sys::ratio_listen(&addr.encode(), 1024))?;
+        let fd = sys::check(sys::ratev_listen(&addr.encode(), 1024))?;
         Ok(Listener { fd: Fd(fd) })
     }
 
@@ -279,9 +280,9 @@ impl Listener {
     /// CPU's own (SO_INCOMING_CPU) when the worker is pinned. Call it on each shard, from a
     /// task pinned there (`spawn_on`), and serve what it accepts with `spawn_local`.
     pub fn bind_shard(addr: &SocketAddr) -> io::Result<Listener> {
-        let listener = Listener { fd: Fd(sys::check(sys::ratio_listen_shared(&addr.encode(), 1024))?) };
+        let listener = Listener { fd: Fd(sys::check(sys::ratev_listen_shared(&addr.encode(), 1024))?) };
         if let Some(cpu) = runtime::cpu() {
-            sys::check(sys::ratio_set_option(listener.fd.0, sys::OPT_INCOMING_CPU, cpu))?;
+            sys::check(sys::ratev_set_option(listener.fd.0, sys::OPT_INCOMING_CPU, cpu))?;
         }
         Ok(listener)
     }
@@ -315,7 +316,7 @@ impl Listener {
 
 impl Stream {
     pub async fn connect(addr: &SocketAddr) -> io::Result<Stream> {
-        let stream = Stream { fd: Fd(sys::check(sys::ratio_socket(addr.family() as u32))?) };
+        let stream = Stream { fd: Fd(sys::check(sys::ratev_socket(addr.family() as u32))?) };
         let (result, _, _) = Op::new(sys::Op::of(sys::CONNECT, stream.fd.0, 0, 0), addr.encode()).await;
         sys::check(result)?;
         Ok(stream)
@@ -378,14 +379,14 @@ impl Datagram {
     /// A datagram socket bound to `addr`: UDP on an IP address (port 0 picks one), or Unix
     /// on a path. An empty path binds nothing: such a socket can send, but not be answered.
     pub fn bind(addr: &SocketAddr) -> io::Result<Datagram> {
-        let fd = sys::check(sys::ratio_bind_datagram(&addr.encode()))?;
+        let fd = sys::check(sys::ratev_bind_datagram(&addr.encode()))?;
         Ok(Datagram { fd: Fd(fd) })
     }
 
     /// The socket connected to `addr`: it sends there with `send`, and receives only from
     /// it. On an error the socket is closed.
     pub fn connect(self, addr: &SocketAddr) -> io::Result<ConnectedDatagram> {
-        sys::check(sys::ratio_connect_datagram(self.fd.0, &addr.encode()))?;
+        sys::check(sys::ratev_connect_datagram(self.fd.0, &addr.encode()))?;
         Ok(ConnectedDatagram { fd: self.fd })
     }
 
@@ -532,7 +533,7 @@ impl ConnectedDatagram {
     }
 }
 
-/// The flags of the driver's `struct ratio_msg`, after its sender; 0 if `msg` is short.
+/// The flags of the driver's `struct ratev_msg`, after its sender; 0 if `msg` is short.
 fn msg_flags(msg: &[u8]) -> u32 {
     if msg.len() < sys::MSG_BYTES { 0 } else { u32::from_ne_bytes([msg[120], msg[121], msg[122], msg[123]]) }
 }
@@ -614,7 +615,7 @@ async fn transfer_with(opcode: u32, fd: i32, buffer: Vec<u8>, tail: Vec<u8>) -> 
     }
 }
 
-/// A RECVMSG into `buffer`, with room for the driver's `struct ratio_dgram`: what came, its
+/// A RECVMSG into `buffer`, with room for the driver's `struct ratev_dgram`: what came, its
 /// sender and its metadata, all decoded from whatever the driver wrote.
 async fn receive_msg(fd: i32, buffer: Vec<u8>) -> (io::Result<(Received, DgramMeta)>, Vec<u8>)
     ensures {
@@ -634,7 +635,7 @@ async fn receive_msg(fd: i32, buffer: Vec<u8>) -> (io::Result<(Received, DgramMe
     }
 }
 
-/// Receives into all of `lease`'s buffer, with `msg` as room for the driver's `ratio_msg`.
+/// Receives into all of `lease`'s buffer, with `msg` as room for the driver's `ratev_msg`.
 /// Gives the lease back holding what came, and `msg`.
 async fn receive_lease(opcode: u32, fd: i32, lease: Lease, msg: Vec<u8>) -> (io::Result<Lease>, Vec<u8>)
     ensures { elim result.0 [ Ok it ↦ it.len ≤ it.size | Err _ ↦ ⊤ ] }

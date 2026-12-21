@@ -1239,7 +1239,7 @@ fn a_write_all_bigger_than_the_socket_buffer_arrives_whole() {
 
 #[test]
 fn a_write_the_driver_refuses_fails_at_once_and_gives_back_its_buffer() {
-    // The driver copies at most 64 MiB per op (RATIO_MAX_DATA); a bigger write ends with
+    // The driver copies at most 64 MiB per op (RATEV_MAX_DATA); a bigger write ends with
     // EINVAL without reaching the kernel, and the stream still works after it.
     const TOO_BIG: usize = (64 << 20) + 1;
     for workers in WORKER_COUNTS {

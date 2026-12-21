@@ -740,7 +740,7 @@ where
     let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     // A CPU past the process's allowed ones (more shards than CPUs) leaves the thread unpinned.
     let cpu = match lifecycle::cpus(own.role, number(index), number(shared.shards)) {
-        Some((first, count)) => sys::ratio_pin_thread(first, count),
+        Some((first, count)) => sys::ratev_pin_thread(first, count),
         None => -sys::EPERM,
     };
     let row = own.row;
@@ -1180,11 +1180,11 @@ pub fn cancel(worker: usize, op: sys::Op)
 }
 
 /// Closes `fd` with a CLOSE on this worker's ring, which nobody waits for: the ring cuts the fd's
-/// own ops off first. Off a worker, at once (`ratio_close`).
+/// own ops off first. Off a worker, at once (`ratev_close`).
 pub fn close(fd: i32) {
     let current = try_current();
     let Some(local) = &current.0 else {
-        sys::ratio_close(fd);
+        sys::ratev_close(fd);
         return;
     };
     cancel(local.index, sys::Op::of(sys::CLOSE, fd, 0, 0));

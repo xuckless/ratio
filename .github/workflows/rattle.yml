@@ -11,7 +11,6 @@ on:
       - "proofs/**"
       - "examples/**"
       - "bench/**"
-      - "sys/**"
       - "BUILD.bazel"
       - "MODULE.bazel"
       - "MODULE.bazel.lock"
@@ -88,9 +87,9 @@ jobs:
       - name: bazel build //:ratio
         run: bazel build //:ratio
       - name: bazel test //:ratio_test (io_uring)
-        run: bazel test //:ratio_test --test_env=RATIO_BACKEND=uring
+        run: bazel test //:ratio_test --test_env=RATEV_BACKEND=uring
       - name: bazel test //:ratio_test (epoll)
-        run: bazel test //:ratio_test --test_env=RATIO_BACKEND=epoll
+        run: bazel test //:ratio_test --test_env=RATEV_BACKEND=epoll
       - name: bazel test //examples/...
         run: bazel test //examples/...
       # main's runs only, so a pull request can't fill the cache that main's runs read.
