@@ -72,7 +72,7 @@ branch on role.
 - `wake_one` picks only a sleeper whose row steals or is injected: waking a shard for
   stealable work it can't take would lose the wake.
 - A Shard pins its thread to one CPU, the shard index'th of the process's allowed CPUs
-  (driver 2.6, `ratio_pin_thread`); the pool's threads are pinned to the CPUs the shards
+  (driver 2.6, `ratev_pin_thread`); the pool's threads are pinned to the CPUs the shards
   left, if any are left.
 
 ## API
@@ -107,13 +107,13 @@ the shard's task through the shard's inbox.
 
 ## Driver changes (2.6)
 
-- `ratio_listen_shared(addr, len, backlog)`: `ratio_listen` with SO_REUSEPORT (Linux; FreeBSD's
+- `ratev_listen_shared(addr, len, backlog)`: `ratev_listen` with SO_REUSEPORT (Linux; FreeBSD's
   load-balancing SO_REUSEPORT_LB; -EOPNOTSUPP on macOS, whose SO_REUSEPORT doesn't balance,
   and on Windows).
-- `RATIO_OPT_INCOMING_CPU` for `ratio_set_option`: SO_INCOMING_CPU (Linux; -EOPNOTSUPP
+- `RATEV_OPT_INCOMING_CPU` for `ratev_set_option`: SO_INCOMING_CPU (Linux; -EOPNOTSUPP
   elsewhere). Since Linux 6.1 a reuseport group prefers the listener whose incoming CPU is the
   CPU handling the connection's packets.
-- `ratio_pin_thread(first, count)`: pins the calling thread to the allowed CPUs numbered
+- `ratev_pin_thread(first, count)`: pins the calling thread to the allowed CPUs numbered
   `first .. first + count` (wrapping), and gives the first's CPU number (Linux; -EOPNOTSUPP
   elsewhere).
 

@@ -65,8 +65,8 @@ Three kernel-side io_uring ideas (poll-first receives, fewer enters, multishot r
 
 ## 6. One driver, three operating systems (18th–19th)
 
-The driver became `libratio_driver`, a C library with no Rattle in it (b6f0dfb), specified in
-[sys/CONTRACT.md](../sys/CONTRACT.md) (1030e45) and tested in CI on its own (8499142). A kqueue backend for macOS and
+The driver became `libratev`, a C library with no Rattle in it (b6f0dfb), specified in
+libratev's [CONTRACT.md](https://github.com/xuckless/libratev/blob/main/docs/CONTRACT.md) (1030e45) and tested in CI on its own (8499142). A kqueue backend for macOS and
 FreeBSD (e02d8cc) and an IOCP backend for Windows (8b067b9) followed, passing the same contract tests. The Rattle
 side stays on Linux: Rattle builds for x86-64 Linux only (1d6414e; ISSUES.md 5).
 
@@ -77,14 +77,14 @@ batch, but unbounded it let one connection hold the worker. ratio landed it with
 (5fe50a0, `FRONT_RUNS`): 1-worker throughput +26–30%. A 1 KB array zeroed on every reap, newly hot after that change,
 was found and fixed (98e8381). Then every slice of one worker's CPU was accounted against the nerfs, kernel included
 (cbfff23; [The account](../THROUGHPUT_NERFS.md#the-account)). Two surveys followed:
-[ALGORITHMS.md](ALGORITHMS.md) and [C_DRIVERS.md](C_DRIVERS.md).
+[ALGORITHMS.md](ALGORITHMS.md) and [C_DRIVERS.md](https://github.com/xuckless/libratev/blob/main/docs/C_DRIVERS.md).
 
 ## 8. Datagrams, then driver 2.1 and leases (19th)
 
 UDP and Unix sockets and IPv6 came to the driver (7c74f95) and the runtime, with proved output contracts (c6631d0).
 Driver 2.1 added lent buffers (5b3c929): zero copy that keeps the driver's ownership. ratio wraps them as a linear
 `Lease`, proved on two narrow axioms (2c8bf2d; [VERIFICATION.md](VERIFICATION.md), stage 6): about 6–7% less CPU per
-MB at one worker. 2.1 also brought `RATIO_RECV_DGRAM`, opt-in `RATIO_SEND_ZC` (which did not pay on loopback), a
+MB at one worker. 2.1 also brought `RATEV_RECV_DGRAM`, opt-in `RATEV_SEND_ZC` (which did not pay on loopback), a
 drain at close, and an IOCP router without the global lock per batch.
 
 ## 9. Fairness, and a correction (19th)
@@ -102,7 +102,7 @@ traffic removed two of three count pairs per op but gave no measurable gain, and
 
 ## 10. Timers (19th)
 
-Driver 2.2 added `ratio_driver_wait_min`, a wait that gathers completions (303db43). Gathering in ratio's park bought
+Driver 2.2 added `ratev_driver_wait_min`, a wait that gathers completions (303db43). Gathering in ratio's park bought
 throughput at 28 workers but made low-load latency 3.5–15× worse, so the park still wakes at the first completion.
 The call's time bound went to timers instead: a timing wheel per worker replaced a TIMEOUT op per timer (5ec9197),
 then slept to the exact earliest deadline rather than the next millisecond, which had left timers about 1 ms late
@@ -125,8 +125,8 @@ then slept to the exact earliest deadline rather than the next millisecond, whic
 
 ## 12. Datagrams for QUIC (20th)
 
-- **Driver 2.3: SENDMSG and RECVMSG** with a portable `struct ratio_dgram`: GSO and GRO on Linux, the TOS (ECN) and
-  each datagram's local address and interface both ways, `ratio_set_option` for the socket options. Every backend
+- **Driver 2.3: SENDMSG and RECVMSG** with a portable `struct ratev_dgram`: GSO and GRO on Linux, the TOS (ECN) and
+  each datagram's local address and interface both ways, `ratev_set_option` for the socket options. Every backend
   meets the contract: kqueue carries the TOS and addresses but refuses GSO, IOCP refuses all metadata, each with a
   documented -EOPNOTSUPP. With 1200-byte datagrams on one core, GSO sends 16× the datagrams of one SENDMSG each at a
   tenth of the CPU per MB, and GRO receives 3.9× ([bench/README.md](../bench/README.md), "QUIC-sized datagrams").
@@ -141,7 +141,7 @@ then slept to the exact earliest deadline rather than the next millisecond, whic
 
 ## 13. A drain at shutdown (20th)
 
-Since driver 2.1 `ratio_driver_drain` could close a ring without a leak, but the runtime never called it: `run`
+Since driver 2.1 `ratev_driver_drain` could close a ring without a leak, but the runtime never called it: `run`
 dropped every op still in flight with its worker, and the close leaked their buffers by design. Now each worker
 ends through a lifecycle of its own in `src/lifecycle.rt`, Serving → Draining → Closed, or Leaked past a one-second
 deadline. Draining cancels every op in the slab and reaps until the slab is empty, so each op is released by its own
@@ -179,7 +179,7 @@ a stress row of 160000 messages, back-pressure, every way a channel ends, and `e
 `fs::File` on four new driver opcodes: OPENAT, FSYNC, STATX and FTRUNCATE. The driver owns the path as it owns every
 byte the kernel reads, so push checks it: one NUL, at the end, 4096 bytes at most; the Rattle side checks the same
 before it gets there, and proves it (`encode_path`, a loop invariant over the bytes). STATX gives a portable
-`ratio_stat`: io_uring writes a `struct statx` into 256 bytes of held room after push returns, and reap writes the
+`ratev_stat`: io_uring writes a `struct statx` into 256 bytes of held room after push returns, and reap writes the
 8-byte answer over its start. No cursor reads or writes: a `File` is shared by `&self`, and a cursor would race
 between tasks; `read_at` and `write_at` carry their offset, as `pread` does. `write_all_at` and `Stream::write_all`
 now share one proved loop. No lifecycle row was added: file ops are copied ops, and a `File` drops through the same
@@ -192,7 +192,7 @@ An ACCEPT or OPENAT whose future is dropped still makes an fd if the kernel comp
 nobody owned it: a timeout around `accept` leaked one fd per lost race. One more output of the op lifecycle fixes it:
 `lifecycle::orphan` gives the fd to close on Abandoned × Reap and Completed × Discard (dropped after the completion
 but before the poll read it, a leak the same way), when `gives_fd`, the table of fd-making opcodes, says so and the
-result is an fd. The reap and the drop close it at once with `ratio_close`: nobody else knows the fd, so no op on the
+result is an fd. The reap and the drop close it at once with `ratev_close`: nobody else knows the fd, so no op on the
 ring needs cutting off, and a CLOSE pushed during a drain could miss the ring's close. Proved: closed only there, and
 always there. Tested: the process's fd count after an accept or open dropped in flight, dropped unread, or awaited.
 
@@ -204,12 +204,18 @@ The test of `bind_shard` failed at first, and was right to: all 32 connections w
 
 The numbers, in a noisy session (`bench/README.md`, "Thread per core"): all shards beat ratio's own stealing by 3–13% in throughput with less CPU per MB; the hybrid, sending heavy requests to its pool, gave cold connections a p99 of 697 µs under skew against 1457–1563 µs for every per-core runtime; and ratio still trails tokio, monoio and glommio per request, now by its per-op costs rather than its scheduler.
 
+## The driver moves out
+
+The C driver left `sys/` for its own repository, [libratev](https://github.com/xuckless/libratev), with its history, its CI, its proofs and its
+docs, its prefix `ratio_` renamed `ratev_`. ratio takes it as a Bazel module pinned to a commit; nothing on the
+Rattle side changed but the names.
+
 ## In progress
 
 - **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too. Stage 0 proves 15
-  functions of `sys/common.c` (268 goals, Alt-Ergo only, each checked against vacuity and mutants): handles, lease
+  functions of libratev's `common.c` (268 goals, Alt-Ergo only, each checked against vacuity and mutants): handles, lease
   ids, the held and lent tables and the links between them. `push`, `take_msg`, the pool and `socket.c` are next:
-  [DRIVER_PROOFS.md](DRIVER_PROOFS.md).
+  [DRIVER_PROOFS.md](https://github.com/xuckless/libratev/blob/main/docs/DRIVER_PROOFS.md).
 
 ## Corrected along the way
 

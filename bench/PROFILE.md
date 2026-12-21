@@ -2,13 +2,13 @@
 
 ## HTTP per request at thread per core, against tokio, monoio and glommio (2026-12-20)
 
-In `docs/IO_URING.md`, "Where the time goes first": `decompose.py http256` (now taking HTTP and a CPU set), user, system and softirq µs per request, syscalls per request (`syscount.c` now counts `epoll_wait` and `writev` too) and a user-cycle profile by group. Short version: at a4ac5ba ratio-tpc made 2.06 `io_uring_enter` calls per request against monoio's 0.19, one per task run that submitted, and that was most of its system-time excess; `lifecycle::submit_next` took it to under 0.1 and the request's CPU down 14–16%.
+In libratev's [IO_URING.md](https://github.com/xuckless/libratev/blob/main/docs/IO_URING.md), "Where the time goes first": `decompose.py http256` (now taking HTTP and a CPU set), user, system and softirq µs per request, syscalls per request (`syscount.c` now counts `epoll_wait` and `writev` too) and a user-cycle profile by group. Short version: at a4ac5ba ratio-tpc made 2.06 `io_uring_enter` calls per request against monoio's 0.19, one per task run that submitted, and that was most of its system-time excess; `lifecycle::submit_next` took it to under 0.1 and the request's CPU down 14–16%.
 
 ## Multishot recv with a provided buffer ring: tried, not landed (2026-12-20)
 
 **The question.** Does io_uring's multishot RECV (`IORING_RECV_MULTISHOT` from a buffer ring registered with `IORING_REGISTER_PBUF_RING`) close the driver's gap to `epoll-r4` at equal fairness? It saves the RECV SQE after every send.
 
-**What was built** (local branch `multishot2`, not on main): ABI 2.3, `RATIO_RECV_MULTI` and `ratio_buf_ring(d, count, size)`. Each completion's buffer lands on its op's list in the held slot and is taken in order: `take` copies it out and gives it back to the ring, `take_buf` lends it out under a new generation-checked id, and `ratio_buf_free` returns it to the ring. `RATIO_DONE_MORE` (`IORING_CQE_F_MORE`) marks every completion but the last; a ring run dry ends the op with -ENOBUFS; CLOSE's fd cancel ends it with -ECANCELED. kqueue and IOCP give -EOPNOTSUPP. `driver_echo` mode `m`: one RECV_MULTI per connection, each buffer sent straight from the ring with `push_buf`, one send at a time per connection, then freed back; re-armed after -ENOBUFS once buffers return. `lm` serves completions FIFO, `le8m` depth-first with `le8`'s cap.
+**What was built** (local branch `multishot2`, not on main): ABI 2.3, `RATIO_RECV_MULTI` and `ratio_buf_ring(d, count, size)`. Each completion's buffer lands on its op's list in the held slot and is taken in order: `take` copies it out and gives it back to the ring, `take_buf` lends it out under a new generation-checked id, and `ratev_buf_free` returns it to the ring. `RATIO_DONE_MORE` (`IORING_CQE_F_MORE`) marks every completion but the last; a ring run dry ends the op with -ENOBUFS; CLOSE's fd cancel ends it with -ECANCELED. kqueue and IOCP give -EOPNOTSUPP. `driver_echo` mode `m`: one RECV_MULTI per connection, each buffer sent straight from the ring with `push_buf`, one send at a time per connection, then freed back; re-armed after -ENOBUFS once buffers return. `lm` serves completions FIFO, `le8m` depth-first with `le8`'s cap.
 
 **Numbers.** `bench/decompose.py`, 38 s warm-up, 5 interleaved rounds, server on CPU 2 (a P-core), 1 worker. `task-clock` ms/MB, median [min–max], and spread. Ring: 4096 × 16 KB at 64 connections, 16384 × 16 KB at 512. Load average 8–13.
 
@@ -82,7 +82,7 @@ What stands: the driver costs what the bare ring costs under the same order (FIF
 - **epoll → bare FIFO ring: +35% at 64 × 16 KB, 2.1× at 512 × 200 KB**, in two parts: system time +0.025 (+0.16) and softirq time +0.048 (+0.075). The softirq part is TCP traffic that FIFO service makes. Served one 16 KB read per connection per round, the clients' pipelined writes keep each server socket's receive queue full: the kernel counters (`/proc/net/snmp`, `netstat`, per MB, whole-machine deltas over one run each, twice) show `TCPWantZeroWindowAdv` 5–17 for FIFO against 0 for epoll and depth-first, pure ACKs 15–20 against 8 and 3 (window updates as each read reopens the window), `TCPBacklogCoalesce` 9 against 0–0.7, and the client threads switch context 19–21 times per MB against 3.5 (epoll) and 0.55 (depth-first): a client is woken for nearly every message. Each wake and window update is softirq and `try_to_wake_up` work on the server's core. Depth-first, like epoll's read-until-`EAGAIN`, empties a socket before moving on, and the flow streams.
 - **Not poll arming.** A probe (`FIONREAD` on every RECV's socket just before the enter that issues it; a temporary copy of `uring_proto.c`) found FIFO's receives almost all served inline: 65 of 576k found the socket empty (23k partial). Depth-first is the one that arms poll: 110k of 816k found it empty, the one `EAGAIN` per drain that epoll also pays. `iou-wrk` threads: 0 in every run. Order of submit against wait: FIFO's receives go in after the peer's data, depth-first's last one before it; depth-first wins anyway.
 - **Not syscalls.** Depth-first makes 60× the `io_uring_enter` calls (122 per MB, one per SQE) and is the cheapest server here (but see the correction: it serves a few connections).
-- **bare ring → driver: +4% FIFO, +5% depth-first at 64 × 16 KB**, within the rounds' spread for system and softirq time. The user part is the driver's per-op work, 0.008 against 0.006 ms/MB depth-first: 54k user cycles per MB against 31k, about 180 cycles per op (`perf record` of user cycles: `ratio_driver_reap` 14%, `submit` 14%, `take_buf_msg` 8%, `push` 8%, `owned` 6%, `held_of` 5%; the reap and submit shares are their first touch of the ring's shared cache lines). Under 1% of the core: not worth a change. At 512 × 200 KB FIFO the driver echo's extra system time is the echo's own reap cap of 256, which takes two waits per round of 512 (0.71 enters per MB against the bare ring's 0.30), not the driver.
+- **bare ring → driver: +4% FIFO, +5% depth-first at 64 × 16 KB**, within the rounds' spread for system and softirq time. The user part is the driver's per-op work, 0.008 against 0.006 ms/MB depth-first: 54k user cycles per MB against 31k, about 180 cycles per op (`perf record` of user cycles: `ratev_driver_reap` 14%, `submit` 14%, `take_buf_msg` 8%, `push` 8%, `owned` 6%, `held_of` 5%; the reap and submit shares are their first touch of the ring's shared cache lines). Under 1% of the core: not worth a change. At 512 × 200 KB FIFO the driver echo's extra system time is the echo's own reap cap of 256, which takes two waits per round of 512 (0.71 enters per MB against the bare ring's 0.30), not the driver.
 - **Lent buffers against the kernel's copy:** the copying echo (`driver_echo c`, FIFO, same session as the first table above) adds 0.028 ms/MB of user time, the two `memcpy`s, and nothing measurable in kernel or softirq time (0.184 / 0.092 against 0.178 / 0.093).
 
 **ratio in the same split** (one more block, 64 × 16 KB, alongside epoll 0.187, the depth-first ring 0.175 and the depth-first driver 0.185):
@@ -110,7 +110,7 @@ Main with the run-again cap (5fe50a0, `FRONT_RUNS` 4) and the reap-buffer fix (9
 
 **Method.** A script in the style of `compare.py`: each block spins every CPU for 40 s, then runs 5 rounds, every variant once per round in an order rotated by one, each run a fresh server on CPU 2 and `echo_load` (8 threads) on CPUs 16–27. Over the measured 2 s window: the server's user and system ticks from `/proc/PID/stat`, and `perf stat -e cpu_core/instructions/u,cpu_core/cycles/u -p PID`. Cells are medians [min–max] of 5, in ms of CPU (or k user instructions) per MB echoed. Kernel samples stay refused (`perf_event_paranoid` 2), so the kernel's share is split by experiment, not by symbol. The machine had other load during the later blocks (other builds, a fuzzer); absolute ms/MB moved by up to 4× between blocks, so compare only within a block.
 
-**User split.** `perf record -e cpu_core/cycles/u -c 100000` of the 98e8381 echo at 64 × 16 KB, 13.9k samples, bucketed by symbol: driver copies 36.9% (`__memmove_avx_unaligned_erms`, all of it under `ratio_driver_push` 20.7 and `ratio_driver_take` 19.0, from a `--call-graph dwarf` run), locks 22.7%, op and task state machines 7.3%, the driver's ring work 7.0%, futures 4.4%, `Arc`/`Rc` drops 4.1%, waker creation 2.1%, slab 2.1%, run queue 2.0%, `poll_io` 1.9%, `wake_one` 1.7%, `wake_by_ref` 1.7%, `owned` 1.1%, `rattle_copy` 0.8%, allocation 0.7%, kernel-address skid 2.2%, the rest 1.3%.
+**User split.** `perf record -e cpu_core/cycles/u -c 100000` of the 98e8381 echo at 64 × 16 KB, 13.9k samples, bucketed by symbol: driver copies 36.9% (`__memmove_avx_unaligned_erms`, all of it under `ratev_driver_push` 20.7 and `ratev_driver_take` 19.0, from a `--call-graph dwarf` run), locks 22.7%, op and task state machines 7.3%, the driver's ring work 7.0%, futures 4.4%, `Arc`/`Rc` drops 4.1%, waker creation 2.1%, slab 2.1%, run queue 2.0%, `poll_io` 1.9%, `wake_one` 1.7%, `wake_by_ref` 1.7%, `owned` 1.1%, `rattle_copy` 0.8%, allocation 0.7%, kernel-address skid 2.2%, the rest 1.3%.
 
 **An unintended cost, fixed.** At 5fe50a0 `poll_io` was 4.3% of user cycles, 60% of it one loop: zeroing its `[Done; 64]` completion array (1 KB) on every call, which since the run-again change is about once per op. 98e8381 keeps the array in `Local`. `poll_io` fell to 1.9%; user instructions per MB 442 → 409 k at 64 × 16 KB and 466 → 426 k at 512 × 200 KB (−8%); CPU per MB within noise (0.355 → 0.352 ms at 512 × 200 KB).
 
@@ -161,7 +161,7 @@ Where ratio's CPU goes at this point:
 | share of all CPU | what | on the nerfs list? |
 |---:|---|---|
 | 77% | kernel: TCP over loopback and io_uring, the same per byte as monoio | no; see the submission order |
-| 11% | `__memmove_avx_unaligned_erms`: `ratio_driver_take` 26.5% of user cycles, `ratio_driver_push` 20.8% | #3 |
+| 11% | `__memmove_avx_unaligned_erms`: `ratev_driver_take` 26.5% of user cycles, `ratev_driver_push` 20.8% | #3 |
 | 5% | `os::lock::word::give` 14.8% and `acquire` 7.7% of user cycles: 9 lock pairs per op | #2, #4 |
 | 2% | reference counts: `TaskRef::waker` 5.2%, `Arc` drops 3.1%, `wake_by_ref` 1.5% | #5, #8, and the waker per op |
 | 5% | the rest: the echo's and `net`'s futures, `Op` and task bookkeeping, slab, scheduler, the driver's own C | mostly #2, #7, #11, #12 |
@@ -234,7 +234,7 @@ perf script -i ratio-cg.data -F ip,sym
 
 # 4. Who takes the locks, per op: gdb breakpoints that print `bt 5` and continue, on
 #    os::lock::acquire, os::lock::word::give, heap::alloc::impl-Allocator-for-Heap::allocate,
-#    and counters on ratio::sys::ratio_driver_push::adapter, ..._take::adapter and
+#    and counters on ratio::sys::ratev_driver_push::adapter, ..._take::adapter and
 #    ratio::task::impl-Queued::run; a second script breaks on `rattle_copy if $rdx >= 128`,
 #    `core::slice::slots::fill` and `...TaskRef::waker`.
 timeout 60 taskset -c 2 gdb -q -batch -x count.gdb --args ./echo 7230 &
@@ -258,7 +258,7 @@ Per MB echoed: ratio uses 0.077 user + 0.205 system ticks, epoll 0.004 + 0.141. 
 |---|---:|---|
 | lock acquire + give pairs | 13.0 | below |
 | `Queued::run` | 1.0 | one task run per op |
-| `ratio_driver_push` / `take` | 1.0 / 1.0 | each with a 4 KB `memcpy` |
+| `ratev_driver_push` / `take` | 1.0 / 1.0 | each with a 4 KB `memcpy` |
 | `TaskRef::waker` (waker clone) | 1.0 | `Inner::poll`, every pending poll |
 | heap allocations | 1.0 | `Arc::new` of the op cell in `Op::new` |
 | zero fill of 4095 bytes | 0.5 | `sent.resize(4096, 0)` in the example, once per read |
@@ -273,16 +273,16 @@ Share of ratio's user cycles, from run 1 (`ratio.data`, 17.8k samples). Run 2 (`
 |---:|---|---:|---|
 | 1 | `os::lock::word::give` | 19.0 | the `lock cmpxchg` releasing a `Mutex`/`KeyedMutex`; uncontended, one worker |
 | 2 | `os::lock::acquire` | 15.3 | the `lock cmpxchg` taking it. Each locked instruction drains the store buffer, which right after a 4 KB copy is full |
-| 3 | `__memmove_avx_unaligned_erms` | 9.6 | `ratio_driver_push` copying send bytes into the driver's buffer (6.7% in run 2) and `ratio_driver_take` copying received bytes out (6.1%) |
+| 3 | `__memmove_avx_unaligned_erms` | 9.6 | `ratev_driver_push` copying send bytes into the driver's buffer (6.7% in run 2) and `ratev_driver_take` copying received bytes out (6.1%) |
 | 4 | `echo::echo::future::impl-Future::poll` | 4.6 | the example's state machine, moving `Vec`s and op futures through its states |
 | 5 | `ratio::op::impl-Future-for-Op::poll` | 4.2 | clones the cell `Arc` on every poll (needed only by the first, to submit) and locks the cell |
 | 6 | `TaskRef::waker` | 4.0 | an `Arc<Task>` clone for `self.waker = Some(waker.clone())` on every pending poll |
 | 7 | `rattle_copy` (+ `slots::fill` 0.7, `Vec::resize` 0.5) | 3.0 (4.2) | all of it is `sent.resize(4096, 0)`: `write_all` hands the `Vec` back drained to length 0, and the fill doubles 1→4096 bytes by copies of 256, 512, 1024 and 2047 |
 | 8 | `ratio::task::impl-Queued::run` | 2.9 | builds a fresh `Waker` (an `Arc` clone and drop) per run, plus its three locks |
 | 9 | `TaskRef::wake_by_ref` | 2.7 | clones `life` and `self` (two `Arc` increments) to queue the task |
-| 10 | `ratio_driver_push` (self) | 2.7 | SQE fill and buffer pool, besides the copy |
+| 10 | `ratev_driver_push` (self) | 2.7 | SQE fill and buffer pool, besides the copy |
 
-Next: `TaskRef` drop 2.3, `Inner::poll` 2.3, `op::complete` 1.9, `ratio_driver_reap` 1.5, `Drop for Op` 1.5, `Arc` drop 1.1, `ratio_driver_take` 1.0. By group: locks 35%, reference counts (`waker`, `wake_by_ref`, `TaskRef` drop, `Arc` drop, `try_current`'s `Weak` upgrade) about 11%, op bookkeeping (`Op::poll`, `Inner::poll`, `complete`, `Op` drop, `Op::new`, `op_next`) about 11%, driver copies 10–13%, scheduler and slab about 8%, the driver's own C about 7%, the echo future and `net` futures about 7%, zero fill 4–6%.
+Next: `TaskRef` drop 2.3, `Inner::poll` 2.3, `op::complete` 1.9, `ratev_driver_reap` 1.5, `Drop for Op` 1.5, `Arc` drop 1.1, `ratev_driver_take` 1.0. By group: locks 35%, reference counts (`waker`, `wake_by_ref`, `TaskRef` drop, `Arc` drop, `try_current`'s `Weak` upgrade) about 11%, op bookkeeping (`Op::poll`, `Inner::poll`, `complete`, `Op` drop, `Op::new`, `op_next`) about 11%, driver copies 10–13%, scheduler and slab about 8%, the driver's own C about 7%, the echo future and `net` futures about 7%, zero fill 4–6%.
 
 ### Fix ideas, ranked by estimated win
 

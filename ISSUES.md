@@ -4,7 +4,7 @@ Each entry has what happened, a repro or a pointer, and whether it was filed ups
 
 ## Limits documented upstream (shaped the design, not filed)
 
-1. **No io_uring, mmap or raw syscall in the library.** `docs/GUIDE.md`, "What is missing": `os::linux` has only some system calls. ratio puts its syscalls in a C driver (`sys/`) behind FFI.
+1. **No io_uring, mmap or raw syscall in the library.** `docs/GUIDE.md`, "What is missing": `os::linux` has only some system calls. ratio puts its syscalls in a C driver ([libratev](https://github.com/xuckless/libratev)) behind FFI.
 2. **No stack switching.** `logic/assembly/README.md`: an `asm fn` must restore `rsp`, calls nothing, and touches only its arguments. `compiler/backend/abi/ffi/README.md`: foreign code mustn't jump past a Rattle frame. So ratio is stackless (Rattle `async`).
 3. **Unproved builds still need Bazel once,** to build the standard library's `.rti` files (`rattle/README.md`, "Building without proofs").
 4. **Verified FFI is an axiom.** A program whose C code calls back into Rattle needs `proved = False`. ratio's C never calls back, so a later proved build can take the driver's contracts as axioms.
@@ -19,7 +19,7 @@ Each entry has what happened, a repro or a pointer, and whether it was filed ups
    | `std`, `os` | sockets, files, threads and clocks over `os::linux` (`std/src/net/socket.rt`: "the bytes that Linux takes or gives"); `os` locks and thread locals the same | a second platform layer |
    | Bazel | `rattle_binary`: "linked into a Linux executable" (`bazel/rules.bzl`); proofs always load `//bazel:linux_logic` | other hosts' rules and toolchains |
 
-   `cc_deps` links C only into that Linux executable, so the driver's other backends have no Rattle program to link into. Until Rattle grows a target, ratio's `check` stays with Linux's numbers, which the driver's `RATIO_E*` codes equal, and there is no CI job for ratio off Linux. Not filed upstream.
+   `cc_deps` links C only into that Linux executable, so the driver's other backends have no Rattle program to link into. Until Rattle grows a target, ratio's `check` stays with Linux's numbers, which the driver's `RATEV_E*` codes equal, and there is no CI job for ratio off Linux. Not filed upstream.
 
 ## Bugs and surprises
 
@@ -53,15 +53,11 @@ None of these are compiler bugs: the first compile of ratio needed only the fixe
 
 ## Kernel issues (not Rattle)
 
-1. **An accept submitted while another accept on the same socket is being cancelled can miss its wakeup** (Linux 7.3.9, with or without `DEFER_TASKRUN`/`SINGLE_ISSUER`). Repro: push ACCEPT(a1) and submit; then in one submit push CANCEL(a1), ACCEPT(a2) and a loopback CONNECT to the socket. a1 ends with -ECANCELED, the connect succeeds, and a2 never completes; the connection waits in the backlog until another arrives. If the connect comes after the cancel's completion, a2 works, and so does arming a2 during the cancel. So the connection's wakeup reaches a1 before its teardown, and a1 dies without passing it on: io_uring waits for accept exclusively. Making the listener O_NONBLOCK doesn't help: io_uring arms the wait anyway.
-
-   **Worked around:** ACCEPT is sent with `IORING_ACCEPT_DONTWAIT` (Linux 6.10+) and returns -EAGAIN at once, and `TcpListener::accept` then waits on READABLE, a non-exclusive `POLL_ADD`. Every waiter wakes, so a cancelled one can't swallow the wakeup. `driver_test` runs the race as a regression row. Reported as [axboe/liburing#1704](https://github.com/axboe/liburing/issues/1704).
+1. **An accept submitted while another accept on the same socket is being cancelled can miss its wakeup** (liburing#1704): in libratev, [ISSUES.md, kernel 1](https://github.com/xuckless/libratev/blob/main/docs/ISSUES.md#kernel-issues). ratio's side of the workaround: `TcpListener::accept` waits on READABLE after an ACCEPT's -EAGAIN.
 
 ## Proof tool issues (not Rattle)
 
-Problems met in the tools that prove the C driver (Frama-C WP, `make -C sys prove`, [docs/DRIVER_PROOFS.md](docs/DRIVER_PROOFS.md)). None is reported yet: the Why3 tracker is on Inria's GitLab, which needs an account.
+Met proving the C driver, which is now libratev: [ISSUES.md, "Proof tool issues"](https://github.com/xuckless/libratev/blob/main/docs/ISSUES.md#proof-tool-issues).
 
-1. **Z3 4.16.0 through Why3 1.8.2 proves false goals.** Why3 1.8.2 doesn't know Z3 4.16, so `why3 config detect` gives it the `z3_487` driver ("unrecognized version"). In that setup Z3 proves `(uint32_t)id == 5 ⇒ \false` and `(id & 1023) == 5 ⇒ \false`, and it "proves" that a loop with no variant terminates. Alt-Ergo 2.4.3 and CVC5 1.3.4 reject all three. Found when a mutation check passed that shouldn't have: a claimed 276/276 result for `common.c` leaned on Z3 for 80 goals and was withdrawn. Found with Frama-C 33.0 on Fedora 44, whose packages ship this Z3 and Why3 pair. Repro: [sys/proof/z3_unsound_repro.c](sys/proof/z3_unsound_repro.c).
-
-   **Worked around:** `make prove` and CI use Alt-Ergo and CVC5 only. Every claimed proof must also pass a vacuity probe (an `assert \false` at entry must fail) and per-clause mutants. To report: to Why3 (`gitlab.inria.fr/why3/why3`), that an unrecognized newer Z3 gets a driver under which it is unsound, rather than being refused or warned about loudly.
-2. **WP made contracts that need a live driver vacuous.** With the global `table` kept as a plain value (WP's default for a global whose address is never taken), the invariant's "this slot holds a live driver" became contradictory, so a contract assuming it proved anything: `owned` without its generation or owner check still "proved". `-wp-alias-vars=table` and dropping the `\separated(p, &global)` clauses fixed it; the vacuity probe now guards against it coming back. Likely a modelling interaction rather than a bug, so the thing to report, if anything, is that WP gives no warning when a function's hypotheses are inconsistent.
+1. **Z3 4.16.0 through Why3 1.8.2 proves false goals:** libratev's proof tool issue 1.
+2. **WP made contracts that need a live driver vacuous:** libratev's proof tool issue 2.

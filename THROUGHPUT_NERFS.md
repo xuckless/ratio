@@ -29,13 +29,13 @@ Groups: **M** memory safety, **C** correctness or liveness, **P** provability on
 | [17](#17-push-before-insert) | P | Push before insert (`Slab::vacancy`) | A refused op keeps its proof turn | ~0 (est.) | Insert first, take back on refusal |
 | [18](#18-proves-expects-and-ghost-turns) | P | `prove!`s, `expect`s and ghost turns | Nothing at run time | 0: ghost state takes no room | Nothing to gain |
 | [19](#19-windows-the-iocp-router-under-the-table-lock-reversed) | M | Windows: the IOCP router took the global lock per batch | No repost to a port a close is freeing | one lock per batch (not measured) | **Reversed (driver 2.1):** an epoch that close waits on |
-| [20](#20-datagram-ops-carry-their-peer-in-the-drivers-buffer) | M | Datagram ops hold a 256-byte head in the driver's buffer | The kernel never reads a `msghdr` or address from freed memory; no OS `sockaddr` in bindings | a size class up and a conversion per datagram (not measured) | **Reversible for a connected socket** (`RATIO_RECV_DGRAM`) |
-| [21](#21-recv-reports-truncation) | C | `recv` reports truncation | No silently cut datagram | a sender written and decoded per datagram | **Reversed (driver 2.1, `RATIO_RECV_DGRAM`)**, truncation still reported: user cycles per MB −10% and −19% |
+| [20](#20-datagram-ops-carry-their-peer-in-the-drivers-buffer) | M | Datagram ops hold a 256-byte head in the driver's buffer | The kernel never reads a `msghdr` or address from freed memory; no OS `sockaddr` in bindings | a size class up and a conversion per datagram (not measured) | **Reversible for a connected socket** (`RATEV_RECV_DGRAM`) |
+| [21](#21-recv-reports-truncation) | C | `recv` reports truncation | No silently cut datagram | a sender written and decoded per datagram | **Reversed (driver 2.1, `RATEV_RECV_DGRAM`)**, truncation still reported: user cycles per MB −10% and −19% |
 | [22](#22-the-address-rides-on-the-buffer-and-is-split-off) | P | `send_to` and `recv_from` carry the address on the buffer | Their length clauses prove with no hand proof | one or two allocations per datagram (not measured) | A fixed array in the op, and a hand proof |
 | [23](#23-a-woken-task-runs-again-at-most-4-times-in-a-row) | C | A woken task runs again at most 4 times in a row (`FRONT_RUNS`) | One busy connection can't hold the worker: spread at most 1.10 | 14% CPU per MB against a cap of 16 (64 × 16 KB), 33% against none (512 × 200 KB); 11% of all CPU in the account (measured) | Raise `FRONT_RUNS`; keep some bound |
 | [24](#24-a-run-queue-under-a-lock) | P | Each run queue is a `Mutex<VecDeque>` | The queue's contents are proved through the mutex | about 5% user plus 2% queue work (measured share) | An owner-only deque with a stealable end (Chase-Lev) |
 | [25](#25-a-new-waker-per-run) | P | A new `Waker` per task run | Nothing at run time: Rattle's `Waker::new` takes an owned task | 2% user, plus part of the 4% `Arc` drops (measured) | A waker borrowed for the poll, as tokio's `waker_ref` |
-| [26](#26-no-zero-copy-send) | N | No zero-copy send (`SEND_ZC`) | A buffer is never reused while the kernel holds it | on the bare ring −35–53% CPU per MB with 64 KB sends, but −13% MB/s at 64 connections, unusable at 16 KB (measured) | **Reversible (driver 2.1, `RATIO_SEND_ZC`)**; through the driver on loopback it cost +2–11% CPU per MB |
+| [26](#26-no-zero-copy-send) | N | No zero-copy send (`SEND_ZC`) | A buffer is never reused while the kernel holds it | on the bare ring −35–53% CPU per MB with 64 KB sends, but −13% MB/s at 64 connections, unusable at 16 KB (measured) | **Reversible (driver 2.1, `RATEV_SEND_ZC`)**; through the driver on loopback it cost +2–11% CPU per MB |
 | [27](#27-timer-slack) | L | Timer slack: wake 50 µs past the earliest deadline | Buys CPU: timers due close together share one wake-up | `sleep` p50 lateness 21–61 µs against 8–16 µs with none; with none, 1.2–3.3× the CPU per timer op (measured) | `SLACK = 0` |
 | [28](#28-epoll-backend-completions-emulated-on-readiness) | C | epoll backend: completions emulated on readiness, an fd armed one-shot per op that would block | Same contract where io_uring is refused (Docker's seccomp, `io_uring_disabled`); a reused fd number never left unarmed | user cycles per MB ×2 on the driver echo, total CPU per MB within ±1% of io_uring (measured) | Edge-triggered, registered once per fd, if every close is seen |
 | [29](#29-datagram-metadata-ops-copy-and-carry-a-512-byte-head) | M | SENDMSG and RECVMSG copy their payload and carry a 512-byte head | The kernel reads its `msghdr`, address and control messages only from driver memory; no OS `cmsg` in bindings | a copy per op and a size class up; at 1200-byte GSO bursts 0.09 ms CPU per MB in all (not split out) | A lent buffer with room for the head, as #3's leases |
@@ -49,7 +49,7 @@ Groups: **M** memory safety, **C** correctness or liveness, **P** provability on
 - Numbers come from `bench/PROFILE.md` (one worker, 64 connections × 16 KB, `perf` on user cycles) and `bench/README.md` (MB/s). "% user" is a share of ratio's user-space cycles. At the profiled point user time was about 27% of ratio's total CPU, so multiply by about 0.27 for a share of all CPU; the kernel side is the rest and is not touched by anything here.
 - "est." marks an estimate, with how it was made. Nothing labelled est. was measured on its own.
 - [The account](#the-account), at the end, sums every slice of one worker's CPU (kernel included) against these entries, at 98e8381. Its shares are of all of ratio's CPU, from `bench/PROFILE.md` ("At 98e8381").
-- File and line references are at ceacc68. `sys/uring.c` is cited by function name, since its lines move.
+- File and line references are at ceacc68. libratev's `uring.c` is cited by function name, since its lines move.
 
 Groups:
 
@@ -61,9 +61,9 @@ Groups:
 
 ## Checked and not a nerf
 
-Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); the ring fd and no SQ array built into the driver too and switched on the same build (2026-12-20), within noise on HTTP, echo and a cross-thread wake (`docs/IO_URING.md`, which lists every io_uring feature with its verdict); SQPOLL, +5% CPU per MB and a second core busy; multishot receive over a provided-buffer ring, 15–27% slower. Built into the driver (a local branch, ABI 2.3, 2026-12-20) and measured at equal fairness, multishot cost 19–49% more CPU per MB at 64 × 16 KB, and at 512 × 200 KB its only gain came from starving connections; not landed (`bench/PROFILE.md`, "Multishot recv"). Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
+Checked and not a nerf, measured on the bare ring (`bench/PROFILE.md`, "What the kernel's share can still lose"): registered buffers (`IORING_REGISTER_BUFFERS` with READ_FIXED and WRITE_FIXED), within noise and slightly worse at 512 connections; registered files, a registered ring fd and no SQ array, within 1% (`bench/README.md`); the ring fd and no SQ array built into the driver too and switched on the same build (2026-12-20), within noise on HTTP, echo and a cross-thread wake (libratev's [IO_URING.md](https://github.com/xuckless/libratev/blob/main/docs/IO_URING.md), which lists every io_uring feature with its verdict); SQPOLL, +5% CPU per MB and a second core busy; multishot receive over a provided-buffer ring, 15–27% slower. Built into the driver (a local branch, ABI 2.3, 2026-12-20) and measured at equal fairness, multishot cost 19–49% more CPU per MB at 64 × 16 KB, and at 512 × 200 KB its only gain came from starving connections; not landed (`bench/PROFILE.md`, "Multishot recv"). Reading 64 KB instead of 16 KB saves 4–10% of kernel CPU per MB on both epoll and io_uring, but the read size is the caller's (`examples/echo`), not ratio's.
 
-Checked and not a nerf: a parked worker waking at its first completion, not gathering several (`ratio_driver_wait_min`, driver 2.2). Gathering 8 completions or 50–250 µs on every park gave +6–9% MB/s at 28 workers but +8–34% CPU per MB, 2–6× the context switches per MB and 3.5–15× the p50 of an 8-connection ping-pong; gathering only after a park that reaped 4 or more was within noise at every point (`bench/README.md`, "Gathering completions").
+Checked and not a nerf: a parked worker waking at its first completion, not gathering several (`ratev_driver_wait_min`, driver 2.2). Gathering 8 completions or 50–250 µs on every park gave +6–9% MB/s at 28 workers but +8–34% CPU per MB, 2–6× the context switches per MB and 3.5–15× the p50 of an 8-connection ping-pong; gathering only after a park that reaped 4 or more was within noise at every point (`bench/README.md`, "Gathering completions").
 
 Found and fixed, not a nerf: `poll_io` zeroed its 1 KB completion array on every call, and since 5fe50a0 it runs about once per op: 2.6% of user cycles. 98e8381 keeps the array in the worker (−8% user instructions per MB at both points).
 
@@ -76,9 +76,9 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **What:** `push` copies a send's bytes into a driver buffer and the SQE points there; `take` copies a receive's bytes out after the completion is reaped. One `memcpy` per op with data.
 - **Protects against:** the kernel writing into, or reading from, memory that was freed or moved after its future was dropped or its `Vec` reallocated. Also what makes a proof possible: Rattle takes an FFI call as touching its arguments only during the call (`docs/VERIFICATION.md`, "What shapes the plan"), and io_uring writes later.
 - **Cost:** 10–13% user cycles (`bench/PROFILE.md`, hotspot 3: `__memmove_avx_unaligned_erms` 9.6%, 10.4% after the lock work). The `malloc` per op is gone (size-class pool, `bench/README.md`, +2–5% at 1 worker). At 98e8381: 36.9% of user cycles, about 6% of all CPU, plus 1.3% of all CPU in kernel time for the extra buffers in cache ("The account").
-- **Where:** `ratio_driver_push` (`memcpy(bytes, data, len)`, `sqe->addr = bytes`) and `ratio_driver_take` (`memcpy(out, held->bytes, n)`).
+- **Where:** `ratev_driver_push` (`memcpy(bytes, data, len)`, `sqe->addr = bytes`) and `ratev_driver_take` (`memcpy(out, held->bytes, n)`).
 - **To reverse:** set `sqe->addr` to the caller's buffer. The caller must then keep that buffer alive and unmoved until the completion is reaped, even if its future is dropped first. ratio is close already: the op's `Inner.bytes` lives in a cell that the worker's slab keeps until the completion (#5), and nothing touches `bytes` before `Finished`. So point the SQE at `Inner.bytes`, never resize it while the kernel holds it, and delete the `held` table (#12 goes with it). The ring's close must then wait for or cancel every op before the cell can go, or leak the cells: a worker already drains its ring before closing it (`runtime::work`, `RingPhase::Draining`), and leaks only when its drain's deadline passes (`Leaked`).
-- **Reversible since driver 2.1, without giving up the driver's ownership:** lent buffers (`ratio_buf_alloc`, `ratio_driver_push_buf`, `ratio_driver_take_buf`, `ratio_buf_free`; `sys/CONTRACT.md` §6, "Lent buffers"). The driver lends its own pooled buffer; the op runs on it in place; take_buf hands it back. The OS still only ever touches driver memory, and a lent buffer can't be freed or reused while an op has it (-EBUSY), so a dropped future or a close is still safe. The caller's one rule: don't touch a buffer between push_buf and take_buf. Measured on `bench/driver_echo.c` (one thread on the driver, no runtime; `c` copies as ratio does, `l` lends), server on CPU 2, `echo_load` with 8 threads on 16–27, 5 interleaved rounds, 36 s of every CPU spinning before each, `perf stat` over 2.5 s, medians [min–max], machine loaded by other work:
+- **Reversible since driver 2.1, without giving up the driver's ownership:** lent buffers (`ratev_buf_alloc`, `ratev_driver_push_buf`, `ratev_driver_take_buf`, `ratev_buf_free`; libratev's [CONTRACT.md](https://github.com/xuckless/libratev/blob/main/docs/CONTRACT.md) §6, "Lent buffers"). The driver lends its own pooled buffer; the op runs on it in place; take_buf hands it back. The OS still only ever touches driver memory, and a lent buffer can't be freed or reused while an op has it (-EBUSY), so a dropped future or a close is still safe. The caller's one rule: don't touch a buffer between push_buf and take_buf. Measured on libratev's `bench/driver_echo.c` (one thread on the driver, no runtime; `c` copies as ratio does, `l` lends), server on CPU 2, `echo_load` with 8 threads on 16–27, 5 interleaved rounds, 36 s of every CPU spinning before each, `perf stat` over 2.5 s, medians [min–max], machine loaded by other work:
 
   | | MB/s | server CPU ms per MB | user Mcycles per MB |
   |---|---|---|---|
@@ -88,7 +88,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
   | lent, 512 × 200 KB | 1942 [1535–2097] | 0.515 [0.477–0.652] | 0.023 |
 
   The copies were 92–96% of the driver's user cycles; CPU per MB falls 12% and 25%, more than the account's 7% at 64 × 16 KB since this server has no runtime around the driver.
-- **Reversed in ratio, opt-in: `ratio::Lease`** (`src/sys.rt`; `read_lease`, `write_lease`, `write_all_lease` on streams, `send_lease`, `recv_lease` on connected datagrams). Rattle's proofs take a C call as touching its arguments only during the call (`docs/C_DRIVERS.md` §4), so this rests on two narrow axioms: `ratio_buf_bytes` gives a lease's bytes as a slice valid while the lease is borrowed, true because a `Lease` is linear and the driver never touches or frees a LENT buffer (`docs/VERIFICATION.md`, stage 6). The copying ops stay, and stay the default. A dropped future's lease stays the driver's until its completion. A lease used on another worker than the one that lent it is copied once there (its task moved). Since driver 2.4 it is freed where it is dropped, on any thread (`ratio_buf_return`), not sent home as an errand. At 28 workers in ping-pong that took lease's p99 from 1017 to 443 µs, ratio's level, and its CPU per MB down 18% (`bench/README.md`, "Leases freed where they drop"). `examples/echo` takes `lease` to echo through one lease per connection, the read's lease going straight into the write. Measured against the copying echo (the same binary, `bench/results-leases.csv`), 1 worker on CPU 2 and `echo_load` with 8 threads on 16–27, 28 workers unpinned; 5 interleaved rounds per point after 40 s of every CPU spinning, `/proc` CPU time and `perf stat` user cycles over the 2 s window, medians [min–max], machine loaded by other work:
+- **Reversed in ratio, opt-in: `ratio::Lease`** (`src/sys.rt`; `read_lease`, `write_lease`, `write_all_lease` on streams, `send_lease`, `recv_lease` on connected datagrams). Rattle's proofs take a C call as touching its arguments only during the call (libratev's [C_DRIVERS.md](https://github.com/xuckless/libratev/blob/main/docs/C_DRIVERS.md) §4), so this rests on two narrow axioms: `ratev_buf_bytes` gives a lease's bytes as a slice valid while the lease is borrowed, true because a `Lease` is linear and the driver never touches or frees a LENT buffer (`docs/VERIFICATION.md`, stage 6). The copying ops stay, and stay the default. A dropped future's lease stays the driver's until its completion. A lease used on another worker than the one that lent it is copied once there (its task moved). Since driver 2.4 it is freed where it is dropped, on any thread (`ratev_buf_return`), not sent home as an errand. At 28 workers in ping-pong that took lease's p99 from 1017 to 443 µs, ratio's level, and its CPU per MB down 18% (`bench/README.md`, "Leases freed where they drop"). `examples/echo` takes `lease` to echo through one lease per connection, the read's lease going straight into the write. Measured against the copying echo (the same binary, `bench/results-leases.csv`), 1 worker on CPU 2 and `echo_load` with 8 threads on 16–27, 28 workers unpinned; 5 interleaved rounds per point after 40 s of every CPU spinning, `/proc` CPU time and `perf stat` user cycles over the 2 s window, medians [min–max], machine loaded by other work:
 
   | point | MB/s copy | MB/s lease | CPU ms per MB copy | CPU ms per MB lease | change per round | user kcycles per MB copy → lease |
   |---|---|---|---|---|---|---|
@@ -133,66 +133,31 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
 ### 10. fd bitmap and checked closes
 
-- **What:** a bitmap marks every live driver's ring and eventfd. `push` refuses any op on the driver's own fds, a CLOSE on any live driver's fds (checked under the global `table_lock`), and `ratio_close` (every `TcpStream` drop) closes only under that lock.
-- **Protects against:** a CLOSE on a driver's eventfd, after which a socket reuses the number and `notify` writes 8 bytes into a stranger's connection (d2c9af6, cd8b571).
-- **Cost:** not measured. A compare per push, and a process-wide mutex per CLOSE op and per connection close; nothing in the steady-state benchmarks. est.: matters only under heavy connection churn across many workers.
-- **Where:** `ratio_driver_push` (the `driver_fd` and `any_driver_fd` checks), `ratio_close`.
-- **To reverse:** plain `close(fd)` and no fd checks in `push`. Must hold: no caller ever closes or operates on a runtime fd.
-- **In other languages:** no language gives this. A C or Zig runtime that never exposes its own fds can drop it.
+- **Driver only:** in libratev, [NERFS.md #10](https://github.com/xuckless/libratev/blob/main/docs/NERFS.md#10-fd-bitmap-and-checked-closes).
 
 ### 11. Integer driver handles
 
-- **What:** a driver is a `generation << 32 | slot` handle; every call checks the slot, the generation and that the caller is the opening thread (`owned`).
-- **Protects against:** use after close, made-up handles, and a second thread touching a ring's SQ, which is single-producer.
-- **Cost:** est. <1% user: an atomic load and two compares on each push and take, and each wait and reap; the driver's own C is about 7% of user cycles in all.
-- **Where:** `owned` in `sys/uring.c`.
-- **To reverse:** pass `struct ratio_driver *`. Must hold: only the owning thread uses it, never after close.
-- **In other languages:** Rust can make the driver `!Send` and borrow it, and the check vanishes. In C and Zig it is discipline.
+- **Driver only:** in libratev, [NERFS.md #11](https://github.com/xuckless/libratev/blob/main/docs/NERFS.md#11-integer-driver-handles).
 
 ### 12. Tagged users and reserved users
 
-- **What:** ops with data reach the kernel with bit 31 set in `user_data`; `push` refuses `UINT64_MAX` (the notify read), tagged users, and data on user 0; `take` frees only after its own completion was reaped.
-- **Protects against:** another op with the same user completing first, letting `take` free bytes the kernel still holds (the fuzzer found it, 1323cd0); the notify read's completion being swallowed; an UNWATCHED op holding slot 0 and failing a live read (f543464).
-- **Cost:** est. ~0: a few compares per push and reap.
-- **Where:** `TAGGED`, `NOTIFY_USER`, `ratio_driver_push`, `ratio_driver_reap`, `ratio_driver_take`.
-- **To reverse:** goes away with #3; until then, keep it.
-- **In other languages:** none.
+- **Driver only:** in libratev, [NERFS.md #12](https://github.com/xuckless/libratev/blob/main/docs/NERFS.md#12-tagged-users-and-reserved-users).
 
 ### 13. `notify` under the table lock
 
-- **What:** `ratio_driver_notify` takes the global `table_lock` and checks the generation before writing the eventfd.
-- **Protects against:** a notify racing a close and writing into a closed, then reused, fd.
-- **Cost:** measured ~0: a lock-free CAS version was within ±0.5% at every point (`bench/README.md`, "Driver per-op costs").
-- **Where:** `ratio_driver_notify`.
-- **To reverse:** write the stored eventfd with no lock. Must hold: no notifier outlives its driver (close a ring only after every other worker has stopped notifying it).
-- **In other languages:** none; not worth reversing.
+- **Driver only:** in libratev, [NERFS.md #13](https://github.com/xuckless/libratev/blob/main/docs/NERFS.md#13-notify-under-the-table-lock).
 
 ### 16. Size caps and clamps
 
-- **What:** `RATIO_MAX_DATA` (64 MB) per op; `take` copies at most the smaller length; `sys::count` clamps every count the driver returns to its buffer.
-- **Protects against:** a truncated `sqe->len` (32 bits), a huge `malloc`, and an out-of-bounds slice from a bad count.
-- **Cost:** est. ~0: compares. Larger transfers take several ops.
-- **Where:** `sys/driver.h` (`RATIO_MAX_DATA`), `ratio_driver_push`, `src/sys.rt:486` `count`.
-- **To reverse:** raise the cap up to `UINT32_MAX`; keep the clamps.
-- **In other languages:** a slice-checked language does the clamp anyway.
+- **Driver only:** in libratev, [NERFS.md #16](https://github.com/xuckless/libratev/blob/main/docs/NERFS.md#16-size-caps-and-clamps).
 
 ### 19. Windows: the IOCP router under the table lock (reversed)
 
-- **What:** every completion on Windows passes the router thread (`sys/CONTRACT.md`, "IOCP"), which takes the process-wide `table_lock` for each batch of up to 64 packets it dequeues from the shared port, to look up each op's driver and repost to its port. Every worker's open, close, notify, CLOSE and `ratio_close` contend for the same lock.
-- **Protects against:** reposting to a driver's port that a close is freeing, freeing a record its driver still links, and missing a packet at close: `backend_close` runs under the lock, so it sees every packet already reposted to its port and every record on its pending stack, and the router sees the driver gone before it touches it.
-- **Cost:** not measured: a lock and unlock per batch, on the single router thread that every worker's completions share, plus waits behind other holders.
-- **Where:** `route` in `sys/iocp.c` (`lock_table()` around the batch).
-- **Reversed since driver 2.1:** the router takes no lock for a batch. `ports` holds atomic driver pointers, and an io's serial is checked against its driver's; the router makes a counter, `routing`, odd for each batch and even after it (seq_cst). Close stores NULL in its entry, reads `routing`, and if a batch is running waits for that one batch to end; a later batch loads NULL, or a newer driver whose serial isn't the io's, and frees the record. Then it drains its port and `pending` as before. The protocol is a table in `sys/iocp.c` above `routing`. The router takes the lock only for a ROUTER_STOP, between batches, so close's wait, under the lock, can't wait on it. Not measured (Windows only): CI's timing at most; driver_test's `close_races_router` opens and closes drivers on 4 threads while their READABLEs complete.
-- **In other languages:** the same with any shared-port design; per-driver ports avoid the router but break moving sockets between workers.
+- **Driver only:** in libratev, [NERFS.md #19](https://github.com/xuckless/libratev/blob/main/docs/NERFS.md#19-windows-the-iocp-router-under-the-table-lock-reversed).
 
 ### 20. Datagram ops carry their peer in the driver's buffer
 
-- **What:** SENDTO and RECVFROM hold a 256-byte head before their bytes (`struct head`, `sys/common.h`): the peer as the OS's `sockaddr`, its length, the flags, and the backend's `msghdr` and `iovec`. Push converts SENDTO's `struct ratio_addr` into it; take_msg converts RECVFROM's sender back.
-- **Protects against:** the kernel reading a `msghdr` or `sockaddr`, or writing the sender, into memory freed or moved after push returned: io_uring reads the `msghdr` when the op runs, and IOCP writes the sender at completion. The same rule as #3, for the address. Also keeps every OS's `sockaddr` layout out of the bindings.
-- **Cost:** not measured: each datagram op's buffer is 256 bytes larger (a size class up for small ones), plus a `sockaddr` conversion at push or take, and a payload limit 256 bytes under `RATIO_MAX_DATA`.
-- **Where:** `ratio_driver_push` (the `IN_MSG`/`OUT_MSG` arms), `ratio_driver_take_msg`, `to_sockaddr`/`from_sockaddr` in `sys/socket.c`.
-- **To reverse:** point the `msghdr` at the caller's `sockaddr` and buffer, which then must stay put until the completion is reaped, as #3 describes. A connected socket's SEND and RECV need no address at all; since driver 2.1 `RATIO_RECV_DGRAM` receives one there with its truncation flag and no head (#21).
-- **In other languages:** C and Zig pass a `msghdr` on the stack of a frame that outlives the op; Rust's io_uring runtimes own it in the op, as here.
+- **Driver only:** in libratev, [NERFS.md #20](https://github.com/xuckless/libratev/blob/main/docs/NERFS.md#20-datagram-ops-carry-their-peer-in-the-drivers-buffer).
 
 ## Correctness and liveness
 
@@ -219,7 +184,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **What:** ACCEPT is sent with `IORING_ACCEPT_DONTWAIT`; on `-EAGAIN` the task waits on READABLE (a non-exclusive `POLL_ADD`) and tries again.
 - **Protects against:** a kernel bug where an accept being cancelled swallows the wakeup of the next one (ISSUES.md, kernel 1; liburing#1704), leaving a connection in the backlog.
 - **Cost:** not measured: three ops and three wakes per accept that finds no connection, instead of one, and every READABLE waiter wakes on a connection. Zero for the benchmarks, which accept once.
-- **Where:** `src/net.rt:305` `accept`, and the ACCEPT row of `OPS` in `sys/uring.c`.
+- **Where:** `src/net.rt:305` `accept`, and the ACCEPT row of `OPS` in libratev's `uring.c`.
 - **To reverse:** a plain waiting ACCEPT. Must hold: never cancel an accept while another on the same socket is in flight, or a kernel with the fix.
 - **Re-checked 2026-12-20:** liburing#1704 is still open with no reply, and the running kernel, 7.3.9, is the one it was found on; multishot ACCEPT arms the same exclusive wait. Stays.
 - **In other languages:** language-independent.
@@ -228,8 +193,8 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
 - **What:** `ConnectedDatagram::recv`, for a connected socket, is a RECVFROM whose sender it drops, so that a datagram longer than the buffer gives `Err(EMSGSIZE)` instead of a short count that looks whole.
 - **Protects against:** silently cut datagrams: a RECV truncates with no sign on every OS (Linux only reports it with `MSG_TRUNC` asked for, which macOS lacks).
-- **Cost:** the head (#20), a 128-byte `ratio_msg` tail on the buffer (#22) and a sender written and decoded per datagram.
-- **Reversed since driver 2.1**, truncation still reported: `recv` is a `RATIO_RECV_DGRAM` (`sys/CONTRACT.md` §8), which asks the OS for one datagram and its truncation and for no sender: io_uring's RECV with `MSG_TRUNC`, whose result, the datagram's whole length, reap cuts and flags; `recvmsg` with no name on kqueue; `WSARecv` on IOCP. It keeps the `ratio_msg` tail (#22) for the flag. Measured with `bench/driver_udp.c`: one driver thread with 64 receives in flight on a connected UDP socket, taking each with `take_msg` as the runtime does, against two sender threads; 5 interleaved rounds, medians [min–max]:
+- **Cost:** the head (#20), a 128-byte `ratev_msg` tail on the buffer (#22) and a sender written and decoded per datagram.
+- **Reversed since driver 2.1**, truncation still reported: `recv` is a `RATEV_RECV_DGRAM` (libratev's [CONTRACT.md](https://github.com/xuckless/libratev/blob/main/docs/CONTRACT.md) §8), which asks the OS for one datagram and its truncation and for no sender: io_uring's RECV with `MSG_TRUNC`, whose result, the datagram's whole length, reap cuts and flags; `recvmsg` with no name on kqueue; `WSARecv` on IOCP. It keeps the `ratev_msg` tail (#22) for the flag. Measured with libratev's `bench/driver_udp.c`: one driver thread with 64 receives in flight on a connected UDP socket, taking each with `take_msg` as the runtime does, against two sender threads; 5 interleaved rounds, medians [min–max]:
 
   | | MB/s | CPU ms per MB | user Mcycles per MB |
   |---|---|---|---|
@@ -240,7 +205,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
   The user cycles fall as expected (−10%, −19%: no `from_sockaddr`, no head). They are 2–8% of the receiver's time, which is the kernel's per datagram, and the receiver ran saturated, so CPU per MB is 1000 / MB/s: the totals overlap and their medians lean the other way, which this noisy machine can't settle. Read it as: the user-side cost is gone; the kernel cost of a datagram is unchanged.
 - **Where:** `src/net.rt` `ConnectedDatagram::recv`.
-- **To reverse further:** `transfer(sys::RECV, ...)`, as `Stream::read` is, which drops the `ratio_msg` tail too. Must hold: the caller's buffer fits every datagram, or it accepts losing tails unseen.
+- **To reverse further:** `transfer(sys::RECV, ...)`, as `Stream::read` is, which drops the `ratev_msg` tail too. Must hold: the caller's buffer fits every datagram, or it accepts losing tails unseen.
 - **In other languages:** Rust's `UdpSocket::recv` truncates silently; Go's `ReadMsgUDP` reports `MSG_TRUNC` in its flags.
 
 ### 23. A woken task runs again at most 4 times in a row
@@ -267,7 +232,7 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **What:** readiness APIs have no file operations and call a regular file always ready, so on epoll and kqueue the driver's `wait` makes OPENAT's `open`, FSYNC's `fsync`/`fdatasync`, STATX's `fstat` and FTRUNCATE's `ftruncate` itself as it starts each op (driver 2.5), as READ and WRITE on a file already did. io_uring runs all of them in its kernel workers.
 - **Protects against:** nothing unsafe; it buys simplicity. One contract and one Rattle `File` on every backend, with no thread pool in the driver for the tests, the fuzzer and a later Frama-C proof to cover.
 - **Cost:** with the file in the page cache, none: 1 GiB written and read in 1 MiB blocks ran within 2% of io_uring, epoll ahead (`bench/README.md`, "Files"). Where a call blocks, the worker stops for its whole latency and its other tasks wait (thieves can take them, nerf #1): a cold read, a disk-bound write, an `fsync`, an NFS server. Not measured: tmpfs has no cold case, and dropping the cache needs root.
-- **Where:** `sys/epoll.c` and `sys/kqueue.c` `attempt` (the file arms), `sys/posix.c` `file_op`.
+- **Where:** libratev's `epoll.c` and libratev's `kqueue.c` `attempt` (the file arms), libratev's `posix.c` `file_op`.
 - **To reverse:** a pool of blocking threads in `epoll.c` and `kqueue.c` that runs the call and posts the completion with a notify. Must hold: the op's held buffer stays the driver's until the pool's call returns, and CLOSE and cancel wait for it.
 - **In other languages:** tokio runs every file op on its blocking pool on every backend; Go parks the goroutine and blocks an OS thread.
 
@@ -379,9 +344,9 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 - **What:** every SEND copies the caller's bytes into a kernel socket buffer (and, before that, into the driver's buffer, #3). `IORING_OP_SEND_ZC` would let the kernel send from the buffer itself.
 - **Protects against:** a buffer reused while the kernel still holds it. A zero-copy send gives two completions: its result, and later a notification once the kernel is done with the pages, which over TCP means once the peer has ACKed them. The buffer must outlive both.
 - **Cost:** on the bare ring (`bench/uring_proto.c`, flag `z`, two buffers per connection so a read never waits for a notification it needn't), 1 worker, interleaved, 5 rounds: with 64 KB reads, server CPU per MB 0.182 → 0.119 ms (−35%) at 64 × 16 KB and 0.310 → 0.146 (−53%) at 512 × 200 KB, but MB/s 3640 → 3160 (−13%) and 2310 → 2790 (+21%). With 16 KB reads it is unusable: 155 MB/s, because a send under one loopback MSS (64 KB) is ACKed late (delayed ACK), and its notification with it; with `TCP_QUICKACK` at the client the same run gives 2400 MB/s. On loopback the copy it saves is the server's; the client still copies out. Registered buffers on top changed nothing measurable.
-- **Where:** `ratio_driver_push` and the SEND row of `OPS` in `sys/uring.c`.
-- **To reverse:** in the driver, send from the pooled buffer with SEND_ZC and free that buffer only on the notification, so the contract (`sys/CONTRACT.md`) doesn't change. Must hold: the buffer outlives the notification, and a completion with `IORING_CQE_F_MORE` isn't the end of the op. Worth it only for large sends (64 KB and up) to a peer that ACKs promptly; kqueue and IOCP have no equivalent, so it would be io_uring only.
-- **Reversible since driver 2.1:** `RATIO_SEND_ZC`, an opt-in opcode (`sys/CONTRACT.md` §8). io_uring's first CQE completes the op; take, and a lent buffer's free or reuse, give -EBUSY until the notification CQE, so the buffer outlives the kernel's use as above. kqueue and IOCP send it as SEND. It combines with lent buffers (#3), which removes the driver's copy too. Measured on `bench/driver_echo.c` with 64 KB reads (`-DSZ=65536`), 32 connections, same method as #3 (5 interleaved rounds, medians [min–max]):
+- **Where:** `ratev_driver_push` and the SEND row of `OPS` in libratev's `uring.c`.
+- **To reverse:** in the driver, send from the pooled buffer with SEND_ZC and free that buffer only on the notification, so the contract (libratev's [CONTRACT.md](https://github.com/xuckless/libratev/blob/main/docs/CONTRACT.md)) doesn't change. Must hold: the buffer outlives the notification, and a completion with `IORING_CQE_F_MORE` isn't the end of the op. Worth it only for large sends (64 KB and up) to a peer that ACKs promptly; kqueue and IOCP have no equivalent, so it would be io_uring only.
+- **Reversible since driver 2.1:** `RATEV_SEND_ZC`, an opt-in opcode (libratev's [CONTRACT.md](https://github.com/xuckless/libratev/blob/main/docs/CONTRACT.md) §8). io_uring's first CQE completes the op; take, and a lent buffer's free or reuse, give -EBUSY until the notification CQE, so the buffer outlives the kernel's use as above. kqueue and IOCP send it as SEND. It combines with lent buffers (#3), which removes the driver's copy too. Measured on libratev's `bench/driver_echo.c` with 64 KB reads (`-DSZ=65536`), 32 connections, same method as #3 (5 interleaved rounds, medians [min–max]):
 
   | | MB/s | server CPU ms per MB |
   |---|---|---|
@@ -392,14 +357,14 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
   | lent, 32 × 16 KB | 3950 [3115–4208] | 0.253 [0.238–0.321] |
   | lent + SEND_ZC, 32 × 16 KB | 3515 [1149–3925] | 0.285 [0.255–0.870] |
 
-  So on loopback it did not pay through the driver: +11% CPU per MB with lent buffers, +2% with copies, and fewer MB/s. With 16 KB reads it stalls as on the bare ring (69–504 MB/s against 4000–4500, three runs each). Two things differ from the bare-ring rows above: 32 connections, not 64 or 512, since io_uring charges the pages a zero-copy send pins to `RLIMIT_MEMLOCK` (8 MB here, hard), and past it SEND_ZC failed with -ENOMEM (512 connections did, and the echo reset them; since then the driver sends such a SEND_ZC again as a plain SEND from the same buffer, flagged `RATIO_MSG_COPIED`, so it costs a copy, not the connection); and the bare ring was measured in a quieter block. The kernel's 6.10 notes put the win above about 3 KB on real NICs, where the receiver isn't this machine copying the pages out again: measure there before turning it on.
+  So on loopback it did not pay through the driver: +11% CPU per MB with lent buffers, +2% with copies, and fewer MB/s. With 16 KB reads it stalls as on the bare ring (69–504 MB/s against 4000–4500, three runs each). Two things differ from the bare-ring rows above: 32 connections, not 64 or 512, since io_uring charges the pages a zero-copy send pins to `RLIMIT_MEMLOCK` (8 MB here, hard), and past it SEND_ZC failed with -ENOMEM (512 connections did, and the echo reset them; since then the driver sends such a SEND_ZC again as a plain SEND from the same buffer, flagged `RATEV_MSG_COPIED`, so it costs a copy, not the connection); and the bare ring was measured in a quieter block. The kernel's 6.10 notes put the win above about 3 KB on real NICs, where the receiver isn't this machine copying the pages out again: measure there before turning it on.
 - **In other languages:** the same in every language; tokio-uring and monoio expose it as a separate call.
 
 ## Latency for CPU
 
 ### 27. Timer slack
 
-- **What:** `sleep` and `timeout` sit in their worker's timing wheel (`src/wheel.rt`), and a worker with timers sleeps in its ring until `SLACK` (50 µs) past the earliest timer's deadline (`ratio_driver_wait_min`'s `max_ns`), then fires every timer due by then. So timers due within 50 µs of each other cost one wake-up, and each fires up to 50 µs late, never early.
+- **What:** `sleep` and `timeout` sit in their worker's timing wheel (`src/wheel.rt`), and a worker with timers sleeps in its ring until `SLACK` (50 µs) past the earliest timer's deadline (`ratev_driver_wait_min`'s `max_ns`), then fires every timer due by then. So timers due within 50 µs of each other cost one wake-up, and each fires up to 50 µs late, never early.
 - **Protects against:** nothing; it buys CPU. Without slack the worker wakes once per distinct deadline. Measured with `examples/timers` (`bench/README.md`, "Timers"), CPU per timer op, slack 0 → 50 µs: 0.80 → 0.29 µs (sleep, 1 worker), 0.46 → 0.21 (timeout, 1 worker), 2.57 → 1.83 (sleep, 16 workers), 1.31 → 1.08 (timeout, 16 workers); p50 lateness 8–16 → 21–61 µs. 100 µs of slack would give 1.27 and 0.80 µs at 16 workers for p50 44–118 µs; 1 ms ticks with no exact bound (5ec9197) gave 0.17–0.76 µs for 1.0–1.3 ms.
 - **Where:** `src/wheel.rt` `SLACK`, `Wheel::bound`.
 - **To reverse:** `SLACK = 0`. On IOCP the wait is in milliseconds anyway, so there a timer is up to 1 ms late whatever the slack. Must hold: a timer fires only at or after its deadline, by the clock (`lifecycle::expiry`).
@@ -407,21 +372,17 @@ Checked and not a nerf: copying only the bytes that arrived (`src/op.rt:199`) sa
 
 ### 28. epoll backend: completions emulated on readiness
 
-- **What:** where io_uring is refused, or with `RATIO_BACKEND=epoll`, the driver runs on `sys/epoll.c`: each op is tried at once; one that would block (`EAGAIN`) joins its fd's list and the fd is armed `EPOLLONESHOT` (`epoll_ctl`), then tried again when it fires. So an op that would block costs a failed syscall and an `epoll_ctl` beyond the one that succeeds, and the driver keeps its own lists and completion queue.
+- **What:** where io_uring is refused, or with `RATEV_BACKEND=epoll`, the driver runs on libratev's `epoll.c`: each op is tried at once; one that would block (`EAGAIN`) joins its fd's list and the fd is armed `EPOLLONESHOT` (`epoll_ctl`), then tried again when it fires. So an op that would block costs a failed syscall and an `epoll_ctl` beyond the one that succeeds, and the driver keeps its own lists and completion queue.
 - **Protects against:** an fd that fires for nobody (one-shot: a socket with no op waiting stays quiet), and a reused fd number: every arm is an `epoll_ctl` on the file the number names now, so a closed file's registration is never mistaken for the new one's (CONTRACT.md §14, "epoll").
 - **Cost:** measured (`bench/README.md`, "The driver's epoll backend against io_uring"), 1 worker: the driver echo's user cycles per MB 22 → 46k (64 × 16 KB) and 28 → 56k (512 × 200 KB), its CPU per MB +1%; ratio's CPU per MB +1% and −1%, within noise. io_uring's kernel path costs as much as the emulation's extra syscalls. A fair plain epoll loop (`epoll-r4`) is 20–30% cheaper than either backend.
-- **Where:** `sys/epoll.c` `watch`, `arm`, `ready`.
-- **To reverse:** register each fd once, edge-triggered for both directions, and drop the arm per op; it needs every close of a watched fd to be seen (ratio's own CLOSE is; `ratio_close` and `close(2)` aren't), or a reused number can hang. Must hold: an op that would block is never left without a wake.
+- **Where:** libratev's `epoll.c` `watch`, `arm`, `ready`.
+- **To reverse:** register each fd once, edge-triggered for both directions, and drop the arm per op; it needs every close of a watched fd to be seen (ratio's own CLOSE is; `ratev_close` and `close(2)` aren't), or a reused number can hang. Must hold: an op that would block is never left without a wake.
 - **In other languages:** mio and tokio register once, edge-triggered, and own every close of a registered fd through their types.
 
 ### 29. Datagram metadata ops copy and carry a 512-byte head
 
-- **What:** `RATIO_SENDMSG` and `RATIO_RECVMSG` (driver 2.3) copy their payload into and out of a driver buffer, as #3 did before leases, behind a 512-byte head: the OS `sockaddr`, the `msghdr` and `iovec`, and 240 bytes of control messages (GSO segment, TOS, packet info). The caller passes and gets a portable `struct ratio_dgram`, which push and take translate.
-- **Protects against:** the kernel reading a `msghdr`, address or control message from memory the caller freed or moved; and every binding building OS `cmsg`s by hand (CONTRACT.md §8, "Datagram metadata").
-- **Cost:** a copy per op, the head's 512 bytes moving a 1200-byte datagram up a size class, and a translation per op. Not measured apart: at 1200-byte datagrams the whole path costs 0.09 ms CPU per MB with GSO or GRO, 0.9 ms without (`bench/README.md`, "QUIC-sized datagrams"); the per-datagram UDP path dominates.
-- **Where:** `sys/common.c` `push`, `write_msg`; `sys/socket.c` `to_control`, `from_control`.
-- **To reverse:** let a lent buffer carry a head in front of its payload, so GSO bursts go out of and GRO buffers land in caller-visible memory with no copy. Must hold: the head stays driver-owned while the kernel holds the op.
-- **The Rattle layer** (`send_msg`, `recv_msg` in `src/net.rt`) adds #22's cost on top: it appends the 256-byte `ratio_dgram` (encoded, or zeroed room) to the caller's buffer and `split_off`s it back, so one or two more allocations per op, and the buffer may grow once to fit the head. Not measured apart; a GSO or GRO op carries up to 64 KB, so per byte it is small.
+- **Driver only:** in libratev, [NERFS.md #29](https://github.com/xuckless/libratev/blob/main/docs/NERFS.md#29-datagram-metadata-ops-copy-and-carry-a-512-byte-head).
+- **The Rattle layer** (`send_msg`, `recv_msg` in `src/net.rt`) adds #22's cost on top: it appends the 256-byte `ratev_dgram` (encoded, or zeroed room) to the caller's buffer and `split_off`s it back, so one or two more allocations per op, and the buffer may grow once to fit the head. Not measured apart; a GSO or GRO op carries up to 64 KB, so per byte it is small.
 
 ## The account
 

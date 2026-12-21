@@ -61,7 +61,7 @@ Server CPU per unit (ms per MB; http µs per request):
 
 Where ratio wins and where it loses, honestly:
 
-- **HTTP gap halved in CPU, not closed.** ratio-tpc spends 29% more CPU per request than monoio (5.14 against 3.98 µs) where it spent 52% at a4ac5ba (8.00 against 5.27), and moves 13% fewer requests idle (22% before) and 20% fewer busy (21–32%). It now beats tokio's work stealing under noise (828 k against 779 k). The rest is user work per request (THROUGHPUT_NERFS.md: locks #2 and #32, wakers #25) and kernel time no io_uring feature here reduced (`docs/IO_URING.md`, "What is left").
+- **HTTP gap halved in CPU, not closed.** ratio-tpc spends 29% more CPU per request than monoio (5.14 against 3.98 µs) where it spent 52% at a4ac5ba (8.00 against 5.27), and moves 13% fewer requests idle (22% before) and 20% fewer busy (21–32%). It now beats tokio's work stealing under noise (828 k against 779 k). The rest is user work per request (THROUGHPUT_NERFS.md: locks #2 and #32, wakers #25) and kernel time no io_uring feature here reduced (libratev's [IO_URING.md](https://github.com/xuckless/libratev/blob/main/docs/IO_URING.md), "What is left").
 - **The hybrid's skew result holds and is the best tail in the table**: the 254 cold connections' p99 and p999 are 474 and 578 µs, against 1297–1459 / 1434–2464 for every per-core runtime and 620/846 for tokio's work stealing. Idle, its http p999 (637 µs) is also the lowest.
 - **Echo under a latency load: a tie at the top.** ratio-tpc moves 7888 MB/s busy against 7760 (tokio-tpc), 7572 (monoio), 7322 (glommio), with the same tails; idle its p99 is the lowest (239 µs). These are within the spread, so: equal, not ahead.
 - **Proxy: level with monoio, behind tokio and glommio.** Throughput 4177 / 4173 MB/s against monoio's 3972 / 4129, but 12–15% under tokio-tpc and glommio. Busy, ratio-tpc's p99 (1055 µs) matches monoio's and beats tokio-tpc's (1858).
@@ -72,7 +72,7 @@ Thread per core, submit_next and leases together made ratio competitive on laten
 
 ## Submit policy, leases and MSG_RING (2026-12-20)
 
-What `docs/IO_URING.md` measured before the comparison below, each switched on and off on one build (`decompose.py`, 5 interleaved rounds, medians; servers on CPUs 0-7 or one P-core, clients on the E-cores).
+What libratev's [IO_URING.md](https://github.com/xuckless/libratev/blob/main/docs/IO_URING.md) measured before the comparison below, each switched on and off on one build (`decompose.py`, 5 interleaved rounds, medians; servers on CPUs 0-7 or one P-core, clients on the E-cores).
 
 **Submit policy** (`lifecycle::submit_next`): enter at once after a task run that submitted only until such an enter wakes nobody, then batch until the next park or fair turn. HTTP keep-alive, CPU per request: 7.29 → 6.15 µs at 1 worker (−16%), 14.47 → 12.51 at 8 (−14%), requests/s +15%; `io_uring_enter` per request 2.06 → under 0.1. Echo 64 × 16 KB: 0.305 → 0.303 ms/MB at 1 worker, equal at 8. Batching everything (no enter at once) is a little cheaper still on HTTP but costs echo 13% of its throughput at 1 worker, which is why the policy switches.
 
@@ -92,7 +92,7 @@ The work-stealing row found a bug: a lease used on another worker's ring went as
 
 For an application author: a reply built from static bytes still has to be copied into a lease. A lease doesn't grow, so a request that spans reads needs its own pending `Vec` beside it. A failed read or write consumes the lease, so the loop has to make a new one. HTTP's 40-byte requests gain nothing from leases, so the http server copies.
 
-**MSG_RING notify** (driver, `RATIO_URING_OFF=msg_ring` to turn off): a cross-thread wake costs 27% less CPU in `notify_pingpong` (`bench/notify_pingpong.c`: 2 drivers, 200k round trips, 8 rounds each way: 267k against 222k round trips/s, 3.3 against 4.6 µs of CPU per round trip). In the HTTP servers wakes are too rare to show: 9.88 against 9.79 µs per request in work stealing, 7.57 against 7.55 in the hybrid.
+**MSG_RING notify** (driver, `RATEV_URING_OFF=msg_ring` to turn off): a cross-thread wake costs 27% less CPU in `notify_pingpong` (libratev's `bench/notify_pingpong.c`: 2 drivers, 200k round trips, 8 rounds each way: 267k against 222k round trips/s, 3.3 against 4.6 µs of CPU per round trip). In the HTTP servers wakes are too rare to show: 9.88 against 9.79 µs per request in work stealing, 7.57 against 7.55 in the hybrid.
 
 **Rejected after building them:** a registered ring fd and `IORING_SETUP_NO_SQARRAY`. Each was switched on and off on one build and stayed within noise on HTTP (13.04 → 13.12 and 13.27 µs per request off), on echo (0.838 → 0.820 and 0.838 ms/MB) and on the ping-pong. `IORING_SETUP_SQPOLL` (`uring_proto p`, its thread on its own P-core) cost 5% more CPU per MB, lost 3% of MB/s and kept a second core busy.
 
@@ -165,7 +165,7 @@ What it says:
 
 ## Current comparison (main at 2c8bf2d, one session)
 
-Six echo servers, all reading **16 KB** at a time and writing it all back: ratio's `examples/echo` copying (`ratio`) and through one `ratio::Lease` per connection (`lease`, `echo PORT lease`), both `bazel build -c opt`; `epoll_echo.c` (`-O2`); `tokio_echo/` and `monoio_echo/` (`--release`); and `driver_echo.c lent` (`driver`), a one-thread C echo straight on `libratio_driver` with lent buffers (`push_buf` / `take_buf`, no copy), `-O2`, so 1 worker only. main at 2c8bf2d has cap-4 run-again scheduling (`FRONT_RUNS`), the `poll_io` zeroing fix and leases since the table below it.
+Six echo servers, all reading **16 KB** at a time and writing it all back: ratio's `examples/echo` copying (`ratio`) and through one `ratio::Lease` per connection (`lease`, `echo PORT lease`), both `bazel build -c opt`; `epoll_echo.c` (`-O2`); `tokio_echo/` and `monoio_echo/` (`--release`); and `driver_echo.c lent` (`driver`), a one-thread C echo straight on `libratev` with lent buffers (`push_buf` / `take_buf`, no copy), `-O2`, so 1 worker only. main at 2c8bf2d has cap-4 run-again scheduling (`FRONT_RUNS`), the `poll_io` zeroing fix and leases since the table below it.
 
 **How it was run.** `bench/compare.py`, one session on 2026-12-19. Each point is a block: 40 s of every CPU spinning (the package drops to its sustained power after about 28 s), then 5 rounds, the servers in an order rotated by one each round. 1 worker: server pinned to CPU 2 (a P-core), `echo_load` with 8 threads on the E-cores 16–27; 28 workers: nobody pinned. Windows 0.5 s warm-up + 2 s measured. Cells are median [min–max] of 5, every run in `results-compare.csv` (the previous session's in `results-compare-3f694ba.csv`). **The machine had other load** (load average 10–20 during the session), so absolute numbers sit below a quiet machine's; the interleaving spreads it over all servers alike.
 
@@ -225,7 +225,7 @@ At 1 worker every server keeps its pinned CPU busy the whole run (task-clock is 
 - **Leases pay at 1 worker:** +4–6% MB/s over copying at every point and −27% (64 × 16 KB) and −41% (512 × 200 KB) user cycles per MB, outside noise.
 - **1 worker, latency: monoio and the driver echo** (272–276 / 314–319 µs). lease is 6% under ratio on both p50 and p99 but still 28% above monoio's p50; epoll has the second-best p50 (297) and the worst p99 (614).
 - **28 workers, throughput: epoll and tokio, tied**, then monoio 6–7% behind. ratio is at 82–85% of epoll, lease 85–86%, using 36–62% more CPU per MB than epoll; lease's CPU per MB is 5–9% below ratio's, its MB/s within noise.
-- **28 workers, latency: tokio** (138 / 369). ratio's p99 (428) is within 6% of epoll and monoio; **lease's p99 is worse: 668 [589–777] against ratio's 428 [421–448]**, at 15% more CPU per MB, because a task that was stolen sends a copy of its lease and freed it back home through an errand (a queue and a notify), and in ping-pong tasks move often. **Fixed in driver 2.4:** a lease now frees itself where it is dropped (`ratio_buf_return`), and its p99 is ratio's ([Leases freed where they drop](#leases-freed-where-they-drop-driver-24)).
+- **28 workers, latency: tokio** (138 / 369). ratio's p99 (428) is within 6% of epoll and monoio; **lease's p99 is worse: 668 [589–777] against ratio's 428 [421–448]**, at 15% more CPU per MB, because a task that was stolen sends a copy of its lease and freed it back home through an errand (a queue and a notify), and in ping-pong tasks move often. **Fixed in driver 2.4:** a lease now frees itself where it is dropped (`ratev_buf_return`), and its p99 is ratio's ([Leases freed where they drop](#leases-freed-where-they-drop-driver-24)).
 
 **Since 3f694ba.** ratio: 1 w +14% (64 × 16 KB, 3050 → 3486) and +23% (512 × 200 KB, 1888 → 2328), from cap-4; 28 w +5–6%; 1 w latency 354 / 424 → 371 / 429, the cap's cost in ping-pong. epoll and tokio came out 12–15% lower at 1 w × 64 × 16 KB than in that quieter session (about the same at 512 × 200 KB), so part of the move from 51% to 67% of tokio there is the machine; 39% → 48% of epoll at 512 × 200 KB is ratio's own.
 
@@ -233,7 +233,7 @@ At 1 worker every server keeps its pinned CPU busy the whole run (task-clock is 
 
 ## The driver's epoll backend against io_uring (1 worker, one session)
 
-The driver's epoll backend (`sys/epoll.c`: completions emulated on readiness, the kqueue model; CONTRACT.md §14, "epoll") under the same proved runtime and the same driver echo, against io_uring and against the fair epoll baseline. `bench/compare.py` with `COMPARE_SERVERS=ratio,ratio-epoll,epoll-r4,driver,driver-epoll COMPARE_WORKERS=1 COMPARE_MODES=throughput`, on 2026-12-20: 40 s of every CPU spinning before each point, then 5 rounds in an order rotated each round; server pinned to CPU 2 (a P-core), `echo_load` with 8 threads on the E-cores 16–27; `perf stat -p` on the server. `ratio` and `driver` run with `RATIO_BACKEND=uring`, `ratio-epoll` and `driver-epoll` with `RATIO_BACKEND=epoll`. The machine had other load. Median [min–max] of 5; every run is in `results-epoll-backend.csv`.
+The driver's epoll backend (libratev's `epoll.c`: completions emulated on readiness, the kqueue model; CONTRACT.md §14, "epoll") under the same proved runtime and the same driver echo, against io_uring and against the fair epoll baseline. `bench/compare.py` with `COMPARE_SERVERS=ratio,ratio-epoll,epoll-r4,driver,driver-epoll COMPARE_WORKERS=1 COMPARE_MODES=throughput`, on 2026-12-20: 40 s of every CPU spinning before each point, then 5 rounds in an order rotated each round; server pinned to CPU 2 (a P-core), `echo_load` with 8 threads on the E-cores 16–27; `perf stat -p` on the server. `ratio` and `driver` run with `RATEV_BACKEND=uring`, `ratio-epoll` and `driver-epoll` with `RATEV_BACKEND=epoll`. The machine had other load. Median [min–max] of 5; every run is in `results-epoll-backend.csv`.
 
 | point | | ratio (io_uring) | ratio (epoll) | driver (io_uring) | driver (epoll) | epoll-r4 |
 |---|---|---:|---:|---:|---:|---:|
@@ -252,8 +252,8 @@ The driver's epoll backend (`sys/epoll.c`: completions emulated on readiness, th
 
 ## QUIC-sized datagrams (driver 2.3, one session)
 
-1200-byte datagrams on loopback through `RATIO_SENDMSG` and `RATIO_RECVMSG` (`bench/driver_quic.c`, run by
-`bench/quic.sh`; raw rows in `results-quic.csv`). One process on CPU 2 (a P-core) sends or receives for 4 s and
+1200-byte datagrams on loopback through `RATEV_SENDMSG` and `RATEV_RECVMSG` (libratev's `bench/driver_quic.c`, run by
+libratev's `bench/quic.sh`; raw rows in `results-quic.csv`). One process on CPU 2 (a P-core) sends or receives for 4 s and
 reports datagrams per second and its own CPU (user and system, from `getrusage`, the loopback's softirq work charged to
 it included) per MB, over the window from 1 s on. A helper on the E-cores 16–27 takes or makes the traffic with plain
 syscalls: two threads draining with GRO, or two sending 48 KB GSO bursts. 40 s of every CPU spinning first, then 5
@@ -294,8 +294,9 @@ rounds of the 12 points, the order rotated by one each round. Median [min–max]
   ([THROUGHPUT_NERFS.md](../THROUGHPUT_NERFS.md), 29). At 8 GB/s the copy is part of the 0.09 ms per MB.
 
 ```sh
-make -C sys && cc -O2 -Isys -o build/driver_quic bench/driver_quic.c sys/build/libratio_driver.a -lpthread
-sh bench/quic.sh build/driver_quic > bench/results-quic.csv
+# in a libratev checkout
+make && cc -O2 -I. -o build/driver_quic bench/driver_quic.c build/libratev.a -lpthread
+sh bench/quic.sh build/driver_quic > results-quic.csv
 ```
 
 ## Files (driver 2.5, one session)
@@ -368,7 +369,7 @@ Leases remove 27–39% of one worker's user cycles per MB, which is 6–7% of it
 
 ## Leases freed where they drop (driver 2.4)
 
-Until driver 2.4 a `Lease` dropped on another worker than the one that lent it sent its free home as an errand: a queue under a lock, and a notify (an eventfd write) to wake the owner. Off every worker it leaked. Since 2.4 the drop calls `ratio_buf_return`, which any thread may call: it pushes the id onto a lock-free stack of the driver's slot, and the owner frees it at its next call into the driver (`sys/CONTRACT.md` §6, "Giving back from any thread"). There is no errand, no wake and no leak. A stolen task still sends a copy of its lease's bytes once, from the worker it moved to.
+Until driver 2.4 a `Lease` dropped on another worker than the one that lent it sent its free home as an errand: a queue under a lock, and a notify (an eventfd write) to wake the owner. Off every worker it leaked. Since 2.4 the drop calls `ratev_buf_return`, which any thread may call: it pushes the id onto a lock-free stack of the driver's slot, and the owner frees it at its next call into the driver (libratev's [CONTRACT.md](https://github.com/xuckless/libratev/blob/main/docs/CONTRACT.md) §6, "Giving back from any thread"). There is no errand, no wake and no leak. A stolen task still sends a copy of its lease's bytes once, from the worker it moved to.
 
 `compare.py`'s method (40 s of every CPU spinning per point, 5 rounds rotated, 1 worker on CPU 2 with `echo_load` on 16–27, 28 workers unpinned), one session on 2026-12-20, load average 5–21. `lease` is this change, and `lease-main` the same echo built at 7e176bd, before it. Medians [min–max]; every run is in `results-lease-free.csv`.
 
@@ -451,7 +452,7 @@ Each cell is ratio / epoll, medians of 5. Latency is in µs.
 
 - **Where ratio ties.** 64-byte throughput, at every connection count and both worker counts. Neither server is saturated here (one worker uses about 0.55 of a core, the client about 3.6 of its 8 threads): the cost is in the kernel's per-packet loopback path, which runs mostly in the sender's system calls. This row measures the client and the kernel, not the servers.
 - **Where ratio is ahead.** One connection, 1 worker, 16 KB: 1735 against 1326 MB/s, but ratio uses 0.78 of a core to epoll's 0.37. This is a single-connection ping-pong case where the server mostly waits on the client, and ratio's extra CPU doesn't hurt it; it doesn't show ratio being cheaper.
-- **Where ratio is behind, 1 worker.** At 16 KB and 200 KB with 64 or 512 connections both servers saturate their one core, and ratio moves 38–56% of epoll's bytes (the same as before the scheduler fix, which changes nothing with one worker). So ratio spends about twice epoll's CPU per byte echoed. This is not profiled (`perf` can't open events on this machine, `perf_event_paranoid` is 2), but per 4096-byte chunk ratio does several things epoll doesn't: the driver `memcpy`s each send's bytes into its own buffer and copies each receive's bytes back out (`sys/uring.c`, `push` and `take`; it no longer `malloc`s per op, see below); `write_all` drains the sent prefix out of the `Vec` and the example resizes it back; and each read or write is a task wake-up through the run queue and its locks rather than a direct call.
+- **Where ratio is behind, 1 worker.** At 16 KB and 200 KB with 64 or 512 connections both servers saturate their one core, and ratio moves 38–56% of epoll's bytes (the same as before the scheduler fix, which changes nothing with one worker). So ratio spends about twice epoll's CPU per byte echoed. This is not profiled (`perf` can't open events on this machine, `perf_event_paranoid` is 2), but per 4096-byte chunk ratio does several things epoll doesn't: the driver `memcpy`s each send's bytes into its own buffer and copies each receive's bytes back out (libratev's `uring.c`, `push` and `take`; it no longer `malloc`s per op, see below); `write_all` drains the sent prefix out of the `Vec` and the example resizes it back; and each read or write is a task wake-up through the run queue and its locks rather than a direct call.
 - **Where ratio is behind, 28 workers.** 40–56% of epoll's bytes, at 18–20 cores against epoll's 7. Most of ratio's threads' samples are in the ring's wait; the rest are task work and contended locks (the run queues against thieves, and the `Idle` lock in `wake_one`). See the next section.
 - **Latency.** Single connection: ratio's p50 is close to epoll's at 64 B and 16 KB (17 against 17 µs, 29 against 28 µs on 1 worker) but 1.6× it at 200 KB (128 against 80 µs). With many connections, latency is queueing behind the slower server, and tracks throughput.
 - **Caveat at 28 workers.** Server and client share the 28 hardware threads, and epoll's client uses up to 7 cores, so epoll's numbers there may be partly client-bound. That only understates the gap. The machine also has two states at 28 workers: in hand runs outside the sweep, the same point (64 × 16 KB) gave ratio about 10200 MB/s and epoll about 17000, then both dropped to about half (5100 and 10400) in the next pair. The sweep ran in the slower state for both. Compare ratio with epoll within one table, not across runs.
@@ -481,11 +482,11 @@ The fix, after tokio's scheduler (the protocol and why it loses no wake are in t
 - A worker out of tasks first submits and reaps its ring without blocking; that usually gives it a task, and it costs no shared lock. Only then does it park, and a parked worker blocks in the ring unless it sees stealable work.
 - Each queue's length is an atomic written under the queue's lock, so looking for work reads 28 words instead of taking 28 locks.
 
-What is left at 28 workers is mostly in the per-byte cost (as with one worker), plus lock contention: tasks still move when a worker gets two ready at once and a sleeper steals one, and every such wake takes the `Idle` lock. A LIFO slot for the task woken last and a lock-free check before `wake_one` are the next things to try; the driver's `table_lock` in `ratio_driver_notify` was tried and isn't one (next section).
+What is left at 28 workers is mostly in the per-byte cost (as with one worker), plus lock contention: tasks still move when a worker gets two ready at once and a sleeper steals one, and every such wake takes the `Idle` lock. A LIFO slot for the task woken last and a lock-free check before `wake_one` are the next things to try; the driver's `table_lock` in `ratev_driver_notify` was tried and isn't one (next section).
 
 ## Driver per-op costs: one small gain, two non-causes
 
-Three suspected costs in `sys/uring.c`, each measured with ratio built before and after the change from the same runtime source, alternating with epoll, throughput only, 5 runs, medians (MB/s):
+Three suspected costs in libratev's `uring.c`, each measured with ratio built before and after the change from the same runtime source, alternating with epoll, throughput only, 5 runs, medians (MB/s):
 
 | point | before | after | epoll |
 |---|---:|---:|---:|
@@ -600,9 +601,9 @@ Fairness (per-connection bytes, max/min, single runs, 64 / 512 connections): mai
 
 The base of these numbers (main, 88ef96f) is the 3f694ba table above within noise: its one change, worker 0 no longer locking the root's output on every turn, took the lock pairs per op from 11 to 9 at one connection and measured 3005 → 3055 and 1877 → 1891 MB/s.
 
-## Gathering completions (`ratio_driver_wait_min`): in the driver, not in ratio's loop
+## Gathering completions (`ratev_driver_wait_min`): in the driver, not in ratio's loop
 
-Driver 2.2 adds `ratio_driver_wait_min(d, min_complete, min_usec, max_ns)` (`sys/CONTRACT.md`): on io_uring 6.12+ the kernel's `min_wait_usec` (`IORING_ENTER_EXT_ARG`, feature `IORING_FEAT_MIN_TIMEOUT`), so a waiter can take 8 completions in one wake-up instead of one, as `proxy.c -w8 -t250` does. Tried in ratio's park (the only place the worker blocks, with nothing to run), measured on the echo server with `perf stat` and `/proc` context switches, interleaved, after 40 s of load on every CPU; server on P-cores (1 worker on CPU 2, 28 on 0–15 and 16–27 shared with the client as before). MB/s, CPU ms per MB, context switches per MB, ping-pong p50:
+Driver 2.2 adds `ratev_driver_wait_min(d, min_complete, min_usec, max_ns)` (libratev's [CONTRACT.md](https://github.com/xuckless/libratev/blob/main/docs/CONTRACT.md)): on io_uring 6.12+ the kernel's `min_wait_usec` (`IORING_ENTER_EXT_ARG`, feature `IORING_FEAT_MIN_TIMEOUT`), so a waiter can take 8 completions in one wake-up instead of one, as `proxy.c -w8 -t250` does. Tried in ratio's park (the only place the worker blocks, with nothing to run), measured on the echo server with `perf stat` and `/proc` context switches, interleaved, after 40 s of load on every CPU; server on P-cores (1 worker on CPU 2, 28 on 0–15 and 16–27 shared with the client as before). MB/s, CPU ms per MB, context switches per MB, ping-pong p50:
 
 | park waits for | 28 w 64 × 16 KB | 28 w 512 × 200 KB | 28 w ping-pong 8 × 64 B p50 | 1 w ping-pong 1 × 64 B p50 |
 |---|---:|---:|---:|---:|
@@ -629,7 +630,7 @@ All within noise, spread within earlier levels. A worker with I/O in flight rare
 
 ## Timers: a timing wheel per worker instead of a TIMEOUT op per timer
 
-`sleep` and `timeout` used to push a TIMEOUT op each, and a dropped `timeout` a CANCEL. Now each worker has a hierarchical timing wheel (`src/wheel.rt`, tokio's layout: 6 levels × 64 slots of 1 ms ticks, plus a list of the timers due within the current tick that knows its earliest deadline). A worker with timers sleeps in its ring until `SLACK` past the earliest deadline, or to the wheel's next slot (`ratio_driver_wait_min`'s `max_ns`). Measured with `examples/timers` (`timers sleep|timeout TASKS ROUNDS`: each task sleeps 1–5 ms per round, or awaits that sleep under a 1 s timeout that never fires; a timer op is a sleep, or a timeout and its sleep), 5 interleaved rounds after 40 s of load on every CPU, `perf stat` task-clock of the whole process over timer ops, medians [min–max]; lateness is how long past its duration each sleep took, measured by the task. "1 ms wheel" is 5ec9197, which slept to whole milliseconds; "exact" is the wheel with a nanosecond bound, by slack:
+`sleep` and `timeout` used to push a TIMEOUT op each, and a dropped `timeout` a CANCEL. Now each worker has a hierarchical timing wheel (`src/wheel.rt`, tokio's layout: 6 levels × 64 slots of 1 ms ticks, plus a list of the timers due within the current tick that knows its earliest deadline). A worker with timers sleeps in its ring until `SLACK` past the earliest deadline, or to the wheel's next slot (`ratev_driver_wait_min`'s `max_ns`). Measured with `examples/timers` (`timers sleep|timeout TASKS ROUNDS`: each task sleeps 1–5 ms per round, or awaits that sleep under a 1 s timeout that never fires; a timer op is a sleep, or a timeout and its sleep), 5 interleaved rounds after 40 s of load on every CPU, `perf stat` task-clock of the whole process over timer ops, medians [min–max]; lateness is how long past its duration each sleep took, measured by the task. "1 ms wheel" is 5ec9197, which slept to whole milliseconds; "exact" is the wheel with a nanosecond bound, by slack:
 
 | point | | CPU µs per timer op | lateness p50 µs | p99 µs |
 |---|---|---|---|---|
@@ -684,7 +685,7 @@ cc -O2 -pthread -o /tmp/echo_load bench/echo_load.c
 python3 bench/run.py /tmp/ratio_echo /tmp/epoll_echo /tmp/echo_load 5 > results.md
 ```
 
-For the current comparison, put `ratio_echo`, `epoll_echo`, `echo_load`, the two Rust binaries (from `target/release/`) and `driver_echo` (`make -C sys && cc -O2 -Isys -o DIR/driver_echo bench/driver_echo.c sys/build/libratio_driver.a`) in one folder and run `python3 bench/compare.py DIR 5 > bench/results-compare.csv` (about 15 minutes; medians go to stderr). `ratio-epoll` and `driver-epoll` run the same binaries on the driver's epoll backend; `COMPARE_SERVERS`, `COMPARE_WORKERS` and `COMPARE_MODES` pick a subset (the script's header).
+For the current comparison, put `ratio_echo`, `epoll_echo`, `echo_load`, the two Rust binaries (from `target/release/`) and `driver_echo` (in a libratev checkout: `make && cc -O2 -I. -o DIR/driver_echo bench/driver_echo.c build/libratev.a`) in one folder and run `python3 bench/compare.py DIR 5 > bench/results-compare.csv` (about 15 minutes; medians go to stderr). `ratio-epoll` and `driver-epoll` run the same binaries on the driver's epoll backend; `COMPARE_SERVERS`, `COMPARE_WORKERS` and `COMPARE_MODES` pick a subset (the script's header).
 
 `run.py` starts both servers (ports 7150–7153), runs the sweep (about 25 minutes), kills the servers by PID, and prints every run as CSV followed by the tables above. Its CPU placement assumes CPUs 16–27 exist; edit `PLACEMENT` for another machine. One point by hand:
 
