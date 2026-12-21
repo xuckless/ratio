@@ -7,6 +7,7 @@
 #   make prove-vacuity    check that no proved function's requires is contradictory
 #   make mutants          check that each mutant of proof/mutants.tsv fails its proof
 #   (the three in the framac/frama-c:33.0 image: proof/box.sh make prove prove-vacuity mutants)
+#   make eva              run Frama-C/Eva over the files with no kernel ring (proof/eva.c)
 #   make genmc            model-check the lock-free code with GenMC, and its mutants
 #   make clean
 #
@@ -107,7 +108,7 @@ FRAMA_C := frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -wp -w
 	-cpp-frama-c-compliant
 # Frama-C's preprocessor: proof/include ahead of Frama-C's libc, for the headers socket.c needs that
 # it lacks or lays out unlike glibc. In CPP, which Frama-C reads, as vacuity.sh splits the command.
-prove prove-vacuity mutants: export CPP := gcc -C -E -I. -Iproof/include
+prove prove-vacuity mutants eva: export CPP := gcc -C -E -I. -Iproof/include
 # Each run with functions: name:functions. Its WP options by name, in PROVE_Name. The lemmas,
 # which -wp-fct leaves out, are a run of their own with no functions (PROVE_LEMMAS= drops it).
 PROVE_LEMMAS ?= Lemma:
@@ -151,6 +152,16 @@ MUTANTS_PAR ?= 3
 mutants: | $(OUT)
 	proof/mutants.sh $(OUT)/mutants proof/mutants.tsv $(MUTANTS_PAR) PROVE_TIMEOUT=$(PROVE_TIMEOUT) PROVE_PAR=$(PROVE_PAR)
 
+# Eva over the driver's files that need no kernel ring, as proof/eva.c's closed program
+# (docs/DRIVER_PROOFS.md, "Stage 5"). Its alarms are explained there, not zero: it fails when
+# their count is not EVA_ALARMS, so a new one is triaged before it is let in.
+EVA_ALARMS := 625
+eva: | $(OUT)
+	frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -cpp-frama-c-compliant \
+		common.c socket.c posix.c version.c proof/eva.c -eva -main main -then -metrics -metrics-eva-cover > $(OUT)/eva.log 2>&1
+	sed -n '/ANALYSIS SUMMARY/,/have been proven/p' $(OUT)/eva.log
+	grep -Eq '^  $(EVA_ALARMS) alarms generated' $(OUT)/eva.log || { echo "eva: not $(EVA_ALARMS) alarms: triage the change"; exit 1; }
+
 # GenMC v0.20.0 (docs/DRIVER_PROOFS.md, "Concurrency"): every RC11 execution of small harnesses
 # over the real common.c and uring.c, and a model of iocp.c's router; then each harness's
 # mutants must fail.
@@ -164,4 +175,4 @@ $(OUT):
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all test fuzz prove prove-vacuity mutants genmc clean
+.PHONY: all test fuzz prove prove-vacuity mutants eva genmc clean

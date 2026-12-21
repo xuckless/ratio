@@ -445,6 +445,8 @@ int64_t ratio_driver_open(uint32_t entries) {
     int err = 0;
     lock_table();
     struct shared *d = backend_open(entries, &err);
+    // Before destroy, which wants a sound driver: no free lent entry yet.
+    if (d) d->lent_free = LENT_NONE;
     if (d && (d->fds[0] >= (int)DRIVER_FDS || d->fds[1] >= (int)DRIVER_FDS)) {
         destroy(d);
         d = NULL;
@@ -456,7 +458,6 @@ int64_t ratio_driver_open(uint32_t entries) {
         mark_driver_fds(d, 1);
         d->slot = slot;
         d->lent_serial = lent_serials[slot];
-        d->lent_free = LENT_NONE;
         table[slot].driver = d;
         __atomic_store_n(&table[slot].returns, NULL, __ATOMIC_RELAXED);
         // 1 ..= INT32_MAX, so the handle stays non-negative.

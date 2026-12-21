@@ -268,8 +268,9 @@ What row 10 doesn't prove is that each block is freed once. `SHARED_OK` doesn't 
 and in a held slot, or in two held slots ([What is left](#what-is-left), 2), so `destroy` could free one twice as
 far as the proof knows. By reading the code no step puts a block in two places (item 2 says why).
 
-`ratio_driver_open` is not proved: it calls `destroy` on a new driver when its fds are out of range or no slot is
-free, where `lent_free` is still 0 and `shape` doesn't hold yet (`destroy` doesn't read it).
+`ratio_driver_open` is not proved. Until stage 5 it called `destroy` on a new driver whose fds were out of range, or
+when no slot was free, while `lent_free` was still 0, so `shape` didn't hold (`destroy` doesn't read it, so nothing
+went wrong). Eva found it ([stage 5](#stage-5-eva)); open now sets `lent_free` first.
 
 Close's drain is checked in two halves. `owned` drains the stack and, by `take_returns`' trusted contract, leaves it
 NULL; `drain_closed` then drains it to CLOSED under the proof's sequential model, where it is empty. What other
@@ -328,6 +329,52 @@ could change the family they named. Every caller passes memory apart (`check_add
 readings agree. `add_control` and `__cmsg_nxthdr` are new contracts; `add_control` requires `n > 0` (each call passes a
 `sizeof`; memcpy's contract has an empty case Alt-Ergo couldn't use) and `__cmsg_nxthdr` a buffer below 4 GiB
 (`from_control`'s is at most 240 bytes).
+
+## Stage 5: Eva
+
+`make eva` runs Frama-C's Eva over the driver's files that need no kernel ring, `common.c`, `socket.c`, `posix.c` and
+`version.c`, as one closed program, `sys/proof/eva.c`. Its backend is a model of the OS: room for every op or
+-EBUSY, and at reap any op the OS has completes with any result, an output's bytes, sender and control messages all
+unknown within their room, as a backend writes them. Its `main` opens a driver, and one whose fds are past the
+bitmap, which open destroys; then calls every entry point in any order, any number of times, with any arguments:
+handles live, stale and forged, any user, op, length and lease id, and bytes Eva knows nothing of. Last come
+`socket.c`'s blocking helpers and `posix.c`'s file ops on any bytes, the OS answering as Frama-C's libc specs allow.
+Eva reaches all 98 functions `main` can call, and 1946 of their 1998 statements (`eva.log` lists the rest by
+function), in about 3 minutes at its default precision. Eva's alarms are every place it can't rule out undefined
+behaviour: an access out of bounds, a read of an uninitialized or freed value, an overflow, a misaligned pointer.
+
+**625 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
+is. The first run had two such statuses, and each was looked at:
+
+- **A fault, fixed.** `ratio_driver_open` called `destroy`, whose requires is the driver invariant, on a new driver
+  whose `lent_free` was still 0, not `LENT_NONE`. Harmless, as both its tables were empty, but a
+  call outside its contract. Open now sets `lent_free` first.
+- **The harness.** `check_addr`'s copy of the address was invalid where `main` passed NULL or a buffer as one value:
+  `check_len` refuses NULL before it, which Eva couldn't see in the joined value. Each now has a call site of its own.
+
+What Eva can't follow is the driver's heap. The held and lent tables grow by `realloc` and the pool's blocks come from
+`malloc`; Eva keeps one summary per allocation site, so once a table has been grown or freed more than once it no
+longer knows which of its bytes are written, or whether a pointer into it is to the live table or a freed one. Most
+alarms are about that summary, not the code. More precision doesn't help: at `-eva-precision 3` the run hadn't ended
+after 30 minutes, and four rounds of calls unrolled, with 32 precise allocations a site, still left 622 of 625.
+
+| Where | Alarms | Why none is a fault |
+|---|---|---|
+| The functions WP proves | the rest | WP proves these same accesses, with `-wp-rte`, for any state the function's requires allow. Eva can't carry those requires (`SHARED_OK`, a quantified invariant) through its summary of the heap. |
+| `ratio_driver_drain` (35), `ratio_buf_return` (20), `take_returns` (12), `lent_room` (3), `held_slot` (2) | 72 | The heap summary: a held slot, lent entry, driver field or handle slot read as uninitialized, out of bounds or freed. `held_slot` zeroes the slots it grows and `lent_room` links the entries it grows, so each slot below `held_cap` and entry below `lent_cap` is written; a driver's tables are freed only by `destroy`, after which no handle names it. `ratio_buf_return`'s slot is `id / 2^20 % 1024`, always in the table. |
+| `proof/eva.c`: the model's reap (54), `main` (5) | 59 | The same summary, in the harness: the reap reads the held table as `drain` does, and `main` keeps the last lease id and pointer, written through that heap. |
+| `listen_on` (3), `ratio_bind_datagram` (3), `ratio_connect_datagram` (1) | 7 | A relation Eva doesn't keep: the address and its length are written when `addr_in` gives 0, and read only then. |
+| `ratio_set_option` (1), `file_op` (1), `ratio_pin_thread` (1) | 3 | The libc specs: Frama-C's `getsockname` and `fstat`, and the proof header's `sched_getaffinity`, don't say they fill the struct they are given on success. |
+| `error_of` (1), `ratio_local_port` (1) | 2 | `errno` is any `int` in Frama-C's libc, where POSIX's are positive: `-e` could overflow at INT_MIN, and a failed `ratio_local_addr` give 0 or more, so its address looks read unwritten. |
+
+That is 143 alarm sites outside the proved functions, each with its reason; every other alarm is in proved
+functions. `make eva` fails when the count changes, so each new alarm is looked at before it is let in.
+
+**Not covered.** `uring.c` talks to the kernel through rings the kernel writes into shared memory (`mmap` of
+`io_uring_setup`'s fd), and `epoll.c` through `epoll`, `eventfd` and `timerfd`, none of which Frama-C's libc has; Eva
+would need a model of each first, so neither is in the run. Their hooks into `common.c` are the trusted backend
+contracts, the ring's atomics are GenMC's (`ring.c`, `wake.c`), and both run under the tests and the fuzzer with
+ASan and UBSan. `kqueue.c` and `iocp.c` are other OSes', as are `socket.c`'s and `posix.c`'s branches for them.
 
 ## How the proofs were checked
 
@@ -605,7 +652,6 @@ In the order it will be done:
    every goal; the whole-list invariants of stage 3 (`lend`, above), which quantify over one index, already made
    goals of functions that never touch the list time out at 60 s. So it is not tried. A route that might fit is a
    ghost owner per block, written by the few functions that move one, so each goal reads one owner, not every pair.
-3. **An Eva pass** over `common.c` and `socket.c` for run-time errors in the functions WP doesn't reach.
 
 Not planned for WP: `uring.c`, `epoll.c`, `kqueue.c` and `iocp.c` talk to the kernel through structs that would need
 modelling first, and the concurrent parts are a model checker's (GenMC, [below](#concurrency-the-lock-free-code-under-genmc)), not WP's.
