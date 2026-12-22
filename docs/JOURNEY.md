@@ -210,12 +210,17 @@ The C driver left `sys/` for its own repository, [libratev](https://github.com/x
 docs, its prefix `ratio_` renamed `ratev_`. ratio takes it as a Bazel module pinned to a commit; nothing on the
 Rattle side changed but the names.
 
-## In progress
+## A lock-free run queue, tried and taken out
 
-- **Frama-C proofs of the C driver**, so the axioms the Rattle side assumes are proved too. Stage 0 proves 15
-  functions of libratev's `common.c` (268 goals, Alt-Ergo only, each checked against vacuity and mutants): handles, lease
-  ids, the held and lent tables and the links between them. `push`, `take_msg`, the pool and `socket.c` are next:
-  [DRIVER_PROOFS.md](https://github.com/xuckless/libratev/blob/main/docs/DRIVER_PROOFS.md).
+libratev's work-stealing deque took the place of each worker's locked queue, newest first and then oldest first with a
+front slot, and lost: no difference with sockets at 8, 16 or 28 workers, and 22–35% more CPU per spawn in a burst. The
+mutex came back ([HYBRID.md](HYBRID.md), "Run queue: the deque that lost").
+
+## The driver since
+
+The Frama-C proofs of the C driver, begun here, now cover libratev's `common.c` and `socket.c`, so most of what the
+Rattle side assumes of the shared bookkeeping is proved ([DRIVER_PROOFS.md](https://github.com/xuckless/libratev/blob/main/docs/DRIVER_PROOFS.md)).
+libratev has moved on to ABI 3.0; ratio stays on the 2.6 it pins until its binding is moved over.
 
 ## Corrected along the way
 
